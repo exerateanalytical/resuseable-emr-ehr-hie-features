@@ -321,9 +321,13 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
         @PostMapping("/ot/surgeries")
         @PreAuthorize("hasAuthority('PERM_ot:schedule')")
-        @Operation(summary = "Schedule operating theater procedure")
+        @Operation(summary = "Legacy raw surgical scheduling unavailable pending authorized scheduling workflow")
         public SurgicalScheduleEntity scheduleSurgery(@RequestBody SurgicalScheduleEntity op) {
-            return surgeryRepo.save(op);
+            // Raw entity binding can forge checklist completion or target another facility.
+            // A trusted scheduling command must verify patient and surgeon membership and
+            // initialize server-owned safety state before this write path is enabled.
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Legacy raw surgical scheduling unavailable until verified scheduling is implemented");
         }
 
         @PostMapping("/ot/surgeries/{id}/complete")
