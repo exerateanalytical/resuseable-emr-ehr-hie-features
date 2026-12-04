@@ -45,10 +45,18 @@ class HospitalOpsServiceTest {
     void enforcesTwoPersonBedsideVerificationForBloodIssueAndWhoGateForSurgery() {
         BloodComponentUnitEntity unit = new BloodComponentUnitEntity();
         unit.setStatus("AVAILABLE");
+        unit.setExpiryDate(java.time.LocalDate.now().plusDays(1));
         when(unitRepo.findById(unit.getId())).thenReturn(Optional.of(unit));
 
-        assertThrows(IllegalArgumentException.class, () ->
+        SecurityException sameVerifier = assertThrows(SecurityException.class, () ->
                 service.verifyAndIssueBloodUnit(unit.getId(), UUID.randomUUID(), "rn.1", "rn.1"));
+        assertTrue(sameVerifier.getMessage().contains("2 distinct clinical verifiers"));
+        verify(unitRepo, never()).save(any());
+        unit.setExpiryDate(java.time.LocalDate.now().minusDays(1));
+        assertThrows(IllegalStateException.class, () ->
+                service.verifyAndIssueBloodUnit(unit.getId(), UUID.randomUUID(), "rn.1", "rn.2"));
+        verify(unitRepo, never()).save(any());
+        unit.setExpiryDate(java.time.LocalDate.now().plusDays(1));
 
         BloodComponentUnitEntity issued = service.verifyAndIssueBloodUnit(
                 unit.getId(), UUID.randomUUID(), "rn.1", "rn.2");
@@ -59,6 +67,7 @@ class HospitalOpsServiceTest {
         when(surgeryRepo.findById(sched.getId())).thenReturn(Optional.of(sched));
         assertThrows(IllegalStateException.class, () -> service.completeSurgeryWithWhoGate(sched.getId(), "UDI-001"));
 
+        verify(surgeryRepo, never()).save(any());
         sched.setWhoChecklistCompleted(true);
         SurgicalScheduleEntity done = service.completeSurgeryWithWhoGate(sched.getId(), "UDI-001");
         assertEquals("COMPLETED", done.getStatus());
