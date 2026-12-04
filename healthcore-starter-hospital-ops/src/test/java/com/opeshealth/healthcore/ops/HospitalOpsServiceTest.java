@@ -34,10 +34,11 @@ class HospitalOpsServiceTest {
         when(surgeryRepo.save(any())).thenAnswer(i -> i.getArgument(0));
         when(pacuRepo.save(any())).thenAnswer(i -> i.getArgument(0));
         service = new HospitalOpsService(
-                donorRepo, unitRepo, reactionRepo, surgeryRepo, pacuRepo,
+                unitRepo, donorRepo, reactionRepo, surgeryRepo, pacuRepo,
                 mock(TelemedicineRepository.class), mock(ColdChainRepository.class),
                 mock(BiomedMaintenanceRepository.class), mock(CrvsRepository.class),
-                mock(CredentialRepository.class), mock(WorkforceRosterRepository.class));
+                mock(CredentialRepository.class), mock(WorkforceRosterRepository.class),
+                mock(com.opeshealth.healthcore.persistence.outbox.OutboxRelayService.OutboxRepository.class));
     }
 
     @Test
@@ -54,11 +55,11 @@ class HospitalOpsServiceTest {
         assertEquals("ISSUED", issued.getStatus());
 
         SurgicalScheduleEntity sched = new SurgicalScheduleEntity();
-        sched.setWhoChecklistVerified(false);
+        sched.setWhoChecklistCompleted(false);
         when(surgeryRepo.findById(sched.getId())).thenReturn(Optional.of(sched));
         assertThrows(IllegalStateException.class, () -> service.completeSurgeryWithWhoGate(sched.getId(), "UDI-001"));
 
-        sched.setWhoChecklistVerified(true);
+        sched.setWhoChecklistCompleted(true);
         SurgicalScheduleEntity done = service.completeSurgeryWithWhoGate(sched.getId(), "UDI-001");
         assertEquals("COMPLETED", done.getStatus());
     }
