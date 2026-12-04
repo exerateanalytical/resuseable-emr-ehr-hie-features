@@ -35,6 +35,7 @@ import org.hl7.fhir.r4.model.StringType;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
 
@@ -142,9 +143,9 @@ public class FhirPatientController {
             @RequestBody String fhirPatientJson) {
         IParser json = FHIR_R4.newJsonParser().setPrettyPrint(true);
         Patient incoming = json.parseResource(Patient.class, fhirPatientJson);
-        UUID facilityId = FacilityContext.requireFacilityId();
+        UUID facilityId = requireActiveFacility();
         if (headerFacilityId != null && !headerFacilityId.equals(facilityId)) {
-            throw new org.springframework.security.access.AccessDeniedException(
+            throw new AccessDeniedException(
                     "X-Facility-Id does not match authorized facility context");
         }
 
@@ -166,10 +167,12 @@ public class FhirPatientController {
     }
 
     @GetMapping(value = "/fhir/r4/Patient/{id}", produces = "application/fhir+json")
+    @PreAuthorize("hasAuthority('PERM_patient:read')")
     @Operation(summary = "Read HL7 FHIR R4 Patient resource with ETag")
     public ResponseEntity<String> readFhirPatient(@PathVariable UUID id) {
-        PatientAggregateEntity entity = patientRepository.findById(id)
-                .map(mpiService::resolveSurviving)
+        UUID facilityId = requireActiveFacility();
+        PatientAggregateEntity entity = patientRepository.findByIdAndFacilityId(id, facilityId)
+                .map(patient -> resolveScopedSurvivor(patient, facilityId))
                 .orElse(null);
         if (entity == null) {
             return ResponseEntity.notFound().build();
@@ -195,7 +198,8 @@ public class FhirPatientController {
             @PathVariable UUID id,
             @RequestHeader(value = "If-Match", required = false) String ifMatch,
             @RequestBody String fhirPatientJson) {
-        PatientAggregateEntity entity = patientRepository.findById(id).orElse(null);
+        UUID facilityId = requireActiveFacility();
+        PatientAggregateEntity entity = patientRepository.findByIdAndFacilityId(id, facilityId).orElse(null);
         if (entity == null) {
             return ResponseEntity.notFound().build();
         }
@@ -224,6 +228,19 @@ public class FhirPatientController {
                 .contentType(MediaType.parseMediaType("application/fhir+json"))
                 .eTag("W/\"" + saved.getVersion() + "\"")
                 .body(json.encodeResourceToString(toFhirPatient(saved, idents, demo)));
+    }
+
+    private static UUID requireActiveFacility() {
+        return FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Authenticated facility context required"));
+    }
+
+    private PatientAggregateEntity resolveScopedSurvivor(PatientAggregateEntity patient, UUID facilityId) {
+        UUID survivorId = patient.getSurvivingPatientId();
+        if (!patient.isGoldenRecord() && survivorId != null) {
+            return patientRepository.findByIdAndFacilityId(survivorId, facilityId).orElse(patient);
+        }
+        return patient;
     }
 
     public static Patient toFhirPatient(PatientAggregateEntity e) {
