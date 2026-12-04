@@ -2965,7 +2965,8 @@ class HealthCoreDomainSafetyTest {
                 new FhirHieStarter.FhirHieExchangeGatewayService(dummyHie, subRepo);
         String capJson = fhirHieService.buildFhirR4CapabilityStatementJson();
         assertTrue(capJson.contains("\"resourceType\": \"CapabilityStatement\""));
-        assertTrue(capJson.contains("\"AuditEvent\""));
+        assertTrue(capJson.contains("\"DocumentReference\""));
+        assertFalse(capJson.contains("\"AuditEvent\""));
     }
 
     @Test
