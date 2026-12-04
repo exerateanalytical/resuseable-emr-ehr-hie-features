@@ -2861,7 +2861,8 @@ class HealthCoreDomainSafetyTest {
                         teleStore.put(s.getId(), s);
                         yield s;
                     }
-                    case "findById" -> Optional.ofNullable(teleStore.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(teleStore.get((UUID) a[0]))
+                            .filter(session -> session.getFacilityId().equals(a[1]));
                     default -> new ArrayList<>(teleStore.values());
                 });
         TelemedicineStarter.TelemedicineVirtualCareService teleService =

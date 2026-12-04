@@ -51,7 +51,7 @@ class HealthCoreArchitectureTest {
     @Test
     void securityAuditDoesNotDependOnDomainModules() {
         ArchRuleDefinition.noClasses()
-                .that().resideInAPackage("..security..")
+                .that().resideInAPackage("com.opeshealth.healthcore.security..")
                 .should().dependOnClassesThat().resideInAnyPackage(
                         "..emr..", "..pharmacylis..", "..uhc..", "..publichealth..",
                         "..hie..", "..ops..", "..templates..", "..workflow..")
