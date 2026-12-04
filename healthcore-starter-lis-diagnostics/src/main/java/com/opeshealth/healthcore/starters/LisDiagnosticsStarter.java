@@ -18,6 +18,7 @@ import com.opeshealth.healthcore.pharmacylis.service.PharmacyLisService.LabSpeci
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
 import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.context.SecurityContextHolder;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -199,8 +200,18 @@ public class LisDiagnosticsStarter {
             // report ID across tenants or use plain findById() for clinical result acknowledgments.
             UUID facilityId = FacilityContext.getFacilityId()
                     .orElseThrow(() -> new AccessDeniedException("Active authenticated facility is required"));
+            var authentication = SecurityContextHolder.getContext().getAuthentication();
+            if (authentication == null || !authentication.isAuthenticated()
+                    || !authentication.getName().equals(req.readBackConfirmedByLabScientistId().trim())
+                    || authentication.getAuthorities().stream().noneMatch(a -> "PERM_lab:verify".equals(a.getAuthority()))) {
+                throw new AccessDeniedException("Authenticated lab verifier required");
+            }
+            String clinicianId = req.notifiedClinicianId().trim();
+            if (clinicianId.length() > 120 || clinicianId.equals(authentication.getName())) {
+                throw new IllegalArgumentException("A distinct notified clinician is required");
+            }
             DiagnosticReportEntity report = diagnosticReportRepository
-                    .findByIdAndFacilityId(req.diagnosticReportId(), facilityId)
+                    .findForUpdateByIdAndFacilityId(req.diagnosticReportId(), facilityId)
                     .orElseThrow(() -> new AccessDeniedException("Diagnostic report is not accessible in this facility"));
 
             if (report.getVerifiedAt() == null || !report.isWestgardQcPassed()) {
@@ -209,7 +220,6 @@ public class LisDiagnosticsStarter {
             if (!"HH".equals(report.getAbnormalFlag()) && !"LL".equals(report.getAbnormalFlag())) {
                 throw new IllegalStateException("Critical read-back is restricted to confirmed panic-value results");
             }
-            String clinicianId = req.notifiedClinicianId().trim();
             if (report.getPanicAcknowledgedBy() != null) {
                 if (report.getPanicAcknowledgedBy().equals(clinicianId)) {
                     return report; // Idempotent repeat, no change to the historical acknowledgement.
@@ -242,7 +252,7 @@ public class LisDiagnosticsStarter {
         }
 
         @PostMapping("/critical-result-acknowledge")
-        @PreAuthorize("hasAuthority('PERM_lab:verify') or hasAuthority('PERM_order:sign')")
+        @PreAuthorize("hasAuthority('PERM_lab:verify')")
         @Operation(summary = "Record closed-loop clinician verbal read-back acknowledgment for a critical panic lab value")
         public DiagnosticReportEntity acknowledgePanicResult(@RequestBody CriticalPanicReadBackRequest request) {
             return lisDiagnosticsService.recordCriticalPanicReadBack(request);

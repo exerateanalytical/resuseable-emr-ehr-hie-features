@@ -35,6 +35,7 @@ public class FacilityTenantInterceptor extends OncePerRequestFilter {
             HttpServletRequest request,
             HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
+        FacilityContext.clear();
         try {
             UUID resolved;
             try {
@@ -59,7 +60,7 @@ public class FacilityTenantInterceptor extends OncePerRequestFilter {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
         String rawHeader = request.getHeader(HEADER_FACILITY_ID);
         UUID requested = rawHeader == null || rawHeader.isBlank()
-                ? null : UUID.fromString(rawHeader.trim());
+                ? null : parseFacilityId(rawHeader.trim());
 
         // Never treat a client-provided header as trusted tenant proof.
         if (auth == null || !auth.isAuthenticated() || !(auth.getPrincipal() instanceof Jwt jwt)) {
@@ -69,8 +70,11 @@ public class FacilityTenantInterceptor extends OncePerRequestFilter {
             }
             return null;
         }
-        String claim = jwt.getClaimAsString("facility_id");
-        UUID tokenFacility = claim == null || claim.isBlank() ? null : UUID.fromString(claim);
+        Object claim = jwt.getClaims().get("facility_id");
+        if (claim != null && !(claim instanceof String)) {
+            throw new IllegalArgumentException("Invalid JWT facility claim");
+        }
+        UUID tokenFacility = claim == null ? null : parseFacilityId((String) claim);
         if (requested == null) return tokenFacility;
         if (requested.equals(tokenFacility)) return tokenFacility;
 
@@ -86,5 +90,13 @@ public class FacilityTenantInterceptor extends OncePerRequestFilter {
                     "Requested facility is not authorized in the verified JWT");
         }
         return requested;
+    }
+
+    private static UUID parseFacilityId(String value) {
+        UUID identifier = UUID.fromString(value);
+        if (!identifier.toString().equalsIgnoreCase(value)) {
+            throw new IllegalArgumentException("Invalid facility UUID");
+        }
+        return identifier;
     }
 }

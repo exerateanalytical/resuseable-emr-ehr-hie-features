@@ -21,7 +21,9 @@ import com.opeshealth.healthcore.terminology.cdss.CdsHooksEngine;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.context.event.EventListener;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -73,6 +75,10 @@ public class PharmacyLisService {
     }
     public interface DiagnosticReportRepository extends JpaRepository<DiagnosticReportEntity, UUID> {
         Optional<DiagnosticReportEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+
+        @Lock(LockModeType.PESSIMISTIC_WRITE)
+        Optional<DiagnosticReportEntity> findForUpdateByIdAndFacilityId(UUID id, UUID facilityId);
+
         @Modifying
         @Query("UPDATE #{#entityName} r SET r.patientId = :survivorId WHERE r.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);

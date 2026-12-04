@@ -7,6 +7,10 @@ import com.opeshealth.healthcore.starters.LisDiagnosticsStarter.*;
 import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import org.springframework.security.access.AccessDeniedException;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -21,9 +25,16 @@ import static org.mockito.ArgumentMatchers.any;
 
 class LisDiagnosticsStarterTest {
 
+    @BeforeEach
+    void authenticateLabVerifier() {
+        SecurityContextHolder.getContext().setAuthentication(UsernamePasswordAuthenticationToken.authenticated(
+                "scientist-B", null, List.of(new SimpleGrantedAuthority("PERM_lab:verify"))));
+    }
+
     @AfterEach
     void clearFacilityContext() {
         FacilityContext.clear();
+        SecurityContextHolder.clearContext();
     }
 
     @Test
@@ -38,7 +49,7 @@ class LisDiagnosticsStarterTest {
         report.setWestgardQcPassed(true);
         report.setAbnormalFlag("HH");
         UUID reportId = report.getId();
-        when(repo.findByIdAndFacilityId(reportId, facilityId)).thenReturn(Optional.of(report));
+        when(repo.findForUpdateByIdAndFacilityId(reportId, facilityId)).thenReturn(Optional.of(report));
         when(repo.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
 
         LisWestgardAndCriticalResultService service = new LisWestgardAndCriticalResultService(
@@ -82,7 +93,10 @@ class LisDiagnosticsStarterTest {
         UUID unauthorizedFacility = UUID.randomUUID();
         FacilityContext.setFacilityId(unauthorizedFacility);
         assertThrows(AccessDeniedException.class, () -> service.recordCriticalPanicReadBack(request));
-        verify(repo).findByIdAndFacilityId(reportId, unauthorizedFacility);
+        verify(repo).findForUpdateByIdAndFacilityId(reportId, unauthorizedFacility);
+        SecurityContextHolder.clearContext();
+        assertThrows(AccessDeniedException.class, () -> service.recordCriticalPanicReadBack(request));
+        verify(repo, times(1)).findForUpdateByIdAndFacilityId(reportId, unauthorizedFacility);
         verify(repo, never()).findById(any());
         verify(repo, never()).save(any());
     }
@@ -96,7 +110,7 @@ class LisDiagnosticsStarterTest {
         FacilityContext.setFacilityId(facilityId);
         report.setFacilityId(facilityId);
         report.setAbnormalFlag("HH");
-        when(repo.findByIdAndFacilityId(report.getId(), facilityId)).thenReturn(Optional.of(report));
+        when(repo.findForUpdateByIdAndFacilityId(report.getId(), facilityId)).thenReturn(Optional.of(report));
         when(repo.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
         LisWestgardAndCriticalResultService service = new LisWestgardAndCriticalResultService(
                 mock(PharmacyLisService.class), mock(LabSpecimenRepository.class), repo);
