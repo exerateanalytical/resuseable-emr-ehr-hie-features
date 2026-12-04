@@ -36,7 +36,9 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
     public interface TransfusionReactionRepository extends JpaRepository<TransfusionReactionEntity, UUID> {}
     public interface SurgicalScheduleRepository extends JpaRepository<SurgicalScheduleEntity, UUID> {}
     public interface AnesthesiaPacuRepository extends JpaRepository<AnesthesiaPacuLogEntity, UUID> {}
-    public interface TelemedicineRepository extends JpaRepository<TelemedicineSessionEntity, UUID> {}
+    public interface TelemedicineRepository extends JpaRepository<TelemedicineSessionEntity, UUID> {
+        Optional<TelemedicineSessionEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+    }
     public interface ColdChainRepository extends JpaRepository<ColdChainTelemetryEntity, UUID> {
         List<ColdChainTelemetryEntity> findByFacilityIdAndEquipmentTag(UUID facilityId, String equipmentTag);
     }

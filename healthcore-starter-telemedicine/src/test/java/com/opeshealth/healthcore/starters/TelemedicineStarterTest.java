@@ -4,6 +4,9 @@ import com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.TelemedicineSess
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.TelemedicineRepository;
 import com.opeshealth.healthcore.starters.TelemedicineStarter.*;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.AfterEach;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 
 import java.util.*;
 
@@ -12,6 +15,9 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class TelemedicineStarterTest {
+    @AfterEach
+    void clearScope() { FacilityContext.clear(); }
+
 
     @Test
     void provisionsSessionAndDowngradesToAudioOrStoreAndForwardOnLowBandwidth() {
@@ -20,6 +26,7 @@ class TelemedicineStarterTest {
         TelemedicineVirtualCareService service = new TelemedicineVirtualCareService(repo);
 
         UUID facilityId = UUID.randomUUID();
+        FacilityContext.setFacilityId(facilityId);
         UUID patientId = UUID.randomUUID();
         TelemedicineSessionEntity session = service.provisionVirtualSession(
                 new TelemedicineProvisionRequest(facilityId, patientId, "dr.tele", 1200));
@@ -31,7 +38,7 @@ class TelemedicineStarterTest {
         assertFalse(session.isLowBandwidthAudioMode());
         assertEquals("ACTIVE_WEBRTC_VIDEO", session.getStatus());
         String roomReference = session.getSignalingRoomToken();
-        when(repo.findById(session.getId())).thenReturn(Optional.of(session));
+        when(repo.findByIdAndFacilityId(session.getId(), facilityId)).thenReturn(Optional.of(session));
 
         AdaptiveBandwidthDecision degraded = service.evaluateAndAdaptBandwidth(
                 session.getId(), new NetworkTelemetryUpdate(40, 12.0, 950));
