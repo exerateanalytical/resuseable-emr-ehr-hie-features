@@ -95,13 +95,13 @@ public class TelemedicineStarter {
             TelemedicineSessionEntity entity = new TelemedicineSessionEntity();
             entity.setFacilityId(req.facilityId() != null ? req.facilityId() : new UUID(0L, 1L));
             entity.setPatientId(req.patientId());
-            entity.setPractitionerId(req.practitionerId().trim());
+            entity.setClinicianId(req.practitionerId().trim());
 
             int bw = req.initialBandwidthKbps() > 0 ? req.initialBandwidthKbps() : 512;
             boolean lowBw = bw < 250;
-            entity.setLowBandwidth3gMode(lowBw);
+            entity.setLowBandwidthAudioMode(lowBw);
             entity.setStatus(lowBw ? "ACTIVE_3G_AUDIO_FALLBACK" : "ACTIVE_WEBRTC_VIDEO");
-            entity.setRoomToken(generateSignedRoomToken(entity.getFacilityId(), req.patientId(), req.practitionerId()));
+            entity.setSignalingRoomToken(generateSignedRoomToken(entity.getFacilityId(), req.patientId(), req.practitionerId()));
 
             return telemedicineRepository.save(entity);
         }
@@ -150,13 +150,13 @@ public class TelemedicineStarter {
                 advisory = "Optimal broadband link (" + kbps + " kbps). Operating in 720p30 HD clinical video mode.";
             }
 
-            session.setLowBandwidth3gMode(lowBwFallback);
+            session.setLowBandwidthAudioMode(lowBwFallback);
             session.setStatus(newMode);
             telemedicineRepository.save(session);
 
             return new AdaptiveBandwidthDecision(
                     session.getId(),
-                    session.getRoomToken(),
+                    session.getSignalingRoomToken(),
                     previousMode,
                     newMode,
                     lowBwFallback,
