@@ -138,6 +138,7 @@ class IndependentWorkflowIT {
         assertEquals("RELEASED", released.getBatchStatus());
         assertNotNull(released.getQaSignatureSha256());
 
+        FacilityContext.clear();
         assertThrows(AccessDeniedException.class, service::listBatches);
 
         ElectronicBatchRecordEntity persisted = repository.findByIdAndFacilityId(batch.getId(), facId).orElseThrow();
@@ -145,5 +146,6 @@ class IndependentWorkflowIT {
         UUID otherFacility = UUID.randomUUID();
         FacilityContext.setFacilityId(otherFacility);
         assertTrue(repository.findByIdAndFacilityId(batch.getId(), otherFacility).isEmpty());
+        assertTrue(service.listBatches().isEmpty());
     }
 }
