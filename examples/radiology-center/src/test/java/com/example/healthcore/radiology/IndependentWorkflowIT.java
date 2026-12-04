@@ -124,10 +124,9 @@ class IndependentWorkflowIT {
                 signed.getId(), new AcknowledgeCriticalRequest(
                         "doctor-accepting", "Synthetic two-way critical finding read-back"));
         assertEquals(acknowledged.getId(), replay.getId());
-        // PostgreSQL TIMESTAMPTZ persists microsecond precision; Java Instant
-        // may retain nanoseconds before the first transaction commits.
-        assertEquals(firstAcknowledgedAt.truncatedTo(java.time.temporal.ChronoUnit.MICROS),
-                replay.getAcknowledgedAt());
+        // PostgreSQL rounds timestamp fractions to microseconds on insert.
+        assertTrue(java.time.Duration.between(firstAcknowledgedAt, replay.getAcknowledgedAt())
+                .abs().toNanos() <= 1_000);
         assertThrows(IllegalStateException.class,
                 () -> radiology.acknowledgeCriticalFinding(signed.getId(),
                         new AcknowledgeCriticalRequest("another-clinician", "Claiming another's acknowledgment")));
