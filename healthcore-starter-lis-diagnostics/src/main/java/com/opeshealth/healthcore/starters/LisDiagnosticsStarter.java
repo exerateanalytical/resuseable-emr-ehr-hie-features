@@ -196,16 +196,19 @@ public class LisDiagnosticsStarter {
                     || req.readBackConfirmedByLabScientistId() == null || req.readBackConfirmedByLabScientistId().isBlank()) {
                 throw new IllegalArgumentException("notifiedClinicianId and readBackConfirmedByLabScientistId are required for CLIA panic read-back");
             }
-            DiagnosticReportEntity report = diagnosticReportRepository.findById(req.diagnosticReportId())
-                    .orElseThrow(() -> new NoSuchElementException("DiagnosticReport not found: " + req.diagnosticReportId()));
-
             UUID facilityId = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId()
                     .orElseThrow(() -> new org.springframework.security.access.AccessDeniedException("Facility context required"));
             var authentication = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
-            if (!facilityId.equals(report.getFacilityId()) || authentication == null || !authentication.isAuthenticated()
+            if (authentication == null || !authentication.isAuthenticated()
                     || !authentication.getName().equals(req.readBackConfirmedByLabScientistId().trim())
                     || authentication.getAuthorities().stream().noneMatch(a -> "PERM_lab:verify".equals(a.getAuthority()))) {
                 throw new org.springframework.security.access.AccessDeniedException("Scoped lab verifier identity required");
+            }
+            DiagnosticReportEntity report = diagnosticReportRepository
+                    .findByIdAndFacilityId(Objects.requireNonNull(req.diagnosticReportId(), "report id required"), facilityId)
+                    .orElseThrow(() -> new NoSuchElementException("DiagnosticReport not found"));
+            if (!facilityId.equals(report.getFacilityId())) {
+                throw new org.springframework.security.access.AccessDeniedException("Scoped report required");
             }
             if (!report.isWestgardQcPassed() || report.getVerifiedAt() == null
                     || !Set.of("HH", "LL").contains(Objects.toString(report.getAbnormalFlag(), ""))) {
