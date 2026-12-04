@@ -458,7 +458,8 @@ class HealthCoreDomainSafetyTest {
         MpiCommandService.PatientRepository patientRepo = (MpiCommandService.PatientRepository) Proxy.newProxyInstance(
                 MpiCommandService.PatientRepository.class.getClassLoader(),
                 new Class<?>[]{MpiCommandService.PatientRepository.class},
-                (p, m, a) -> "findByFacilityId".equals(m.getName()) ? List.of(matching, other) : Optional.empty());
+                (p, m, a) -> "findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc".equals(m.getName())
+                        ? List.of(matching, other) : Optional.empty());
 
         MpiCommandService mpi = new MpiCommandService(patientRepo, null, null, null, null, null, null, null);
         List<PatientAggregateEntity> found = mpi.findByFacilityAndFuzzyName(facId, "nshom", 10);
@@ -514,31 +515,25 @@ class HealthCoreDomainSafetyTest {
     }
 
     @Test
-    void dicomPacsProxyIndexesLocalStudyAndReturnsWadoReceipt() {
-        Map<String, DicomStudyEntity> store = new HashMap<>();
-        DicomStudyRepository dicomRepo = (DicomStudyRepository) Proxy.newProxyInstance(
-                DicomStudyRepository.class.getClassLoader(),
-                new Class<?>[]{DicomStudyRepository.class},
-                (p, m, a) -> switch (m.getName()) {
-                    case "findFirstByStudyInstanceUid" -> Optional.ofNullable(store.get((String) a[0]));
-                    case "save" -> {
-                        DicomStudyEntity s = (DicomStudyEntity) a[0];
-                        store.put(s.getStudyInstanceUid(), s);
-                        yield s;
-                    }
-                    default -> new ArrayList<>(store.values());
-                });
-
-        DicomPacsProxyService proxy = new DicomPacsProxyService(dicomRepo, null);
-        Map<String, Object> receipt = proxy.storeBinaryStudy(
-                UUID.randomUUID(), UUID.randomUUID(), "1.2.840.113619.2.55.3", "CR", "Chest X-Ray", "application/dicom", new byte[]{1, 2, 3});
-
-        assertEquals("INDEXED_LOCAL", receipt.get("status"));
-        assertEquals(3, receipt.get("bytesReceived"));
-
-        ResponseEntity<byte[]> wadoResp = proxy.retrieveWadoBinary("1.2.840.113619.2.55.3", null, null);
-        assertEquals(200, wadoResp.getStatusCode().value());
-        assertTrue(new String(Objects.requireNonNull(wadoResp.getBody())).contains("1.2.840.113619.2.55.3"));
+    void dicomPacsProxyRequiresAnAuthorizedPacsForBinaryAccess() {
+        UUID facilityId = UUID.randomUUID();
+        String studyUid = "1.2.840.113619.2.55.3";
+        var repo = org.mockito.Mockito.mock(DicomStudyRepository.class);
+        DicomStudyEntity study = new DicomStudyEntity();
+        study.setFacilityId(facilityId);
+        study.setStudyInstanceUid(studyUid);
+        org.mockito.Mockito.when(repo.findFirstByFacilityIdAndStudyInstanceUid(facilityId, studyUid))
+                .thenReturn(Optional.of(study));
+        DicomPacsProxyService proxy = new DicomPacsProxyService(repo, null);
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            assertThrows(UnsupportedOperationException.class, () -> proxy.storeBinaryStudy(
+                    facilityId, UUID.randomUUID(), studyUid, "CR", "Chest X-Ray", "application/dicom",
+                    new byte[]{1, 2, 3}));
+            assertEquals(501, proxy.retrieveWadoBinary(studyUid, null, null).getStatusCode().value());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
     }
 
     @Test

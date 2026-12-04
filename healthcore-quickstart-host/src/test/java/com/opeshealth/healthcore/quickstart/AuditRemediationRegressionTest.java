@@ -236,7 +236,7 @@ class AuditRemediationRegressionTest {
                   "type": "batch",
                   "entry": [
                     {
-                      "resource": {"resourceType": "MedicationRequest"},
+                      "resource": {"resourceType": "MedicationRequest", "status": "draft", "intent": "order"},
                       "request": {"method": "POST", "url": "MedicationRequest"}
                     }
                   ]
