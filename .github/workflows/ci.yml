@@ -238,7 +238,7 @@ jobs:
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
       - name: Actually compile HealthCore Kotlin Android SDK
-        run: gradle -p healthcore-mobile-kmp :healthcore-mobile-sdk:assembleDebug --no-daemon --stacktrace
+        run: gradle -p healthcore-mobile-kmp :healthcore-mobile-sdk:assembleDebug :healthcore-mobile-sdk:testDebugUnitTest --no-daemon --stacktrace
 
   java25-devcontainer-check:
     name: Build Java 25 Maven devcontainer and validate Compose
