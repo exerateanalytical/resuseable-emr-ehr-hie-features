@@ -204,7 +204,7 @@ public class CdsHooksService {
     private final List<Consumer<CdsHookExecutionEvent>> listeners = new CopyOnWriteArrayList<>();
 
     public CdsHooksService() {
-        this(null, null, null);
+        this((PatientService) null, null, null);
     }
 
     @Autowired

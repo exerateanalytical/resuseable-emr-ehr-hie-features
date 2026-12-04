@@ -26,9 +26,6 @@ import java.util.List;
 @EnableJpaRepositories(basePackageClasses = TemplatesAndOperationsService.class, considerNestedRepositories = true)
 public class TemplatesAndDashboardsAutoConfiguration {
 
-    @Bean @ConditionalOnMissingBean public PostgresBackupProvider postgresBackupProvider() { return new PostgresBackupProvider(); }
-    @Bean @ConditionalOnMissingBean public MssqlBackupProvider mssqlBackupProvider() { return new MssqlBackupProvider(); }
-    @Bean @ConditionalOnMissingBean public MysqlBackupProvider mysqlBackupProvider() { return new MysqlBackupProvider(); }
 
     @Bean
     @ConditionalOnMissingBean

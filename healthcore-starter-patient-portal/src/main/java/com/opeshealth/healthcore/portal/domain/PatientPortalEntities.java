@@ -9,6 +9,8 @@
  */
 package com.opeshealth.healthcore.portal.domain;
 
+import org.hibernate.type.SqlTypes;
+import org.hibernate.annotations.JdbcTypeCode;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import jakarta.persistence.*;
 import org.hibernate.annotations.BatchSize;
@@ -234,7 +236,7 @@ public final class PatientPortalEntities {
         @Column(name = "sender_role", nullable = false, length = 24)
         private String senderRole;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "body", nullable = false)
         private String body;
 

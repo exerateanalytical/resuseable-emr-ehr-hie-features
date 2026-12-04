@@ -35,8 +35,18 @@ public class FacilityTenantInterceptor extends OncePerRequestFilter {
             HttpServletRequest request,
             HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
+        FacilityContext.clear();
         try {
-            UUID resolved = resolveFacilityId(request);
+            UUID resolved;
+            try {
+                resolved = resolveFacilityId(request);
+            } catch (IllegalArgumentException ex) {
+                response.sendError(HttpServletResponse.SC_BAD_REQUEST, "Malformed facility identifier");
+                return;
+            } catch (org.springframework.security.access.AccessDeniedException ex) {
+                response.sendError(HttpServletResponse.SC_FORBIDDEN, "Facility selection is not authorized");
+                return;
+            }
             if (resolved != null) {
                 FacilityContext.setFacilityId(resolved);
             }
@@ -48,16 +58,45 @@ public class FacilityTenantInterceptor extends OncePerRequestFilter {
 
     private UUID resolveFacilityId(HttpServletRequest request) {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
-        if (auth != null && auth.getPrincipal() instanceof Jwt jwt) {
-            String claim = jwt.getClaimAsString("facility_id");
-            if (claim != null && !claim.isBlank()) {
-                return UUID.fromString(claim);
+        String rawHeader = request.getHeader(HEADER_FACILITY_ID);
+        UUID requested = rawHeader == null || rawHeader.isBlank()
+                ? null : parseFacilityId(rawHeader.trim());
+
+        // Never treat a client-provided header as trusted tenant proof.
+        if (auth == null || !auth.isAuthenticated() || !(auth.getPrincipal() instanceof Jwt jwt)) {
+            if (requested != null) {
+                throw new org.springframework.security.access.AccessDeniedException(
+                        "Facility header requires verified JWT authentication");
             }
+            return null;
         }
-        String header = request.getHeader(HEADER_FACILITY_ID);
-        if (header != null && !header.isBlank()) {
-            return UUID.fromString(header.trim());
+        Object claim = jwt.getClaims().get("facility_id");
+        if (claim != null && !(claim instanceof String)) {
+            throw new IllegalArgumentException("Invalid JWT facility claim");
         }
-        return null;
+        UUID tokenFacility = claim == null ? null : parseFacilityId((String) claim);
+        if (requested == null) return tokenFacility;
+        if (requested.equals(tokenFacility)) return tokenFacility;
+
+        // Cross-site access requires BOTH explicit JWT membership and a privileged role.
+        boolean elevated = auth.getAuthorities().stream().anyMatch(a ->
+                "PERM_facility:manage".equals(a.getAuthority())
+                        || "ROLE_SUPER_ADMIN".equals(a.getAuthority()));
+        Object membership = jwt.getClaim("allowed_facility_ids");
+        boolean member = membership instanceof java.util.Collection<?> list
+                && list.stream().anyMatch(v -> requested.toString().equals(String.valueOf(v)));
+        if (!elevated || !member) {
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Requested facility is not authorized in the verified JWT");
+        }
+        return requested;
+    }
+
+    private static UUID parseFacilityId(String value) {
+        UUID identifier = UUID.fromString(value);
+        if (!identifier.toString().equalsIgnoreCase(value)) {
+            throw new IllegalArgumentException("Invalid facility UUID");
+        }
+        return identifier;
     }
 }

@@ -89,7 +89,7 @@ public class HieInteropService {
         Optional<DicomStudyEntity> findFirstByFacilityIdAndStudyInstanceUid(UUID facilityId, String studyInstanceUid);
 
         @Modifying
-        @Query("UPDATE DicomStudyEntity d SET d.patientId = :survivorId WHERE d.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} d SET d.patientId = :survivorId WHERE d.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
 
@@ -100,7 +100,7 @@ public class HieInteropService {
         List<IheDocumentEntity> findByFacilityIdAndPatientIdOrderByIndexedAtDesc(UUID facilityId, UUID patientId);
 
         @Modifying
-        @Query("UPDATE IheDocumentEntity i SET i.patientId = :survivorId WHERE i.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} i SET i.patientId = :survivorId WHERE i.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
 
@@ -729,6 +729,12 @@ public class HieInteropService {
 
     private Map<String, Object> applyHl7OruResult(
             UUID facilityId, String msh9, String msh10, String idempKey, String rawHl7, Terser terser) throws Exception {
+        String[] segments = rawHl7.split("\\r\\n|\\r|\\n");
+        long observationCount = Arrays.stream(segments).filter(segment -> segment.startsWith("OBX" + rawHl7.charAt(3))).count();
+        if (observationCount != 1) {
+            return Map.of("status", "VALIDATION_ERROR", "messageType", msh9, "controlId", msh10, "ackCode", "AE",
+                    "error", "The ORU receiver requires exactly one OBX segment");
+        }
         String mrn = firstNonBlank(safeTerser(terser, "/.PID-3-1"), safeTerser(terser, "/.PID-2-1"));
         String placerOrderNo = safeTerser(terser, "/.OBR-2-1");
         String obsCode = safeTerser(terser, "/.OBX-3-1");
@@ -738,11 +744,11 @@ public class HieInteropService {
         String units = safeTerser(terser, "/.OBX-6-1");
         String refRange = safeTerser(terser, "/.OBX-7");
         String abnormalFlag = safeTerser(terser, "/.OBX-8");
-        String resultStatus = firstNonBlank(safeTerser(terser, "/.OBX-11"), "F");
+        String resultStatus = safeTerser(terser, "/.OBX-11");
 
-        if (mrn == null || obsCode == null || obsValue == null) {
+        if (mrn == null || obsCode == null || obsValue == null || resultStatus == null) {
             return Map.of("status", "VALIDATION_ERROR", "messageType", msh9, "controlId", msh10, "ackCode", "AE",
-                    "error", "ORU^R01 requires PID-3 (MRN), OBX-3 (observation code), and OBX-5 (observation value)");
+                    "error", "ORU^R01 requires PID-3 (MRN), OBX-3 (observation code), OBX-5 (observation value), and OBX-11 (result status)");
         }
 
         Hl7ObservationResultEntity res = new Hl7ObservationResultEntity();
@@ -769,7 +775,7 @@ public class HieInteropService {
                 "ackCode", "AA",
                 "resultId", saved.getId().toString(),
                 "observationCode", saved.getObservationCode(),
-                "abnormalFlag", Objects.toString(saved.getAbnormalFlag(), "N")
+                "abnormalFlag", Objects.toString(saved.getAbnormalFlag(), "UNKNOWN")
         );
     }
 
@@ -873,7 +879,9 @@ public class HieInteropService {
     /** Parses ASTM E1394 benchtop lab analyzer result frame ({@code R|seq|^^^LOINC|val|unit}). */
     public List<Map<String, String>> parseAstmE1394(String astmPayload) {
         List<Map<String, String>> results = new ArrayList<>();
-        for (String line : astmPayload.split("\\r?\\n")) {
+        Objects.requireNonNull(astmPayload, "ASTM analyzer frame is required");
+        // ASTM E1394 records are CR-delimited; tolerate CRLF and LF transports too.
+        for (String line : astmPayload.split("\\r\\n|\\r|\\n")) {
             if (line.startsWith("R|")) {
                 String[] parts = line.split("\\|");
                 String code = parts.length > 2 ? parts[2].replace("^", "") : "";

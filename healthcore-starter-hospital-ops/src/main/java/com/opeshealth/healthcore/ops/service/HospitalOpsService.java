@@ -13,10 +13,16 @@ import com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.*;
 import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import com.opeshealth.healthcore.security.rbac.WorkforceCredentialSpi;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
@@ -31,16 +37,32 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
     public interface BloodUnitRepository extends JpaRepository<BloodComponentUnitEntity, UUID> {
         List<BloodComponentUnitEntity> findByFacilityId(UUID facilityId);
+
+        @Lock(LockModeType.PESSIMISTIC_WRITE)
+        Optional<BloodComponentUnitEntity> findForUpdateByIdAndFacilityId(UUID id, UUID facilityId);
     }
     public interface BloodDonorRepository extends JpaRepository<BloodDonorEntity, UUID> {}
     public interface TransfusionReactionRepository extends JpaRepository<TransfusionReactionEntity, UUID> {}
-    public interface SurgicalScheduleRepository extends JpaRepository<SurgicalScheduleEntity, UUID> {}
-    public interface AnesthesiaPacuRepository extends JpaRepository<AnesthesiaPacuLogEntity, UUID> {}
-    public interface TelemedicineRepository extends JpaRepository<TelemedicineSessionEntity, UUID> {}
-    public interface ColdChainRepository extends JpaRepository<ColdChainTelemetryEntity, UUID> {}
-    public interface BiomedMaintenanceRepository extends JpaRepository<BiomedMaintenanceEntity, UUID> {}
-    public interface CrvsRepository extends JpaRepository<CrvsBirthDeathEntity, UUID> {}
+    public interface SurgicalScheduleRepository extends JpaRepository<SurgicalScheduleEntity, UUID> {
+        Optional<SurgicalScheduleEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+    }
+    public interface AnesthesiaPacuRepository extends JpaRepository<AnesthesiaPacuLogEntity, UUID> {
+        Optional<AnesthesiaPacuLogEntity> findTopByFacilityIdAndSurgeryIdOrderByRecordedAtDesc(UUID facilityId, UUID surgeryId);
+    }
+    public interface TelemedicineRepository extends JpaRepository<TelemedicineSessionEntity, UUID> {
+        Optional<TelemedicineSessionEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+    }
+    public interface ColdChainRepository extends JpaRepository<ColdChainTelemetryEntity, UUID> {
+        List<ColdChainTelemetryEntity> findByFacilityIdAndEquipmentTagOrderByRecordedAtAsc(UUID facilityId, String equipmentTag);
+    }
+    public interface BiomedMaintenanceRepository extends JpaRepository<BiomedMaintenanceEntity, UUID> {
+        List<BiomedMaintenanceEntity> findByFacilityId(UUID facilityId);
+    }
+    public interface CrvsRepository extends JpaRepository<CrvsBirthDeathEntity, UUID> {
+        Optional<CrvsBirthDeathEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+    }
     public interface CredentialRepository extends JpaRepository<PractitionerCredentialEntity, UUID> {
+        List<PractitionerCredentialEntity> findByFacilityId(UUID facilityId);
         Optional<PractitionerCredentialEntity> findByFacilityIdAndPractitionerId(UUID facilityId, String practitionerId);
     }
     public interface WorkforceRosterRepository extends JpaRepository<WorkforceRosterEntity, UUID> {
@@ -104,17 +126,26 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
     @ClinicalAudit(action = "BLOOD_BANK_TRANSFUSE", resourceType = "BloodComponentUnit")
     public BloodComponentUnitEntity verifyAndIssueBloodUnit(
             UUID unitId, UUID patientId, String verifier1, String verifier2) {
-        if (Objects.equals(verifier1, verifier2) || verifier1 == null || verifier2 == null) {
+        if (verifier1 == null || verifier1.isBlank() || verifier2 == null || verifier2.isBlank()
+                || verifier1.trim().equalsIgnoreCase(verifier2.trim())) {
             throw new SecurityException("Blood transfusion requires 2 distinct clinical verifiers at bedside");
         }
-        BloodComponentUnitEntity unit = bloodRepo.findById(unitId)
-                .orElseThrow(() -> new NoSuchElementException("Blood unit not found"));
-        if (unit.getExpiryDate().isBefore(LocalDate.now())) {
-            throw new IllegalStateException("Blood unit expired on " + unit.getExpiryDate());
+        Objects.requireNonNull(patientId, "Recipient patient ID is required");
+        UUID facilityId = FacilityContext.requireFacilityId();
+        BloodComponentUnitEntity unit = bloodRepo.findForUpdateByIdAndFacilityId(unitId, facilityId)
+                .orElseThrow(() -> new AccessDeniedException("Blood unit is not accessible in this facility"));
+        if (!"AVAILABLE".equalsIgnoreCase(unit.getStatus()) && !"RESERVED".equalsIgnoreCase(unit.getStatus())) {
+            throw new IllegalStateException("Blood unit is not available for issue");
+        }
+        if (unit.getExpiryDate() == null || unit.getExpiryDate().isBefore(LocalDate.now())) {
+            throw new IllegalStateException("Blood unit is expired or has no expiry date");
+        }
+        if (unit.getCrossmatchedPatientId() != null && !patientId.equals(unit.getCrossmatchedPatientId())) {
+            throw new IllegalStateException("Blood unit is assigned to another recipient");
         }
         unit.setCrossmatchedPatientId(patientId);
-        unit.setTransfusionVerifier1(verifier1);
-        unit.setTransfusionVerifier2(verifier2);
+        unit.setTransfusionVerifier1(verifier1.trim());
+        unit.setTransfusionVerifier2(verifier2.trim());
         unit.setStatus("ISSUED");
         return bloodRepo.save(unit);
     }
@@ -133,11 +164,11 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
         return saved;
     }
 
-    /** Gates Operating Theater incision on completed WHO Surgical Safety Checklist. */
+    /** Finalizes a surgery after the operative checklist has been recorded. */
     @Transactional
     public SurgicalScheduleEntity completeSurgeryWithWhoGate(UUID surgeryId, String implantUdi) {
-        SurgicalScheduleEntity op = surgeryRepo.findById(surgeryId)
-                .orElseThrow(() -> new NoSuchElementException("Surgical schedule not found"));
+        SurgicalScheduleEntity op = surgeryRepo.findByIdAndFacilityId(surgeryId, FacilityContext.requireFacilityId())
+                .orElseThrow(() -> new AccessDeniedException("Surgical schedule is not accessible in this facility"));
         if (!op.isWhoChecklistCompleted()) {
             throw new IllegalStateException("WHO Surgical Safety Checklist (Sign-In/Time-Out/Sign-Out) must be completed");
         }
@@ -148,6 +179,12 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
     @Transactional
     public AnesthesiaPacuLogEntity recordAnesthesiaAndPacu(AnesthesiaPacuLogEntity log) {
+        UUID facilityId = FacilityContext.requireFacilityId();
+        if (log.getSurgeryId() == null || (log.getFacilityId() != null && !facilityId.equals(log.getFacilityId()))
+                || surgeryRepo.findByIdAndFacilityId(log.getSurgeryId(), facilityId).isEmpty()) {
+            throw new AccessDeniedException("Surgical schedule is not accessible in this facility");
+        }
+        log.setFacilityId(facilityId);
         if (log.getPacuAldreteScore() != null && (log.getPacuAldreteScore() < 0 || log.getPacuAldreteScore() > 10)) {
             throw new IllegalArgumentException("PACU Aldrete score must be between 0 and 10");
         }
@@ -282,11 +319,12 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
         @PostMapping("/blood/units/{id}/transfuse")
         @PreAuthorize("hasAuthority('PERM_bloodbank:crossmatch') or hasAuthority('PERM_emar:administer')")
-        @Operation(summary = "2-person bedside verify and issue blood component")
+        @Operation(summary = "Retired blood issue endpoint", deprecated = true)
         public BloodComponentUnitEntity issueBlood(
                 @PathVariable UUID id, @RequestParam UUID patientId,
                 @RequestParam String verifier1, @RequestParam String verifier2) {
-            return service.verifyAndIssueBloodUnit(id, patientId, verifier1, verifier2);
+            throw new ResponseStatusException(HttpStatus.GONE,
+                    "Use the blood bank crossmatch-and-issue workflow");
         }
 
         @PostMapping("/blood/reactions")
@@ -312,8 +350,19 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
         @PostMapping("/ot/surgeries")
         @PreAuthorize("hasAuthority('PERM_ot:schedule')")
         @Operation(summary = "Schedule operating theater procedure")
-        public SurgicalScheduleEntity scheduleSurgery(@RequestBody SurgicalScheduleEntity op) {
-            return surgeryRepo.save(op);
+        public SurgicalScheduleEntity scheduleSurgery(@RequestBody SurgicalScheduleEntity request) {
+            UUID facilityId = FacilityContext.requireFacilityId();
+            if (request.getFacilityId() != null && !facilityId.equals(request.getFacilityId())) {
+                throw new AccessDeniedException("Surgical schedules must use the active facility");
+            }
+            SurgicalScheduleEntity schedule = new SurgicalScheduleEntity();
+            schedule.setFacilityId(facilityId);
+            schedule.setPatientId(request.getPatientId());
+            schedule.setTheaterRoom(request.getTheaterRoom());
+            schedule.setProcedureName(request.getProcedureName());
+            schedule.setLeadSurgeonId(request.getLeadSurgeonId());
+            schedule.setScheduledAt(request.getScheduledAt());
+            return surgeryRepo.save(schedule);
         }
 
         @PostMapping("/ot/surgeries/{id}/complete")

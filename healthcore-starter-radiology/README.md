@@ -26,6 +26,8 @@ Does not store raw DICOM binary pixel arrays locally (delegates binary storage/r
 - `POST /api/v1/ris/reports/{reportId}/acknowledge-critical`
 - `GET /api/v1/ris/reports/critical-unacknowledged`
 
+An amended report must reference a prior report for the same facility, patient, study, and worklist item.
+
 ## 7. FHIR / HL7 / Standards Mappings
 - Maps internal domain identifiers using UUIDv7 and standard clinical terminologies (LOINC, SNOMED CT, ICD-10/11, RxNorm, UCUM) where applicable.
 - See `docs/API_CONFORMANCE_REPORT.md` for verified FHIR R4, HL7 v2.5.1, IHE, and DICOMweb conformance boundaries.

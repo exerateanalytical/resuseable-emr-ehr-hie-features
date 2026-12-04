@@ -5,6 +5,8 @@
  */
 package com.opeshealth.healthcore.pharma.qms.domain;
 
+import org.hibernate.type.SqlTypes;
+import org.hibernate.annotations.JdbcTypeCode;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import jakarta.persistence.*;
 import org.hibernate.annotations.BatchSize;
@@ -123,7 +125,7 @@ public final class PharmaQmsEntities {
         @Column(name = "sample_stage", nullable = false, length = 32)
         private String sampleStage; // RAW_MATERIAL, IN_PROCESS, FINISHED_GOOD, STABILITY
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "test_results_json", nullable = false)
         private String testResultsJson;
 
@@ -200,15 +202,15 @@ public final class PharmaQmsEntities {
         @Column(name = "affected_batch_number", length = 64)
         private String affectedBatchNumber;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "description", nullable = false)
         private String description;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "root_cause")
         private String rootCause;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "capa_plan")
         private String capaPlan;
 
@@ -372,7 +374,7 @@ public final class PharmaQmsEntities {
         @Column(name = "actual_pull_date")
         private LocalDate actualPullDate;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "assay_summary_json")
         private String assaySummaryJson;
 

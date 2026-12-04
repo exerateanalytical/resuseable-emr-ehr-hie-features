@@ -11,9 +11,28 @@ package com.opeshealth.healthcore.mobile.sync
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class OfflineSyncMobileTest {
+
+    @Test
+    fun news2RequiresMeasuredVitalsAndRespiratoryAndConsciousnessContext() {
+        val safety = OfflineClinicalSafetyEngine
+        assertFailsWith<IllegalArgumentException> {
+            safety.computeNews2Score(37.0, 75, 16, 118, 98)
+        }
+        assertNull(safety.assessNews2ScaleOne(37.0, 75, null, 118, 98, false, "A"))
+        assertNull(safety.assessNews2ScaleOne(Double.NaN, 75, 16, 118, 98, false, "A"))
+        assertNull(safety.assessNews2ScaleOne(37.0, 75, 16, 118, 101, false, "A"))
+        assertEquals(OfflineClinicalSafetyEngine.News2Assessment(0, false),
+            safety.assessNews2ScaleOne(37.0, 75, 16, 118, 98, false, "A"))
+        assertEquals(OfflineClinicalSafetyEngine.News2Assessment(3, true),
+            safety.assessNews2ScaleOne(37.0, 75, 16, 118, 98, false, "C"))
+        assertEquals(OfflineClinicalSafetyEngine.News2Assessment(15, true),
+            safety.assessNews2ScaleOne(39.1, 131, 24, 110, 92, true, "C"))
+    }
 
     @Test
     fun hybridLogicalClockRemainsStrictlyMonotonicDespiteClockRegression() {

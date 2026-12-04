@@ -24,7 +24,7 @@ import com.opeshealth.healthcore.quickstart.service.ObservationService.Observati
 import com.opeshealth.healthcore.quickstart.service.PractitionerService;
 import com.opeshealth.healthcore.quickstart.service.PractitionerService.PractitionerSearchCriteria;
 import com.opeshealth.healthcore.quickstart.service.PractitionerService.PractitionerSearchResult;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import com.opeshealth.healthcore.service.PatientService;
 import com.opeshealth.healthcore.service.PatientService.PatientSearchCriteria;
 import com.opeshealth.healthcore.service.PatientService.PatientSearchResult;
@@ -120,7 +120,7 @@ public class FhirGraphQlController {
         PatientFilterInput f = filter != null
                 ? filter
                 : new PatientFilterInput(null, null, null, null, null, null, null, null, null, null, null, null, null);
-        UUID scopedFacility = f.facilityId() != null ? f.facilityId() : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = f.facilityId() != null ? f.facilityId() : FacilityContext.getFacilityId().orElse(null);
         List<StringSearchFilter> nameFilters = new ArrayList<>();
         if (f.name() != null && !f.name().isBlank()) nameFilters.add(StringSearchFilter.prefix(f.name()));
         if (f.nameContains() != null && !f.nameContains().isBlank()) nameFilters.add(StringSearchFilter.contains(f.nameContains()));
@@ -167,7 +167,7 @@ public class FhirGraphQlController {
         PractitionerFilterInput f = filter != null
                 ? filter
                 : new PractitionerFilterInput(null, null, null, null, null, null, null, null, null);
-        UUID scopedFacility = f.facilityId() != null ? f.facilityId() : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = f.facilityId() != null ? f.facilityId() : FacilityContext.getFacilityId().orElse(null);
         PractitionerSearchCriteria criteria = new PractitionerSearchCriteria(
                 f.id(),
                 scopedFacility,
@@ -204,7 +204,7 @@ public class FhirGraphQlController {
         EncounterFilterInput f = filter != null
                 ? filter
                 : new EncounterFilterInput(null, null, null, null, null, null, null, null, null, null);
-        UUID scopedFacility = f.facilityId() != null ? f.facilityId() : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = f.facilityId() != null ? f.facilityId() : FacilityContext.getFacilityId().orElse(null);
         EncounterSearchCriteria criteria = new EncounterSearchCriteria(
                 f.id(),
                 scopedFacility,
@@ -242,7 +242,7 @@ public class FhirGraphQlController {
         ObservationFilterInput f = filter != null
                 ? filter
                 : new ObservationFilterInput(null, null, null, null, null, null, null, null, null, null, null, null);
-        UUID scopedFacility = f.facilityId() != null ? f.facilityId() : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = f.facilityId() != null ? f.facilityId() : FacilityContext.getFacilityId().orElse(null);
         ObservationSearchCriteria criteria = new ObservationSearchCriteria(
                 f.id(),
                 scopedFacility,
@@ -279,7 +279,7 @@ public class FhirGraphQlController {
         }
         UUID scopedFacility = input.facilityId() != null
                 ? input.facilityId()
-                : FacilityTenantInterceptor.currentFacility();
+                : FacilityContext.getFacilityId().orElse(null);
         String json = FhirGraphQlTypes.toFhirPatientJson(input);
         Patient created = patientService.createFromFhirJson(scopedFacility, json);
         if (cdsHooksService != null) {
@@ -324,7 +324,7 @@ public class FhirGraphQlController {
         }
         UUID scopedFacility = input.facilityId() != null
                 ? input.facilityId()
-                : FacilityTenantInterceptor.currentFacility();
+                : FacilityContext.getFacilityId().orElse(null);
         String json = FhirGraphQlTypes.toFhirPractitionerJson(input);
         Practitioner created = practitionerService.createFromFhirJson(scopedFacility, json);
         return FhirGraphQlTypes.fromFhirPractitioner(created, scopedFacility);
@@ -350,7 +350,7 @@ public class FhirGraphQlController {
         }
         UUID scopedFacility = input.facilityId() != null
                 ? input.facilityId()
-                : FacilityTenantInterceptor.currentFacility();
+                : FacilityContext.getFacilityId().orElse(null);
         String json = FhirGraphQlTypes.toFhirEncounterJson(input);
         Encounter created = encounterService.createFromFhirJson(scopedFacility, json);
         if (cdsHooksService != null) {
@@ -371,7 +371,7 @@ public class FhirGraphQlController {
         String json = FhirGraphQlTypes.toFhirEncounterJson(input);
         Encounter updated = encounterService.updateFromFhirJson(id, json, expectedVersion);
         if (cdsHooksService != null) {
-            cdsHooksService.triggerEncounterInteraction(updated, FacilityTenantInterceptor.currentFacility());
+            cdsHooksService.triggerEncounterInteraction(updated, FacilityContext.getFacilityId().orElse(null));
         }
         return FhirGraphQlTypes.fromFhirEncounter(updated);
     }
@@ -396,7 +396,7 @@ public class FhirGraphQlController {
         }
         UUID scopedFacility = input.facilityId() != null
                 ? input.facilityId()
-                : FacilityTenantInterceptor.currentFacility();
+                : FacilityContext.getFacilityId().orElse(null);
         String json = FhirGraphQlTypes.toFhirObservationJson(input);
         Observation created = observationService.createFromFhirJson(scopedFacility, json);
         if (cdsHooksService != null) {

@@ -62,7 +62,8 @@ public final class OrdersResultsEntities {
         LOW,
         HIGH,
         CRITICAL_LOW,
-        CRITICAL_HIGH
+        CRITICAL_HIGH,
+        UNKNOWN
     }
 
     @Entity
@@ -87,8 +88,7 @@ public final class OrdersResultsEntities {
         private String clinicalIndication;
 
         /** Semicolon-delimited order items in format DOMAIN|CODE|DISPLAY|PRIORITY. */
-        @Lob
-        @Column(name = "items_spec", nullable = false)
+        @Column(name = "items_spec", nullable = false, length = org.hibernate.Length.LONG32)
         private String itemsSpec;
 
         @Column(name = "active", nullable = false)
@@ -303,7 +303,7 @@ public final class OrdersResultsEntities {
 
         @Enumerated(EnumType.STRING)
         @Column(name = "abnormal_flag", nullable = false, length = 24)
-        private AbnormalFlag abnormalFlag = AbnormalFlag.NORMAL;
+        private AbnormalFlag abnormalFlag = AbnormalFlag.UNKNOWN;
 
         @Enumerated(EnumType.STRING)
         @Column(name = "status", nullable = false, length = 24)

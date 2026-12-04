@@ -6,6 +6,8 @@
 package com.opeshealth.healthcore.workflow.journey;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
@@ -65,9 +67,28 @@ public class PatientJourneyOrchestratorService {
     public interface NotificationProviderAdapterSpi {
         boolean supports(NotificationChannel channel);
         ProviderSubmissionResult submit(DurableNotificationEntity notification);
+
+        /**
+         * Verify delivery against the provider's authenticated evidence for this submission.
+         * Implementations must match the receipt to the stored submission and confirm a delivered state.
+         */
+        default boolean verifiesDelivery(String submissionId, String deliveryReceiptId) {
+            return false;
+        }
     }
 
     public record ProviderSubmissionResult(boolean accepted, String providerReceiptId, String errorDetail) {}
+
+    /**
+     * Optional integration port: keeps the generic workflow SDK independent of the
+     * queue starter. A consumer supplies a durable, idempotent adapter when it
+     * wants automatic departmental worklists.
+     */
+    public interface OrderRoutingQueueProvisioningSpi {
+        UUID createOrGetQueueEntry(DepartmentOrderRoutingEntity routing, boolean emergency, String actorId);
+        void synchronizeFinancialClearance(DepartmentOrderRoutingEntity routing);
+        void requireQueueCompleted(DepartmentOrderRoutingEntity routing);
+    }
 
     public record RouteSignedOrderCommand(
             UUID facilityId,
@@ -133,7 +154,10 @@ public class PatientJourneyOrchestratorService {
     private final OutboxRelayService.OutboxRepository outboxRepo;
     private final WorkflowBillingClearancePolicySpi billingPolicy;
     private final List<NotificationProviderAdapterSpi> notificationAdapters;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final OrderRoutingQueueProvisioningSpi queueProvisioningSpi;
+    private final ObjectMapper objectMapper = new ObjectMapper()
+            .registerModule(new JavaTimeModule())
+            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
 
     public PatientJourneyOrchestratorService(
             WorkflowOrchestrationService workflowService,
@@ -145,6 +169,22 @@ public class PatientJourneyOrchestratorService {
             OutboxRelayService.OutboxRepository outboxRepo,
             WorkflowBillingClearancePolicySpi billingPolicy,
             List<NotificationProviderAdapterSpi> notificationAdapters) {
+        this(workflowService, subflowRepo, routingRepo, inboxRepo, notificationRepo,
+                processedEventRepo, outboxRepo, billingPolicy, notificationAdapters, null);
+    }
+
+    /** Constructor used by auto-configuration when a departmental queue bridge exists. */
+    public PatientJourneyOrchestratorService(
+            WorkflowOrchestrationService workflowService,
+            WorkflowSubflowLinkRepository subflowRepo,
+            DepartmentOrderRoutingRepository routingRepo,
+            ClinicianResultInboxRepository inboxRepo,
+            DurableNotificationRepository notificationRepo,
+            DurableProcessedEventRepository processedEventRepo,
+            OutboxRelayService.OutboxRepository outboxRepo,
+            WorkflowBillingClearancePolicySpi billingPolicy,
+            List<NotificationProviderAdapterSpi> notificationAdapters,
+            OrderRoutingQueueProvisioningSpi queueProvisioningSpi) {
         this.workflowService = workflowService;
         this.subflowRepo = subflowRepo;
         this.routingRepo = routingRepo;
@@ -154,6 +194,7 @@ public class PatientJourneyOrchestratorService {
         this.outboxRepo = outboxRepo;
         this.billingPolicy = billingPolicy != null ? billingPolicy : new DefaultFacilityBillingClearancePolicy();
         this.notificationAdapters = notificationAdapters != null ? List.copyOf(notificationAdapters) : List.of();
+        this.queueProvisioningSpi = queueProvisioningSpi;
     }
 
     /**
@@ -234,13 +275,32 @@ public class PatientJourneyOrchestratorService {
     public DepartmentOrderRoutingEntity routeSignedOrder(
             RouteSignedOrderCommand cmd, FacilityBillingPolicyConfig facilityConfig) {
         Objects.requireNonNull(cmd, "RouteSignedOrderCommand is required");
+        if (cmd.facilityId() == null || cmd.patientId() == null || cmd.encounterId() == null
+                || cmd.orderId() == null || cmd.targetDepartment() == null
+                || cmd.actorId() == null || cmd.actorId().isBlank()) {
+            throw new IllegalArgumentException(
+                    "Facility, patient, encounter, signed order, target department and actor are required");
+        }
+        if (cmd.billedAmountMinor() < 0 || cmd.paidAmountMinor() < 0) {
+            throw new IllegalArgumentException("Order amounts cannot be negative");
+        }
         String idempKey = (cmd.idempotencyKey() != null && !cmd.idempotencyKey().isBlank())
                 ? cmd.idempotencyKey()
                 : "ROUTE-" + cmd.orderId() + "-" + cmd.targetDepartment().name();
 
-        Optional<DepartmentOrderRoutingEntity> existing = routingRepo.findByFacilityIdAndIdempotencyKey(cmd.facilityId(), idempKey);
+        Optional<DepartmentOrderRoutingEntity> existing =
+                routingRepo.findByFacilityIdAndIdempotencyKey(cmd.facilityId(), idempKey);
         if (existing.isPresent()) {
-            return existing.get();
+            verifySameRouteIdentity(existing.get(), cmd);
+            return ensureDepartmentQueue(existing.get(), cmd.emergencyUrgent(), cmd.actorId());
+        }
+        // The domain maps one clinical order to a single department routing.
+        // Replaying the order with a new idempotency key must not create a second task.
+        Optional<DepartmentOrderRoutingEntity> previousOrder =
+                routingRepo.findByFacilityIdAndOrderId(cmd.facilityId(), cmd.orderId());
+        if (previousOrder.isPresent()) {
+            verifySameRouteIdentity(previousOrder.get(), cmd);
+            return ensureDepartmentQueue(previousOrder.get(), cmd.emergencyUrgent(), cmd.actorId());
         }
 
         ServiceClearanceCategory cat = switch (cmd.targetDepartment()) {
@@ -305,6 +365,7 @@ public class PatientJourneyOrchestratorService {
         routing.setIdempotencyKey(idempKey);
 
         DepartmentOrderRoutingEntity saved = routingRepo.save(routing);
+        saved = ensureDepartmentQueue(saved, cmd.emergencyUrgent(), cmd.actorId());
 
         CanonicalWorkflowEventType deptEvent = switch (cmd.targetDepartment()) {
             case LABORATORY -> CanonicalWorkflowEventType.LaboratoryOrderAccepted;
@@ -320,6 +381,40 @@ public class PatientJourneyOrchestratorService {
     }
 
     /**
+     * Creates the operational department queue entry in the SAME transaction as the
+     * routing record, or links a previously committed idempotent queue task.
+     *
+     * External pharmacy handoffs are deliberately not inserted into an in-house
+     * dispensing queue. They must have their own authenticated external adapter.
+     */
+    private DepartmentOrderRoutingEntity ensureDepartmentQueue(
+            DepartmentOrderRoutingEntity routing, boolean emergency, String actorId) {
+        if (queueProvisioningSpi == null || routing.getQueueEntryId() != null
+                || routing.getTargetDepartment() == OrderTargetDepartment.EXTERNAL_PHARMACY) {
+            return routing;
+        }
+        UUID queueId = queueProvisioningSpi.createOrGetQueueEntry(routing, emergency, actorId);
+        if (queueId == null) {
+            throw new IllegalStateException("Internal departmental routing was not provisioned into a queue");
+        }
+        routing.setQueueEntryId(queueId);
+        return routingRepo.save(routing);
+    }
+
+    private static void verifySameRouteIdentity(
+            DepartmentOrderRoutingEntity previous, RouteSignedOrderCommand command) {
+        if (!Objects.equals(previous.getFacilityId(), command.facilityId())
+                || !Objects.equals(previous.getPatientId(), command.patientId())
+                || !Objects.equals(previous.getEncounterId(), command.encounterId())
+                || !Objects.equals(previous.getOrderId(), command.orderId())
+                || previous.getTargetDepartment() != command.targetDepartment()
+                || !Objects.equals(previous.getExternalPharmacyCode(), command.externalPharmacyCode())) {
+            throw new SecurityException(
+                    "Routing replay conflicts with the original patient, encounter, order or department");
+        }
+    }
+
+    /**
      * Section 5 &amp; 10 — Idempotent payment confirmation releasing a financially held clinical order
      * without duplicating orders, routing tasks, or financial postings on event replay.
      */
@@ -328,13 +423,28 @@ public class PatientJourneyOrchestratorService {
     public DepartmentOrderRoutingEntity confirmPaymentAndReleaseOrder(
             UUID facilityId, UUID orderId, PaymentClearanceOutcome confirmedOutcome,
             String paymentIdempotencyKey, String actorId) {
+        if (facilityId == null || orderId == null || confirmedOutcome == null
+                || !confirmedOutcome.permitsFulfillmentActivation()
+                || paymentIdempotencyKey == null || paymentIdempotencyKey.isBlank()
+                || actorId == null || actorId.isBlank()) {
+            throw new IllegalArgumentException(
+                    "Verified eligible clearance, signed order, actor and stable payment event key required");
+        }
         DepartmentOrderRoutingEntity routing = routingRepo.findByFacilityIdAndOrderId(facilityId, orderId)
                 .orElseThrow(() -> new NoSuchElementException("Order routing task not found for order " + orderId));
         if (!facilityId.equals(routing.getFacilityId())) {
             throw new SecurityException("Cross-facility payment release denied");
         }
+        if (routing.getRoutingStatus() == OrderRoutingStatus.COMPLETED
+                || routing.getRoutingStatus() == OrderRoutingStatus.CANCELLED) {
+            throw new IllegalStateException("Completed or cancelled work cannot receive another payment release");
+        }
         if (processedEventRepo.findByFacilityIdAndIdempotencyKey(facilityId, paymentIdempotencyKey).isPresent()) {
-            return routing; // Idempotent replay: no duplicate state transition or event emission
+            if (routing.getFinancialClearance() != confirmedOutcome
+                    || routing.getRoutingStatus() == OrderRoutingStatus.ROUTED_AWAITING_CLEARANCE) {
+                throw new SecurityException("Payment replay key does not match the original cleared order state");
+            }
+            return routing; // Idempotent replay: no duplicate state transition or event emission.
         }
 
         DurableProcessedEventEntity proc = new DurableProcessedEventEntity();
@@ -349,6 +459,12 @@ public class PatientJourneyOrchestratorService {
             routing.setRoutingStatus(OrderRoutingStatus.ACTIVE_IN_DEPARTMENT);
         }
         DepartmentOrderRoutingEntity saved = routingRepo.save(routing);
+        if (queueProvisioningSpi != null
+                && routing.getTargetDepartment() != OrderTargetDepartment.EXTERNAL_PHARMACY) {
+            saved = ensureDepartmentQueue(saved,
+                    confirmedOutcome == PaymentClearanceOutcome.EMERGENCY_OVERRIDE, actorId);
+            queueProvisioningSpi.synchronizeFinancialClearance(saved);
+        }
         emitCanonicalEvent(CanonicalDomainEventEnvelope.create(
                 CanonicalWorkflowEventType.ServiceCleared, facilityId, routing.getPatientId(),
                 routing.getEncounterId(), orderId, routing.getParentWorkflowId(), null,
@@ -360,8 +476,23 @@ public class PatientJourneyOrchestratorService {
     public DepartmentOrderRoutingEntity markRoutedOrderCompleted(UUID facilityId, UUID orderId) {
         DepartmentOrderRoutingEntity routing = routingRepo.findByFacilityIdAndOrderId(facilityId, orderId)
                 .orElseThrow(() -> new NoSuchElementException("Order routing task not found for order " + orderId));
-        if (routing.getRoutingStatus() == OrderRoutingStatus.ROUTED_AWAITING_CLEARANCE) {
-            throw new IllegalStateException("Cannot fulfill order while financial hold is active: " + routing.getFinancialClearance());
+        if (routing.getRoutingStatus() == OrderRoutingStatus.COMPLETED) {
+            return routing; // Durable retry must preserve the first completion timestamp.
+        }
+        if (routing.getFinancialClearance() == null
+                || !routing.getFinancialClearance().permitsFulfillmentActivation()
+                || (routing.getRoutingStatus() != OrderRoutingStatus.ACTIVE_IN_DEPARTMENT
+                    && routing.getRoutingStatus() != OrderRoutingStatus.IN_PROGRESS)) {
+            throw new IllegalStateException(
+                    "Order cannot be completed in state " + routing.getRoutingStatus()
+                    + " with clearance " + routing.getFinancialClearance());
+        }
+        if (queueProvisioningSpi != null
+                && routing.getTargetDepartment() != OrderTargetDepartment.EXTERNAL_PHARMACY) {
+            if (routing.getQueueEntryId() == null) {
+                throw new IllegalStateException("Order cannot be completed without a linked departmental queue entry");
+            }
+            queueProvisioningSpi.requireQueueCompleted(routing);
         }
         routing.setRoutingStatus(OrderRoutingStatus.COMPLETED);
         routing.setCompletedAt(Instant.now());
@@ -377,10 +508,26 @@ public class PatientJourneyOrchestratorService {
     @ClinicalAudit(action = "CLINICIAN_INBOX_DELIVER_RESULT", resourceType = "ClinicianResultInbox")
     public ClinicianResultInboxEntity deliverVerifiedResultToClinicianInbox(DeliverResultToInboxCommand cmd) {
         Objects.requireNonNull(cmd, "DeliverResultToInboxCommand is required");
+        if (cmd.facilityId() == null || cmd.patientId() == null || cmd.encounterId() == null
+                || cmd.orderId() == null || cmd.resultId() == null
+                || cmd.resultDomain() == null || cmd.resultDomain().isBlank()
+                || cmd.responsibleClinicianId() == null || cmd.responsibleClinicianId().isBlank()) {
+            throw new IllegalArgumentException("Verified result must identify facility, patient, encounter, order, result, domain and responsible clinician");
+        }
         Optional<ClinicianResultInboxEntity> existing = inboxRepo
                 .findByFacilityIdAndResultIdAndResponsibleClinicianId(cmd.facilityId(), cmd.resultId(), cmd.responsibleClinicianId());
-        if (existing.isPresent() && !cmd.amendedResult()) {
-            return existing.get();
+        if (existing.isPresent()) {
+            ClinicianResultInboxEntity original = existing.get();
+            if (!Objects.equals(original.getFacilityId(), cmd.facilityId())
+                    || !Objects.equals(original.getPatientId(), cmd.patientId())
+                    || !Objects.equals(original.getEncounterId(), cmd.encounterId())
+                    || !Objects.equals(original.getOrderId(), cmd.orderId())
+                    || !Objects.equals(original.getResultDomain(), cmd.resultDomain())) {
+                throw new SecurityException("Result replay attempts to change a patient's original order/encounter");
+            }
+            if (!cmd.amendedResult()) {
+                return original;
+            }
         }
 
         ClinicianResultInboxEntity item = existing.orElseGet(ClinicianResultInboxEntity::new);
@@ -395,6 +542,13 @@ public class PatientJourneyOrchestratorService {
         item.setFallbackClinicianId(cmd.fallbackClinicianId());
         item.setCriticalFlag(cmd.criticalResult());
         item.setAmendedResult(cmd.amendedResult());
+        if (cmd.amendedResult()) {
+            // Any amended result, including a *critical* amendment, invalidates the
+            // previous clinician acknowledgment and must trigger a fresh review.
+            item.setAcknowledgedAt(null);
+            item.setAcknowledgedBy(null);
+            item.setAcknowledgmentNotes(null);
+        }
         // Creating an inbox task does not prove that an electronic notification was sent.
         item.setElectronicNotificationSent(false);
         item.setReturnToQueueRequired(cmd.returnToQueueRequired());
@@ -436,7 +590,21 @@ public class PatientJourneyOrchestratorService {
         if (clinicianId == null || clinicianId.isBlank()) {
             throw new IllegalArgumentException("Acknowledging clinicianId is required");
         }
-        item.setAcknowledgedBy(clinicianId);
+        if (!clinicianId.trim().equals(item.getResponsibleClinicianId())) {
+            throw new SecurityException("Only the currently responsible clinician may acknowledge this result");
+        }
+        if (item.isCriticalFlag() && (notes == null || notes.isBlank())) {
+            throw new IllegalArgumentException("Critical results require documented clinician review/read-back notes");
+        }
+        if (item.getAcknowledgedAt() != null) {
+            if (clinicianId.trim().equals(item.getAcknowledgedBy())
+                    && ((markResolved && item.getInboxStatus() == ClinicianInboxStatus.RESOLVED)
+                    || (!markResolved && item.getInboxStatus() == ClinicianInboxStatus.ACKNOWLEDGED))) {
+                return item; // Repeat receipt does not rewrite the original timestamp or emit duplicate events.
+            }
+            throw new IllegalStateException("Result is already acknowledged; use a governed follow-up transition");
+        }
+        item.setAcknowledgedBy(clinicianId.trim());
         item.setAcknowledgedAt(Instant.now());
         item.setAcknowledgmentNotes(notes);
         item.setInboxStatus(markResolved ? ClinicianInboxStatus.RESOLVED : ClinicianInboxStatus.ACKNOWLEDGED);
@@ -455,11 +623,14 @@ public class PatientJourneyOrchestratorService {
                 .findByCriticalFlagTrueAndAcknowledgedAtIsNullAndEscalationDeadlineAtBefore(now != null ? now : Instant.now());
         for (ClinicianResultInboxEntity item : overdue) {
             if (item.getInboxStatus() == ClinicianInboxStatus.ESCALATED
+                    || item.getInboxStatus() == ClinicianInboxStatus.OVERDUE
                     || item.getInboxStatus() == ClinicianInboxStatus.RESOLVED) {
                 continue; // Avoid repeat escalation on each SLA scan.
             }
-            item.setInboxStatus(ClinicianInboxStatus.ESCALATED);
-            if (item.getFallbackClinicianId() != null && !item.getFallbackClinicianId().isBlank()) {
+            boolean hasFallback = item.getFallbackClinicianId() != null
+                    && !item.getFallbackClinicianId().isBlank();
+            item.setInboxStatus(hasFallback ? ClinicianInboxStatus.ESCALATED : ClinicianInboxStatus.OVERDUE);
+            if (hasFallback) {
                 item.setResponsibleClinicianId(item.getFallbackClinicianId());
             }
             inboxRepo.save(item);
@@ -481,22 +652,45 @@ public class PatientJourneyOrchestratorService {
     @ClinicalAudit(action = "NOTIFICATION_DISPATCH", resourceType = "DurableNotification")
     public DurableNotificationEntity dispatchDurableNotification(RequestDurableNotificationCommand cmd) {
         Objects.requireNonNull(cmd, "RequestDurableNotificationCommand is required");
-        String idempKey = (cmd.idempotencyKey() != null && !cmd.idempotencyKey().isBlank())
-                ? cmd.idempotencyKey()
-                : "NOTIF-" + cmd.patientId() + "-" + cmd.templateCode() + "-" + UuidV7Generator.nextUuid();
+        if (cmd.facilityId() == null || cmd.patientId() == null || cmd.encounterId() == null
+                || cmd.templateCode() == null || cmd.templateCode().isBlank()
+                || cmd.idempotencyKey() == null || cmd.idempotencyKey().isBlank()) {
+            throw new IllegalArgumentException(
+                    "Facility, patient, encounter, template and stable idempotency key are required");
+        }
+        String idempKey = cmd.idempotencyKey().trim();
 
         Optional<DurableNotificationEntity> existing = notificationRepo
                 .findByFacilityIdAndIdempotencyKey(cmd.facilityId(), idempKey);
         if (existing.isPresent()) {
-            return existing.get();
+            DurableNotificationEntity previous = existing.get();
+            NotificationChannel requestedChannel =
+                    cmd.channel() != null ? cmd.channel() : NotificationChannel.SMS;
+            if (!Objects.equals(previous.getFacilityId(), cmd.facilityId())
+                    || !Objects.equals(previous.getPatientId(), cmd.patientId())
+                    || !Objects.equals(previous.getEncounterId(), cmd.encounterId())
+                    || !Objects.equals(previous.getTemplateCode(), cmd.templateCode())
+                    || previous.getChannel() != requestedChannel
+                    || !Objects.equals(previous.getRecipientAddress(),
+                            cmd.recipientAddress() == null ? null : cmd.recipientAddress().trim())
+                    || previous.isEmergencyOverride() != cmd.emergencyOverride()) {
+                throw new SecurityException(
+                        "Notification idempotency key conflicts with the original patient, recipient or purpose");
+            }
+            return previous;
         }
 
         if (cmd.recipientAddress() == null || cmd.recipientAddress().isBlank()
                 || FORBIDDEN_PLACEHOLDER_RECIPIENTS.contains(cmd.recipientAddress().trim().toLowerCase(Locale.ROOT))) {
             throw new IllegalArgumentException("Valid real recipient address is required; placeholder addresses are forbidden");
         }
-        if (cmd.containsRawClinicalDiagnosis() && !cmd.emergencyOverride()) {
-            throw new IllegalArgumentException("Routine patient notifications must not disclose raw sensitive diagnoses");
+        if (cmd.containsRawClinicalDiagnosis()) {
+            throw new IllegalArgumentException(
+                    "Patient-facing notification messages cannot disclose raw clinical diagnoses, including emergencies");
+        }
+        if (cmd.emergencyOverride() && !"CRITICAL_FOLLOWUP".equalsIgnoreCase(cmd.templateCode())) {
+            throw new SecurityException(
+                    "Emergency consent override is restricted to critical follow-up communication");
         }
 
         String lang = "fr".equalsIgnoreCase(cmd.languageCode()) ? "fr" : "en";
@@ -527,14 +721,24 @@ public class PatientJourneyOrchestratorService {
 
         if (adapter.isPresent()) {
             entity.setAttemptCount(1);
-            ProviderSubmissionResult res = adapter.get().submit(entity);
-            if (res.accepted()) {
-                entity.setDeliveryState(NotificationDeliveryState.SUBMITTED_TO_PROVIDER);
-                entity.setProviderReceiptId(res.providerReceiptId());
-                entity.setSubmittedAt(Instant.now());
-            } else {
+            try {
+                ProviderSubmissionResult res = adapter.get().submit(entity);
+                if (res != null && res.accepted()
+                        && res.providerReceiptId() != null && !res.providerReceiptId().isBlank()) {
+                    entity.setDeliveryState(NotificationDeliveryState.SUBMITTED_TO_PROVIDER);
+                    entity.setProviderReceiptId(res.providerReceiptId().trim());
+                    entity.setSubmittedAt(Instant.now());
+                } else {
+                    entity.setDeliveryState(NotificationDeliveryState.RETRYING);
+                    // Provider details can contain PHI; retain only a stable, bounded reason.
+                    entity.setLastError("NO_PROVIDER_ACCEPTANCE_RECEIPT");
+                }
+            } catch (RuntimeException providerFailure) {
+                // Do not put provider exception messages (which may contain patient data) in the ledger.
+                // A real integration must use a committed outbox and provider idempotency keys to
+                // handle ambiguous send outcomes; this fallback only avoids false delivery claims.
                 entity.setDeliveryState(NotificationDeliveryState.RETRYING);
-                entity.setLastError(res.errorDetail());
+                entity.setLastError("PROVIDER_SUBMISSION_UNCONFIRMED");
             }
         }
         return notificationRepo.save(entity);
@@ -551,14 +755,28 @@ public class PatientJourneyOrchestratorService {
         if (receiptId == null || receiptId.isBlank()) {
             throw new IllegalArgumentException("A non-empty provider delivery receipt is required");
         }
+        String normalizedReceipt = receiptId.trim();
         if (entity.getDeliveryState() == NotificationDeliveryState.DELIVERED) {
-            return entity; // Duplicate confirmed receipt is idempotent.
+            if (!normalizedReceipt.equals(entity.getProviderReceiptId())) {
+                throw new SecurityException("Delivery receipt conflicts with the original confirmed receipt");
+            }
+            return entity; // Exact retry cannot rewrite a previously confirmed delivery.
         }
-        if (entity.getDeliveryState() != NotificationDeliveryState.SUBMITTED_TO_PROVIDER) {
-            throw new IllegalStateException("Cannot confirm delivery of notification in state " + entity.getDeliveryState());
+        if (entity.getDeliveryState() != NotificationDeliveryState.SUBMITTED_TO_PROVIDER
+                || entity.getProviderReceiptId() == null
+                || entity.getProviderReceiptId().isBlank()) {
+            throw new IllegalStateException("Cannot confirm delivery without a recorded provider submission receipt");
+        }
+        boolean verified = notificationAdapters.stream()
+                .filter(adapter -> adapter.supports(entity.getChannel()))
+                .findFirst()
+                .map(adapter -> adapter.verifiesDelivery(entity.getProviderReceiptId(), normalizedReceipt))
+                .orElse(false);
+        if (!verified) {
+            throw new SecurityException("Notification delivery could not be verified by its provider");
         }
         entity.setDeliveryState(NotificationDeliveryState.DELIVERED);
-        entity.setProviderReceiptId(receiptId);
+        entity.setProviderReceiptId(normalizedReceipt);
         entity.setDeliveredAt(Instant.now());
         return notificationRepo.save(entity);
     }

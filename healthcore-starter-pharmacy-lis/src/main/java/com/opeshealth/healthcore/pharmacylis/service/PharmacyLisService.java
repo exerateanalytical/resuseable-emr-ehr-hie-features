@@ -21,7 +21,9 @@ import com.opeshealth.healthcore.terminology.cdss.CdsHooksEngine;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.context.event.EventListener;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -42,6 +44,7 @@ import java.util.*;
 public class PharmacyLisService {
 
     public interface MedicationBatchRepository extends JpaRepository<MedicationBatchEntity, UUID> {
+        List<MedicationBatchEntity> findByFacilityId(UUID facilityId);
         List<MedicationBatchEntity> findByFacilityIdAndDrugCodeAndQuarantinedFalseAndExpiryDateAfterOrderByExpiryDateAsc(
                 UUID facilityId, String drugCode, LocalDate minExpiry);
         List<MedicationBatchEntity> findByFacilityIdAndExpiryDateBefore(UUID facilityId, LocalDate cutoff);
@@ -51,7 +54,7 @@ public class PharmacyLisService {
          * under concurrent dispensing requests across multiple threads or service replicas.
          */
         @Modifying
-        @Query("UPDATE MedicationBatchEntity b SET b.quantityOnHand = b.quantityOnHand - :qty, b.version = b.version + 1 "
+        @Query("UPDATE #{#entityName} b SET b.quantityOnHand = b.quantityOnHand - :qty, b.version = b.version + 1 "
                 + "WHERE b.id = :id AND b.facilityId = :facilityId AND b.quarantined = false AND b.quantityOnHand >= :qty")
         int decrementStockAtomically(
                 @Param("id") UUID id,
@@ -60,18 +63,24 @@ public class PharmacyLisService {
     }
 
     public interface PharmacyDispenseRepository extends JpaRepository<PharmacyDispenseEntity, UUID> {
+        List<PharmacyDispenseEntity> findByFacilityId(UUID facilityId);
         @Modifying
-        @Query("UPDATE PharmacyDispenseEntity p SET p.patientId = :survivorId WHERE p.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} p SET p.patientId = :survivorId WHERE p.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
     public interface LabSpecimenRepository extends JpaRepository<LabSpecimenEntity, UUID> {
         @Modifying
-        @Query("UPDATE LabSpecimenEntity l SET l.patientId = :survivorId WHERE l.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} l SET l.patientId = :survivorId WHERE l.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
     public interface DiagnosticReportRepository extends JpaRepository<DiagnosticReportEntity, UUID> {
+        Optional<DiagnosticReportEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+
+        @Lock(LockModeType.PESSIMISTIC_WRITE)
+        Optional<DiagnosticReportEntity> findForUpdateByIdAndFacilityId(UUID id, UUID facilityId);
+
         @Modifying
-        @Query("UPDATE DiagnosticReportEntity r SET r.patientId = :survivorId WHERE r.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} r SET r.patientId = :survivorId WHERE r.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
 

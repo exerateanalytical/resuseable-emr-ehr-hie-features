@@ -9,6 +9,8 @@
 package com.opeshealth.healthcore.mobile.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -40,9 +42,10 @@ data class MobileSyncConflictItem(
  */
 object ClinicalMobileSafetyRules {
 
-    fun classifyNews2EscalationBand(score: Int): String = when {
+    fun classifyNews2EscalationBand(score: Int, singleParameterScoreOfThree: Boolean = false): String = when {
         score >= 7 -> "HIGH — Emergency Clinical Response"
         score >= 5 -> "MEDIUM — Urgent Clinician Review"
+        singleParameterScoreOfThree -> "SINGLE PARAMETER SCORE OF 3 — Clinical Review"
         score >= 1 -> "LOW — Registered Nurse Assessment"
         else -> "BASELINE — Routine Monitoring"
     }
@@ -53,10 +56,14 @@ object ClinicalMobileSafetyRules {
         expectedDose: String,
         scannedWristband: String,
         scannedDrugBarcode: String,
-        doseToAdminister: String
+        doseToAdminister: String,
+        expectedRoute: String? = null,
+        routeToAdminister: String? = null,
+        administrationWindow: LongRange? = null,
+        assessedAtEpochMillis: Long? = null
     ): MobileFiveRightsCheckResult {
         val wb = scannedWristband.trim()
-        if (wb != expectedPatientId && wb != "WB:$expectedPatientId") {
+        if (expectedPatientId.isBlank() || (wb != expectedPatientId && wb != "WB:$expectedPatientId")) {
             return MobileFiveRightsCheckResult(false, "Right Patient FAILED: Wristband does not match selected patient.")
         }
         val expectedCode = expectedDrugCode.trim().uppercase()
@@ -65,14 +72,21 @@ object ClinicalMobileSafetyRules {
             drug == expectedCode ||
                 drug == "RX:$expectedCode" ||
                 drug == "NDC:$expectedCode" ||
-                drug == "GTIN:$expectedCode" ||
-                drug.endsWith(":$expectedCode")
+                drug == "GTIN:$expectedCode"
             )
         if (!drugOk) {
             return MobileFiveRightsCheckResult(false, "Right Medication FAILED: Scanned drug barcode does not match active order.")
         }
         if (doseToAdminister.isBlank() || !doseToAdminister.trim().equals(expectedDose.trim(), ignoreCase = true)) {
             return MobileFiveRightsCheckResult(false, "Right Dose FAILED: Entered dose does not match ordered dose ($expectedDose).")
+        }
+        if (expectedRoute.isNullOrBlank() || routeToAdminister.isNullOrBlank()
+            || !routeToAdminister.trim().equals(expectedRoute.trim(), ignoreCase = true)) {
+            return MobileFiveRightsCheckResult(false, "Right Route FAILED: Confirm the route specified on the active order.")
+        }
+        if (administrationWindow == null || assessedAtEpochMillis == null
+            || assessedAtEpochMillis !in administrationWindow) {
+            return MobileFiveRightsCheckResult(false, "Right Time FAILED: The dose must be in its authorized administration window.")
         }
         return MobileFiveRightsCheckResult(true, null)
     }
@@ -91,33 +105,41 @@ fun VitalsNews2CaptureScreen(
     patient: PatientQueueItem?,
     onRecordVitalsOffline: (patientId: String, news2Score: Int, summaryJson: String) -> Unit
 ) {
-    var tempText by remember { mutableStateOf("37.2") }
-    var hrText by remember { mutableStateOf("84") }
-    var rrText by remember { mutableStateOf("18") }
-    var sbpText by remember { mutableStateOf("118") }
-    var spo2Text by remember { mutableStateOf("97") }
+    var tempText by remember(patient?.id) { mutableStateOf("") }
+    var hrText by remember(patient?.id) { mutableStateOf("") }
+    var rrText by remember(patient?.id) { mutableStateOf("") }
+    var sbpText by remember(patient?.id) { mutableStateOf("") }
+    var spo2Text by remember(patient?.id) { mutableStateOf("") }
+    var oxygenText by remember(patient?.id) { mutableStateOf("") }
+    var consciousness by remember(patient?.id) { mutableStateOf("") }
+    var scaleOneConfirmed by remember(patient?.id) { mutableStateOf(false) }
 
-    val temp = tempText.toDoubleOrNull() ?: 37.0
-    val hr = hrText.toIntOrNull() ?: 75
-    val rr = rrText.toIntOrNull() ?: 16
-    val sbp = sbpText.toIntOrNull() ?: 120
-    val spo2 = spo2Text.toIntOrNull() ?: 98
+    val temp = tempText.trim().toDoubleOrNull()
+    val hr = hrText.trim().toIntOrNull()
+    val rr = rrText.trim().toIntOrNull()
+    val sbp = sbpText.trim().toIntOrNull()
+    val spo2 = spo2Text.trim().toIntOrNull()
+    val oxygen = when (oxygenText.trim().uppercase()) {
+        "YES" -> true
+        "NO" -> false
+        else -> null
+    }
+    val acvpu = consciousness.trim().uppercase()
+    val assessment = if (scaleOneConfirmed) OfflineClinicalSafetyEngine.assessNews2ScaleOne(
+        temp, hr, rr, sbp, spo2, oxygen, acvpu
+    ) else null
 
-    val news2 = OfflineClinicalSafetyEngine.computeNews2Score(temp, hr, rr, sbp, spo2)
-    val band = ClinicalMobileSafetyRules.classifyNews2EscalationBand(news2)
-
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("Bedside Vitals & NEWS2 Capture", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
         Text("Patient: ${patient?.fullName ?: "Select a patient"} (${patient?.mrn ?: "—"})")
 
-        Surface(
-            color = if (news2 >= 7) Color(0xFFFEE2E2) else if (news2 >= 5) Color(0xFFFEF3C7) else Color(0xFFDCFCE7),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Text("NEWS2 Score: $news2", fontWeight = FontWeight.Bold)
-                Text(band, style = MaterialTheme.typography.bodySmall)
-            }
+        if (assessment == null) {
+            Text("NEWS2 unavailable. Enter measured vitals, oxygen use, and ACVPU and confirm Scale 1 applies.")
+        } else {
+            Text("NEWS2 Scale 1 score: ${assessment.score}", fontWeight = FontWeight.Bold)
+            Text(ClinicalMobileSafetyRules.classifyNews2EscalationBand(
+                assessment.score, assessment.hasSingleParameterScoreOfThree
+            ))
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
@@ -130,11 +152,21 @@ fun VitalsNews2CaptureScreen(
             OutlinedTextField(value = spo2Text, onValueChange = { spo2Text = it }, label = { Text("SpO2 %") }, modifier = Modifier.weight(1f))
         }
 
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(value = oxygenText, onValueChange = { oxygenText = it }, label = { Text("Oxygen (yes/no)") }, modifier = Modifier.weight(1f))
+            OutlinedTextField(value = consciousness, onValueChange = { consciousness = it }, label = { Text("ACVPU") }, modifier = Modifier.weight(1f))
+        }
+        Row {
+            Checkbox(checked = scaleOneConfirmed, onCheckedChange = { scaleOneConfirmed = it })
+            Text("NEWS2 Scale 1 applies to this patient")
+        }
+
         Button(
+            enabled = patient != null && assessment != null,
             onClick = {
-                patient?.let {
-                    val json = """{"tempC":$temp,"hr":$hr,"rr":$rr,"sbp":$sbp,"spo2":$spo2,"news2":$news2}"""
-                    onRecordVitalsOffline(it.id, news2, json)
+                if (patient != null && assessment != null) {
+                    val summary = """{"tempC":$temp,"hr":$hr,"rr":$rr,"sbp":$sbp,"spo2":$spo2,"supplementalOxygen":$oxygen,"consciousnessAcvpu":"$acvpu","news2":${assessment.score}}"""
+                    onRecordVitalsOffline(patient.id, assessment.score, summary)
                 }
             },
             modifier = Modifier.fillMaxWidth().height(50.dp)
@@ -150,23 +182,37 @@ fun VitalsNews2CaptureScreen(
 @Composable
 fun EmarBarcodeVerificationScreen(
     patient: PatientQueueItem?,
-    activeOrderDrugCode: String = "RX-AMOX-500",
-    activeOrderDose: String = "500 mg PO",
+    activeOrderDrugCode: String = "",
+    activeOrderDose: String = "",
+    activeOrderRoute: String? = null,
+    administrationWindow: LongRange? = null,
+    readClock: () -> Long? = { null },
     onRequestBarcodeScan: ((String) -> Unit) -> Unit = {},
     onConfirmAdministeredOffline: (patientId: String, drugCode: String, dose: String) -> Unit
 ) {
-    var wristband by remember(patient?.id) { mutableStateOf("") }
-    var drugBarcode by remember { mutableStateOf("") }
-    var doseText by remember { mutableStateOf(activeOrderDose) }
+    if (activeOrderDrugCode.isBlank() || activeOrderDose.isBlank()
+        || activeOrderRoute.isNullOrBlank() || administrationWindow == null) {
+        Text("An authorized medication order with a dose, route, and administration window is required.")
+        return
+    }
 
-    val check = ClinicalMobileSafetyRules.evaluateFiveRightsBarcode(
-        expectedPatientId = patient?.id ?: "",
+    var wristband by remember(patient?.id, activeOrderDrugCode, administrationWindow) { mutableStateOf("") }
+    var drugBarcode by remember(patient?.id, activeOrderDrugCode, administrationWindow) { mutableStateOf("") }
+    var doseText by remember(patient?.id, activeOrderDose, administrationWindow) { mutableStateOf("") }
+    var routeText by remember(patient?.id, activeOrderRoute, administrationWindow) { mutableStateOf("") }
+    fun currentVerification() = ClinicalMobileSafetyRules.evaluateFiveRightsBarcode(
+        expectedPatientId = patient?.id.orEmpty(),
         expectedDrugCode = activeOrderDrugCode,
         expectedDose = activeOrderDose,
         scannedWristband = wristband,
         scannedDrugBarcode = drugBarcode,
-        doseToAdminister = doseText
+        doseToAdminister = doseText,
+        expectedRoute = activeOrderRoute,
+        routeToAdminister = routeText,
+        administrationWindow = administrationWindow,
+        assessedAtEpochMillis = readClock()
     )
+    val check = currentVerification()
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("5-Rights Barcode eMAR", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -195,7 +241,14 @@ fun EmarBarcodeVerificationScreen(
         OutlinedTextField(
             value = doseText,
             onValueChange = { doseText = it },
-            label = { Text("Dose & Route") },
+            label = { Text("Dose") },
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        OutlinedTextField(
+            value = routeText,
+            onValueChange = { routeText = it },
+            label = { Text("Route") },
             modifier = Modifier.fillMaxWidth()
         )
 
@@ -204,7 +257,7 @@ fun EmarBarcodeVerificationScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = if (check.allowed) "5-Rights Verified — Safe to Administer"
+                text = if (check.allowed) "Patient, medication, dose, route, and time verified"
                 else check.failureReason ?: "Verification incomplete",
                 modifier = Modifier.padding(12.dp),
                 color = if (check.allowed) Color(0xFF166534) else Color(0xFF991B1B),
@@ -214,7 +267,11 @@ fun EmarBarcodeVerificationScreen(
 
         Button(
             enabled = check.allowed && patient != null,
-            onClick = { patient?.let { onConfirmAdministeredOffline(it.id, activeOrderDrugCode, doseText) } },
+            onClick = {
+                if (patient != null && currentVerification().allowed) {
+                    onConfirmAdministeredOffline(patient.id, activeOrderDrugCode, doseText)
+                }
+            },
             modifier = Modifier.fillMaxWidth().height(50.dp)
         ) {
             Text("Record Medication Administration Offline")

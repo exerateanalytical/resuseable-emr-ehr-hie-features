@@ -14,7 +14,7 @@ import com.opeshealth.healthcore.quickstart.service.FhirBulkDataExportService.Bu
 import com.opeshealth.healthcore.quickstart.service.FhirBulkDataExportService.BulkExportManifest;
 import com.opeshealth.healthcore.quickstart.service.FhirBulkDataExportService.BulkExportRequest;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.headers.Header;
@@ -358,7 +358,7 @@ public class FhirBulkDataExportController {
     private static UUID resolveFacilityId(UUID facilityParam, UUID headerFacilityId) {
         if (facilityParam != null) return facilityParam;
         if (headerFacilityId != null) return headerFacilityId;
-        UUID ctxFacility = FacilityTenantInterceptor.currentFacility();
+        UUID ctxFacility = FacilityContext.getFacilityId().orElse(null);
         return ctxFacility != null ? ctxFacility : new UUID(0L, 1L);
     }
 

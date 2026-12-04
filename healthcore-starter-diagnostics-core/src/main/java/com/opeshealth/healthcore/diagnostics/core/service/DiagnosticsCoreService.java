@@ -50,6 +50,7 @@ public class DiagnosticsCoreService {
 
     public interface DiagnosticServiceOrderRepository extends JpaRepository<DiagnosticServiceOrderEntity, UUID> {
         Optional<DiagnosticServiceOrderEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+        Optional<DiagnosticServiceOrderEntity> findByFacilityIdAndAccessionNumber(UUID facilityId, String accessionNumber);
         List<DiagnosticServiceOrderEntity> findByFacilityIdOrderByOrderedAtDesc(UUID facilityId);
     }
 
@@ -142,16 +143,19 @@ public class DiagnosticsCoreService {
         this.criticalRepo = criticalRepo;
         this.amendmentRepo = amendmentRepo;
         this.incidentRepo = incidentRepo;
+        // Fail closed unless a laboratory/specialty adapter explicitly supplies a
+        // validated QC-release policy. A mere non-rejected order is NOT QC evidence.
         this.qcPolicySpi = qcPolicyProvider != null
-                ? qcPolicyProvider.getIfAvailable(() -> order -> !"REJECTED_RECOLLECT".equals(order.getStatus()))
-                : order -> !"REJECTED_RECOLLECT".equals(order.getStatus());
+                ? qcPolicyProvider.getIfAvailable(() -> order -> false)
+                : order -> false;
         this.criticalSpi = criticalSpiProvider != null
                 ? criticalSpiProvider.getIfAvailable(() -> DiagnosticsCoreService::defaultCriticalCheck)
                 : DiagnosticsCoreService::defaultCriticalCheck;
     }
 
     private static boolean defaultCriticalCheck(DiagnosticCatalogItemEntity item, BigDecimal val) {
-        if (item == null || val == null) return true;
+        // Unknown test or missing measurement cannot establish a critical threshold.
+        if (item == null || val == null) return false;
         if (item.getCriticalLow() != null && val.compareTo(item.getCriticalLow()) <= 0) return true;
         return item.getCriticalHigh() != null && val.compareTo(item.getCriticalHigh()) >= 0;
     }
@@ -193,15 +197,46 @@ public class DiagnosticsCoreService {
     @ClinicalAudit(action = "DIAG_ORDER_CREATE", resourceType = "DiagnosticServiceOrder")
     public DiagnosticServiceOrderEntity createOrder(CreateDiagnosticOrderRequest req) {
         UUID facId = requireFacility();
+        if (req == null || req.accessionNumber() == null || req.accessionNumber().isBlank()
+                || req.modalityDomain() == null || req.modalityDomain().isBlank()
+                || req.catalogCode() == null || req.catalogCode().isBlank()
+                || req.subjectRef() == null || req.subjectRef().isBlank()) {
+            throw new IllegalArgumentException("Accession, modality, catalog and subject reference are mandatory");
+        }
+        String accession = req.accessionNumber().trim().toUpperCase(Locale.ROOT);
+        String modality = req.modalityDomain().trim().toUpperCase(Locale.ROOT);
+        String catalog = req.catalogCode().trim().toUpperCase(Locale.ROOT);
+        String subject = req.subjectRef().trim();
+        String partner = req.referringPartnerCode() == null ? null
+                : req.referringPartnerCode().trim().toUpperCase(Locale.ROOT);
+        int slaMinutes = req.tatSlaMinutes() > 0 ? req.tatSlaMinutes() : 180;
+
+        // At-least-once referral delivery must reuse the same accession, without
+        // duplicating a patient order. A mismatched payload is a conflict, not a retry.
+        Optional<DiagnosticServiceOrderEntity> previous =
+                orderRepo.findByFacilityIdAndAccessionNumber(facId, accession);
+        if (previous.isPresent()) {
+            DiagnosticServiceOrderEntity saved = previous.get();
+            if (modality.equals(saved.getModalityDomain()) && catalog.equals(saved.getCatalogCode())
+                    && subject.equals(saved.getSubjectRef())
+                    && Objects.equals(partner, saved.getReferringPartnerCode())
+                    && slaMinutes == saved.getTatSlaMinutes()) {
+                return saved;
+            }
+            throw new IllegalStateException("Accession already belongs to a different diagnostic order");
+        }
+
         DiagnosticServiceOrderEntity order = new DiagnosticServiceOrderEntity();
         order.setFacilityId(facId);
-        order.setAccessionNumber(req.accessionNumber().trim().toUpperCase(Locale.ROOT));
-        order.setModalityDomain(req.modalityDomain().trim().toUpperCase(Locale.ROOT));
-        order.setCatalogCode(req.catalogCode().trim().toUpperCase(Locale.ROOT));
-        order.setSubjectRef(req.subjectRef().trim());
-        order.setReferringPartnerCode(req.referringPartnerCode());
-        order.setTatSlaMinutes(req.tatSlaMinutes() > 0 ? req.tatSlaMinutes() : 180);
+        order.setAccessionNumber(accession);
+        order.setModalityDomain(modality);
+        order.setCatalogCode(catalog);
+        order.setSubjectRef(subject);
+        order.setReferringPartnerCode(partner);
+        order.setTatSlaMinutes(slaMinutes);
         order.setStatus("REGISTERED");
+        // The database UNIQUE(facility_id, accession_number) constraint additionally
+        // protects concurrent writers that race between lookup and insert.
         return orderRepo.save(order);
     }
 
@@ -214,6 +249,12 @@ public class DiagnosticsCoreService {
         }
         DiagnosticServiceOrderEntity order = orderRepo.findByIdAndFacilityId(orderId, facId)
                 .orElseThrow(() -> new NoSuchElementException("Diagnostic order not found: " + orderId));
+        if ("VERIFIED_RELEASED".equals(order.getStatus()) || "AMENDED".equals(order.getStatus())) {
+            throw new IllegalStateException("Released diagnostic reports require an audited amendment, not specimen rejection");
+        }
+        if ("REJECTED_RECOLLECT".equals(order.getStatus()) && reason.trim().equals(order.getRejectionReason())) {
+            return order; // Repeat request does not overwrite rejection evidence.
+        }
         order.setRejectionReason(reason.trim());
         order.setRecollectionRequested(true);
         order.setStatus("REJECTED_RECOLLECT");
@@ -226,9 +267,21 @@ public class DiagnosticsCoreService {
         UUID facId = requireFacility();
         DiagnosticServiceOrderEntity order = orderRepo.findByIdAndFacilityId(req.orderId(), facId)
                 .orElseThrow(() -> new NoSuchElementException("Diagnostic order not found: " + req.orderId()));
-        DiagnosticCatalogItemEntity item = catalogRepo.findByFacilityIdAndCatalogCode(facId, order.getCatalogCode()).orElse(null);
-        if (item != null && req.numericValue() != null && !criticalSpi.isCritical(item, req.numericValue())) {
-            throw new IllegalArgumentException("Numeric value " + req.numericValue() + " is within non-critical threshold for " + item.getCatalogCode());
+        if (req.numericValue() == null || req.criticalValueSummary() == null
+                || req.criticalValueSummary().isBlank() || req.notifiedClinician() == null
+                || req.notifiedClinician().isBlank()) {
+            throw new IllegalArgumentException("Measured critical value, summary, and responsible clinician are required");
+        }
+        if ("REJECTED_RECOLLECT".equals(order.getStatus())) {
+            throw new IllegalStateException("Cannot escalate an invalid or rejected specimen result");
+        }
+        DiagnosticCatalogItemEntity item = catalogRepo.findByFacilityIdAndCatalogCode(facId, order.getCatalogCode())
+                .orElseThrow(() -> new IllegalStateException("No authorized diagnostic catalog thresholds for order"));
+        if (item.getCriticalLow() == null && item.getCriticalHigh() == null) {
+            throw new IllegalStateException("Critical notification requires a configured low/high threshold");
+        }
+        if (!criticalSpi.isCritical(item, req.numericValue())) {
+            throw new IllegalArgumentException("Numeric value " + req.numericValue() + " is outside configured critical threshold conditions for " + item.getCatalogCode());
         }
         CriticalValueNotificationEntity notif = new CriticalValueNotificationEntity();
         notif.setFacilityId(facId);
@@ -245,12 +298,27 @@ public class DiagnosticsCoreService {
     public CriticalValueNotificationEntity acknowledgeCriticalReadBack(UUID notificationId, String acknowledgedBy, boolean readBackVerified) {
         UUID facId = requireFacility();
         if (!readBackVerified) {
-            throw new IllegalStateException("ISO 15189 patient-safety rule: clinician read-back verification is mandatory to close a critical value alert.");
+            throw new IllegalStateException("Clinician read-back verification is mandatory to close a critical value alert.");
+        }
+        if (notificationId == null || acknowledgedBy == null || acknowledgedBy.isBlank()) {
+            throw new IllegalArgumentException("Critical notification ID and accountable clinician are required");
         }
         CriticalValueNotificationEntity notif = criticalRepo.findByIdAndFacilityId(notificationId, facId)
                 .orElseThrow(() -> new NoSuchElementException("Critical notification not found: " + notificationId));
+        String clinician = acknowledgedBy.trim();
+        if ("ACKNOWLEDGED_READBACK".equals(notif.getStatus())) {
+            if (notif.isReadBackVerified() && clinician.equals(notif.getAcknowledgedBy())
+                    && notif.getAcknowledgedAt() != null) {
+                return notif; // At-least-once callback is safe: preserve first acknowledgment evidence.
+            }
+            throw new IllegalStateException("Critical read-back has already been closed by another actor");
+        }
+        if (!"ESCALATED".equals(notif.getStatus())
+                || !clinician.equals(notif.getNotifiedClinician())) {
+            throw new IllegalStateException("Only the notified responsible clinician may close an active critical alert");
+        }
         notif.setReadBackVerified(true);
-        notif.setAcknowledgedBy(acknowledgedBy.trim());
+        notif.setAcknowledgedBy(clinician);
         notif.setAcknowledgedAt(Instant.now());
         notif.setStatus("ACKNOWLEDGED_READBACK");
         return criticalRepo.save(notif);
@@ -262,10 +330,16 @@ public class DiagnosticsCoreService {
         UUID facId = requireFacility();
         DiagnosticServiceOrderEntity order = orderRepo.findByIdAndFacilityId(orderId, facId)
                 .orElseThrow(() -> new NoSuchElementException("Diagnostic order not found: " + orderId));
-        if (!qcPolicySpi.isReleasePermitted(order)) {
-            throw new IllegalStateException("Diagnostics QC release gate blocked order " + order.getAccessionNumber()
+        if ("VERIFIED_RELEASED".equals(order.getStatus())) {
+            return order; // A retry cannot reset the original verification timestamp.
+        }
+        if (!("REGISTERED".equals(order.getStatus()) || "IN_PROGRESS".equals(order.getStatus()))
+                || !qcPolicySpi.isReleasePermitted(order)) {
+            throw new IllegalStateException("Diagnostics QC/state release gate blocked order " + order.getAccessionNumber()
                     + " (status=" + order.getStatus() + ").");
         }
+        // This starter does not itself prove physical specimen QC or a signed patient report.
+        // Production consumers MUST register a fail-closed QC policy backed by verified result evidence.
         Instant now = Instant.now();
         order.setVerifiedAt(now);
         long elapsedMinutes = Duration.between(order.getOrderedAt(), now).toMinutes();
@@ -278,11 +352,19 @@ public class DiagnosticsCoreService {
     @ClinicalAudit(action = "DIAG_RESULT_AMEND", resourceType = "ResultAmendment")
     public ResultAmendmentEntity amendVerifiedResult(AmendResultRequest req) {
         UUID facId = requireFacility();
-        if (req.amendmentReason() == null || req.amendmentReason().isBlank()) {
-            throw new IllegalArgumentException("ISO 15189 rule: documented amendment reason is required.");
+        if (req == null || req.orderId() == null || req.amendmentReason() == null
+                || req.amendmentReason().isBlank() || req.priorResultSummary() == null
+                || req.priorResultSummary().isBlank() || req.amendedResultSummary() == null
+                || req.amendedResultSummary().isBlank() || req.amendedBy() == null
+                || req.amendedBy().isBlank()) {
+            throw new IllegalArgumentException("Signed result, previous and amended values, author, and amendment reason are required");
         }
         DiagnosticServiceOrderEntity order = orderRepo.findByIdAndFacilityId(req.orderId(), facId)
                 .orElseThrow(() -> new NoSuchElementException("Diagnostic order not found: " + req.orderId()));
+        if (order.getVerifiedAt() == null
+                || !("VERIFIED_RELEASED".equals(order.getStatus()) || "AMENDED".equals(order.getStatus()))) {
+            throw new IllegalStateException("Only a verified/released diagnostic report can be amended");
+        }
         order.setStatus("AMENDED");
         orderRepo.save(order);
 

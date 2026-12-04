@@ -56,9 +56,23 @@ class ClinicalMobileWorkflowsTest {
             expectedDose = "500 mg PO",
             scannedWristband = "WB:$patientId",
             scannedDrugBarcode = "RX:RX-AMOX-500",
-            doseToAdminister = "500 mg PO"
+            doseToAdminister = "500 mg PO",
+            expectedRoute = "PO",
+            routeToAdminister = "PO",
+            administrationWindow = 100L..200L,
+            assessedAtEpochMillis = 150L
         )
         assertTrue(valid.allowed)
+
+        fun verify(route: String?, time: Long?) = ClinicalMobileSafetyRules.evaluateFiveRightsBarcode(
+            patientId, "RX-AMOX-500", "500 mg", "WB:$patientId", "RX:RX-AMOX-500", "500 mg",
+            "PO", route, 100L..200L, time
+        )
+        assertFalse(verify(null, 150L).allowed)
+        assertFalse(verify("IV", 150L).allowed)
+        assertFalse(verify("PO", null).allowed)
+        assertFalse(verify("PO", 201L).allowed)
+        assertTrue(verify("PO", 200L).allowed)
     }
 
     @Test

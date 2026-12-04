@@ -144,11 +144,11 @@ public class FhirChartPortabilityService {
                                 .setCode(encEntity.getEncounterClass() != null ? encEntity.getEncounterClass() : "AMB"));
                         String key = "Encounter/" + encEntity.getId();
                         stagedResourcesByKey.put(key, enc);
-                        SensitivityCategory cat = detectSensitivityFromText(encEntity.getChiefComplaint());
+                        SensitivityCategory cat = detectSensitivityFromText(encEntity.getPrimaryIcd10());
                         sensitivityCandidates.add(new ClinicalSegmentItem(
                                 encEntity.getId().toString(),
                                 "Encounter",
-                                encEntity.getChiefComplaint() != null ? encEntity.getChiefComplaint() : "Encounter",
+                                encEntity.getPrimaryIcd10() != null ? encEntity.getPrimaryIcd10() : "Encounter",
                                 cat,
                                 cat != null ? cat.defaultConfidentiality() : ConfidentialityLevel.N));
                     });
@@ -165,7 +165,7 @@ public class FhirChartPortabilityService {
                         stagedResourcesByKey.put(key, obs);
                         SensitivityCategory cat = detectSensitivityFromText(
                                 (obsEntity.getCodeDisplay() != null ? obsEntity.getCodeDisplay() : "")
-                                        + " " + (obsEntity.getCodeValue() != null ? obsEntity.getCodeValue() : ""));
+                                        + " " + (obsEntity.getCode() != null ? obsEntity.getCode() : ""));
                         sensitivityCandidates.add(new ClinicalSegmentItem(
                                 obsEntity.getId().toString(),
                                 "Observation",
@@ -276,7 +276,7 @@ public class FhirChartPortabilityService {
         if (encounterId == null) {
             throw new IllegalArgumentException("encounterId is required for Encounter/$everything");
         }
-        var encEntity = (encounterRepository != null ? encounterRepository.findById(encounterId) : java.util.Optional.<com.opeshealth.healthcore.emr.entity.ClinicalEntities.EncounterEntity>empty())
+        var encEntity = (encounterRepository != null ? encounterRepository.findById(encounterId) : java.util.Optional.<com.opeshealth.healthcore.emr.domain.EmrEntities.EncounterEntity>empty())
                 .orElseThrow(() -> new NoSuchElementException("Encounter not found for $everything: " + encounterId));
 
         UUID patientId = encEntity.getPatientId();
@@ -359,7 +359,7 @@ public class FhirChartPortabilityService {
         }
         obs.setCode(new CodeableConcept().addCoding(new Coding()
                 .setSystem(entity.getCodeSystem() != null ? entity.getCodeSystem() : "http://loinc.org")
-                .setCode(entity.getCodeValue() != null ? entity.getCodeValue() : "8867-4")
+                .setCode(entity.getCode() != null ? entity.getCode() : "8867-4")
                 .setDisplay(entity.getCodeDisplay() != null ? entity.getCodeDisplay() : "Clinical Observation")));
         return obs;
     }

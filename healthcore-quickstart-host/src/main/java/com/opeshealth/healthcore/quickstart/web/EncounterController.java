@@ -13,7 +13,7 @@ import com.opeshealth.healthcore.quickstart.service.CdsHooksService;
 import com.opeshealth.healthcore.quickstart.service.CdsHooksService.CdsHookResponse;
 import com.opeshealth.healthcore.quickstart.service.EncounterService;
 import com.opeshealth.healthcore.quickstart.service.EncounterService.EncounterSearchCriteria;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.headers.Header;
@@ -103,7 +103,7 @@ public class EncounterController {
             @Parameter(description = "Zero-based result offset") @RequestParam(name = "_offset", defaultValue = "0") int offset) {
         UUID scopedFacility = facilityId != null
                 ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+                : (headerFacilityId != null ? headerFacilityId : FacilityContext.getFacilityId().orElse(null));
         String resolvedPatient = patient != null && !patient.isBlank() ? patient : subject;
 
         EncounterSearchCriteria criteria = new EncounterSearchCriteria(
@@ -179,7 +179,7 @@ public class EncounterController {
             @RequestBody String fhirEncounterJson) {
         UUID scopedFacility = facilityId != null
                 ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+                : (headerFacilityId != null ? headerFacilityId : FacilityContext.getFacilityId().orElse(null));
         Encounter created = encounterService.createFromFhirJson(scopedFacility, fhirEncounterJson);
         String version = created.hasMeta() && created.getMeta().hasVersionId()
                 ? created.getMeta().getVersionId()

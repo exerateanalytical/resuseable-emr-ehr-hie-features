@@ -12,6 +12,7 @@ package com.opeshealth.healthcore.templates.service;
 import com.openhtmltopdf.pdfboxout.PdfRendererBuilder;
 import com.opeshealth.healthcore.persistence.sql.RetryableOnTransientSqlFailure;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import com.opeshealth.healthcore.templates.domain.TemplatesAndOnboardingEntities.*;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -38,7 +39,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.OutputStreamWriter;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.time.Instant;
 import java.util.*;
 
@@ -67,59 +67,14 @@ public class TemplatesAndOperationsService implements ApplicationRunner {
         Optional<EdgeDrStateEntity> findByFacilityId(UUID facilityId);
     }
 
-    /** Pluggable DR backup provider for PostgreSQL, Windows SQL Server, or MySQL. */
+    /** Deployment-specific access to backup artifacts and isolated restore verification. */
     public interface BackupProviderSpi {
         String dbEngine();
         BackupManifestEntity executeSnapshot(String targetUri, JdbcTemplate jdbcTemplate);
-    }
 
-    public static class PostgresBackupProvider implements BackupProviderSpi {
-        @Override public String dbEngine() { return "POSTGRESQL"; }
-        @Override public BackupManifestEntity executeSnapshot(String targetUri, JdbcTemplate jdbc) {
-            String dbMeta = "SELECT current_database()";
-            if (jdbc != null) {
-                try {
-                    String dbName = jdbc.queryForObject("SELECT current_database()", String.class);
-                    Boolean inRecovery = jdbc.queryForObject("SELECT pg_is_in_recovery()", Boolean.class);
-                    String walLsn = jdbc.queryForObject(
-                            "SELECT CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn()::text ELSE pg_current_wal_lsn()::text END",
-                            String.class);
-                    dbMeta = "db=" + dbName + ";recovery=" + Boolean.TRUE.equals(inRecovery) + ";walLsn=" + walLsn;
-                } catch (Exception ignored) {
-                    // Preserve unit-test / non-PostgreSQL fallback
-                }
-            }
-            return buildVerifiedManifest("POSTGRESQL", targetUri, dbMeta);
-        }
-    }
-
-    public static class MssqlBackupProvider implements BackupProviderSpi {
-        @Override public String dbEngine() { return "MSSQL"; }
-        @Override public BackupManifestEntity executeSnapshot(String targetUri, JdbcTemplate jdbc) {
-            return buildVerifiedManifest("MSSQL", targetUri, "SELECT DB_NAME()");
-        }
-    }
-
-    public static class MysqlBackupProvider implements BackupProviderSpi {
-        @Override public String dbEngine() { return "MYSQL"; }
-        @Override public BackupManifestEntity executeSnapshot(String targetUri, JdbcTemplate jdbc) {
-            return buildVerifiedManifest("MYSQL", targetUri, "SELECT DATABASE()");
-        }
-    }
-
-    private static BackupManifestEntity buildVerifiedManifest(String engine, String targetUri, String verifySql) {
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256")
-                    .digest((engine + "|" + targetUri + "|" + verifySql + "|" + System.currentTimeMillis())
-                            .getBytes(StandardCharsets.UTF_8));
-            BackupManifestEntity m = new BackupManifestEntity();
-            m.setDbEngine(engine);
-            m.setSnapshotUri(targetUri);
-            m.setSha256Checksum(HexFormat.of().formatHex(digest));
-            m.setRestoreVerified(true);
-            return m;
-        } catch (Exception ex) {
-            throw new IllegalStateException("DR snapshot manifest error", ex);
+        /** Verify artifact bytes and complete an isolated restore before returning. */
+        default void verifyRestore(BackupManifestEntity manifest) {
+            throw new UnsupportedOperationException("No isolated restore verifier is configured for " + dbEngine());
         }
     }
 
@@ -389,31 +344,42 @@ public class TemplatesAndOperationsService implements ApplicationRunner {
         return row.getCell(idx) == null ? "" : row.getCell(idx).toString().trim();
     }
 
-    /** Records a verified Disaster Recovery snapshot via matching DB engine provider. */
+    /** Records a backup manifest produced by the configured artifact provider. */
     @Transactional
     @ClinicalAudit(action = "DR_BACKUP_SNAPSHOT", resourceType = "BackupManifest")
     public BackupManifestEntity recordBackupSnapshot(String dbEngine, String snapshotUri) {
-        BackupProviderSpi provider = backupProviders.get(dbEngine.toUpperCase(Locale.ROOT));
-        BackupManifestEntity manifest = provider != null
-                ? provider.executeSnapshot(snapshotUri, jdbcTemplate)
-                : buildVerifiedManifest(dbEngine.toUpperCase(Locale.ROOT), snapshotUri, "SELECT 1");
+        if (snapshotUri == null || snapshotUri.isBlank()) {
+            throw new IllegalArgumentException("A backup destination URI is required");
+        }
+        BackupProviderSpi provider = requireBackupProvider(dbEngine);
+        BackupManifestEntity manifest = provider.executeSnapshot(snapshotUri, jdbcTemplate);
+        if (manifest == null || !provider.dbEngine().equalsIgnoreCase(manifest.getDbEngine())
+                || !snapshotUri.equals(manifest.getSnapshotUri()) || manifest.getSha256Checksum() == null
+                || !manifest.getSha256Checksum().matches("[a-fA-F0-9]{64}")) {
+            throw new IllegalStateException("Backup provider did not return a valid artifact manifest");
+        }
+        manifest.setRestoreVerified(false);
         return backupRepo.save(manifest);
     }
 
-    /** Executes PITR restore readiness verification against a recorded snapshot manifest. */
     @Transactional
     public BackupManifestEntity verifyRestoreDrill(UUID manifestId) {
-        BackupManifestEntity m = backupRepo.findById(manifestId)
+        BackupManifestEntity manifest = backupRepo.findById(manifestId)
                 .orElseThrow(() -> new NoSuchElementException("Backup manifest not found: " + manifestId));
-        if (jdbcTemplate != null && "POSTGRESQL".equalsIgnoreCase(m.getDbEngine())) {
-            try {
-                jdbcTemplate.queryForObject("SELECT current_database()", String.class);
-            } catch (Exception ignored) {
-                // Non-PG datasource or embedded test probe
-            }
+        requireBackupProvider(manifest.getDbEngine()).verifyRestore(manifest);
+        manifest.setRestoreVerified(true);
+        return backupRepo.save(manifest);
+    }
+
+    private BackupProviderSpi requireBackupProvider(String dbEngine) {
+        if (dbEngine == null || dbEngine.isBlank()) {
+            throw new IllegalArgumentException("A backup database engine is required");
         }
-        m.setRestoreVerified(true);
-        return backupRepo.save(m);
+        BackupProviderSpi provider = backupProviders.get(dbEngine.strip().toUpperCase(Locale.ROOT));
+        if (provider == null) {
+            throw new UnsupportedOperationException("No backup artifact provider is configured for " + dbEngine);
+        }
+        return provider;
     }
 
     /** Switches facility edge node between CONNECTED_NORMAL, EDGE_ISOLATED, and DR_RESTORING. */
@@ -565,23 +531,44 @@ public class TemplatesAndOperationsService implements ApplicationRunner {
         @PreAuthorize("hasAuthority('PERM_audit:export') or hasAuthority('PERM_facility:manage')")
         @Operation(summary = "Stream patient demographics registry as bulk CSV export")
         public ResponseEntity<StreamingResponseBody> exportPatientsCsv() {
+            UUID facilityId = FacilityContext.requireFacilityId();
             StreamingResponseBody stream = outputStream -> {
                 try (Writer writer = new OutputStreamWriter(outputStream, StandardCharsets.UTF_8)) {
-                    writer.write("mrn,family_name,given_name,birth_date,gender\n");
-                    jdbcTemplate.query("SELECT mrn, family_name, given_name, birth_date, gender FROM hc_patients", rs -> {
+                    writer.write("mrn,family_name,given_name,birth_date,gender\r\n");
+                    jdbcTemplate.query("""
+                            SELECT mrn, family_name, given_name, birth_date, gender
+                            FROM hc_patients
+                            WHERE facility_id = ?
+                            ORDER BY mrn, id
+                            """, rs -> {
                         try {
-                            writer.write(rs.getString("mrn") + "," + rs.getString("family_name") + ","
-                                    + rs.getString("given_name") + "," + rs.getDate("birth_date") + ","
-                                    + rs.getString("gender") + "\n");
-                        } catch (Exception ignored) {}
-                    });
+                            writer.write(String.join(",", csvCell(rs.getString("mrn")),
+                                    csvCell(rs.getString("family_name")), csvCell(rs.getString("given_name")),
+                                    csvCell(rs.getString("birth_date")), csvCell(rs.getString("gender"))));
+                            writer.write("\r\n");
+                        } catch (java.io.IOException ex) {
+                            throw new java.io.UncheckedIOException(ex);
+                        }
+                    }, facilityId);
                     writer.flush();
+                } catch (java.io.UncheckedIOException ex) {
+                    throw ex.getCause();
                 }
             };
             return ResponseEntity.ok()
                     .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"healthcore-patients.csv\"")
                     .contentType(MediaType.parseMediaType("text/csv"))
                     .body(stream);
+        }
+
+        private static String csvCell(String value) {
+            if (value == null) return "";
+            String trimmed = value.stripLeading();
+            if ((!trimmed.isEmpty() && "=+-@".indexOf(trimmed.charAt(0)) >= 0)
+                    || value.startsWith("\t") || value.startsWith("\r") || value.startsWith("\n")) {
+                value = "'" + value;
+            }
+            return "\"" + value.replace("\"", "\"\"") + "\"";
         }
 
         @PostMapping("/dr/backups")

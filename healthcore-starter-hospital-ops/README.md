@@ -31,7 +31,7 @@ Does not include live external medical licensing board APIs or physical IoT sens
 ## 6. REST APIs
 - `POST /api/v1/ops/blood/donors`
 - `POST /api/v1/ops/blood/units`
-- `POST /api/v1/ops/blood/units/{id}/transfuse`
+- `POST /api/v1/blood-bank/crossmatch-and-issue` (blood bank starter). The legacy hospital operations issue route returns HTTP 410.
 - `POST /api/v1/ops/blood/reactions`
 - `POST /api/v1/ops/ot/surgeries`
 - `POST /api/v1/ops/ot/surgeries/{id}/complete`

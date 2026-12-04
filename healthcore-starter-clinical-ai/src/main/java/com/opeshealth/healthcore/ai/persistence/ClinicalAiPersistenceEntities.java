@@ -10,6 +10,8 @@
  */
 package com.opeshealth.healthcore.ai.persistence;
 
+import org.hibernate.type.SqlTypes;
+import org.hibernate.annotations.JdbcTypeCode;
 import jakarta.persistence.*;
 import org.hibernate.annotations.Filter;
 import org.springframework.data.jpa.repository.JpaRepository;
@@ -59,18 +61,18 @@ public final class ClinicalAiPersistenceEntities {
         @Column(name = "output_sha256", nullable = false, length = 64)
         private String outputSha256;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "redaction_counts_json", nullable = false)
         private String redactionCountsJson;
 
         @Column(name = "total_phi_redactions", nullable = false)
         private int totalPhiRedactions;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "structured_output_json", nullable = false)
         private String structuredOutputJson;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "clinician_edited_json")
         private String clinicianEditedJson;
 
@@ -218,7 +220,7 @@ public final class ClinicalAiPersistenceEntities {
         @Column(name = "total_phi_identifiers_redacted", nullable = false)
         private int totalPhiIdentifiersRedacted;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "redaction_counts_json", nullable = false)
         private String redactionCountsJson;
 
@@ -231,7 +233,7 @@ public final class ClinicalAiPersistenceEntities {
         @Column(name = "latency_ms", nullable = false)
         private long latencyMs;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "sanitized_detail", nullable = false)
         private String sanitizedDetail;
 

@@ -7,6 +7,8 @@ package com.opeshealth.healthcore.diagnostics.core.domain;
 
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import jakarta.persistence.*;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 import org.hibernate.annotations.BatchSize;
 import org.hibernate.annotations.Filter;
 
@@ -309,11 +311,11 @@ public final class DiagnosticsCoreEntities {
         @Column(name = "order_id", nullable = false)
         private UUID orderId;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "prior_result_summary", nullable = false)
         private String priorResultSummary;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "amended_result_summary", nullable = false)
         private String amendedResultSummary;
 
@@ -368,11 +370,11 @@ public final class DiagnosticsCoreEntities {
         @Column(name = "accession_number", length = 64)
         private String accessionNumber;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "description", nullable = false)
         private String description;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "corrective_action")
         private String correctiveAction;
 

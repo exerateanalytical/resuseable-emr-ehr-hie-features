@@ -26,7 +26,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.opeshealth.healthcore.mobile.sync.OfflineClinicalSafetyEngine
 import com.opeshealth.healthcore.mobile.sync.OfflineVaultSyncRepository
 import kotlin.math.roundToInt
 
@@ -277,7 +276,10 @@ fun HealthCoreClinicianApp(
                         }
 
                         Card(modifier = Modifier.weight(0.28f).fillMaxHeight()) {
-                            CdssSafetyRail(selectedPatient)
+                            Column(modifier = Modifier.padding(14.dp)) {
+                                Text("Clinical safety", style = MaterialTheme.typography.titleMedium)
+                                Text("Use the bedside vitals screen to assess NEWS2 from measured observations.")
+                            }
                         }
                     }
                 } else {
@@ -338,29 +340,6 @@ private fun StylusAnnotationCanvas(
     ) {
         strokes.forEach { (start, end) ->
             drawLine(color = Color(0xFF0F4C5C), start = start, end = end, strokeWidth = 3.5f)
-        }
-    }
-}
-
-@Composable
-private fun CdssSafetyRail(patient: PatientQueueItem?) {
-    val news2 = OfflineClinicalSafetyEngine.computeNews2Score(39.2, 118, 22, 108, 95)
-    val alerts = OfflineClinicalSafetyEngine.evaluateOfflinePrescriptionSafety(
-        proposedDrugCode = "723",
-        patientAllergiesCsv = patient?.allergies ?: "",
-        activeMedCodesCsv = "11289",
-        egfr = 42.0
-    )
-    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("Offline CDSS Safety Rail", style = MaterialTheme.typography.titleMedium)
-        Text("Current NEWS2 Score: $news2", fontWeight = FontWeight.Bold, color = Color(0xFFB45309))
-        alerts.forEach { a ->
-            Surface(color = Color(0xFFFEE2E2), modifier = Modifier.fillMaxWidth()) {
-                Column(modifier = Modifier.padding(10.dp)) {
-                    Text(a.title, fontWeight = FontWeight.Bold, color = Color(0xFF991B1B))
-                    Text(a.guidance, style = MaterialTheme.typography.bodySmall, color = Color(0xFF7F1D1D))
-                }
-            }
         }
     }
 }

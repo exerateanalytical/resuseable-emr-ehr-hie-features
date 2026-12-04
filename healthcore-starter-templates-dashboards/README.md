@@ -35,6 +35,9 @@ Sole migration authority: **Liquibase** (portable `${uuid_type}`, `${ts_type}`, 
 - `POST /api/v1/platform/templates/{templateCode}/pdf`
 - `POST /api/v1/platform/templates/{templateCode}/responses`
 
+A deployment must register a backup provider that creates and hashes the actual artifact.
+Restore verification requires a successful isolated restore through that provider.
+
 ## 7. FHIR or HL7 Mappings
 - Standards footprint: ASTM, DICOM, FHIR R4
 

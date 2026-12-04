@@ -21,10 +21,10 @@
     <property name="bool_type" value="BIT" dbms="mssql"/>
     <property name="bool_type" value="TINYINT(1)" dbms="mysql"/>
 
-    <include file="classpath:db/changelog/core/000-persistence-master.xml"/>
-    <include file="classpath:db/changelog/security/001-security-audit.xml"/>
-    <include file="classpath:db/changelog/pharma_manufacturing/001-pharma-manufacturing.xml"/>
-    <include file="classpath:db/changelog/pharma_qms/001-pharma-qms.xml"/>
-    <include file="classpath:db/changelog/pharma_qms/002-pharma-qms-equipment-stability.xml"/>
-    <include file="classpath:db/changelog/pharma_serialization/001-pharma-serialization.xml"/>
+    <include file="db/changelog/core/000-persistence-master.xml"/>
+    <include file="db/changelog/security/001-security-audit.xml"/>
+    <include file="db/changelog/pharma_manufacturing/001-pharma-manufacturing.xml"/>
+    <include file="db/changelog/pharma_qms/001-pharma-qms.xml"/>
+    <include file="db/changelog/pharma_qms/002-pharma-qms-equipment-stability.xml"/>
+    <include file="db/changelog/pharma_serialization/001-pharma-serialization.xml"/>
 </databaseChangeLog>

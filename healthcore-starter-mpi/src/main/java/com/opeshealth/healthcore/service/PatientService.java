@@ -21,6 +21,7 @@ import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientDemographicsEntit
 import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientIdentifierEntity;
 import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientPhoneticIndexEntity;
 import com.opeshealth.healthcore.mpi.fhir.FhirPatientController;
+import com.opeshealth.healthcore.mpi.fhir.FhirHumanNameFormatter;
 import com.opeshealth.healthcore.mpi.match.FellegiSunterMatcher;
 import com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientDemographicsRepository;
 import com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientIdentifierRepository;
@@ -61,7 +62,7 @@ public class PatientService {
     private static final FhirContext FHIR_R4 = FhirContext.forR4();
     private static final String MRN_SYSTEM = "urn:opes:mrn";
     private static final String NATIONAL_ID_SYSTEM = "urn:opes:national-id";
-    private static final UUID DEFAULT_FACILITY_ID = new UUID(0L, 1L);
+    public static final UUID DEFAULT_FACILITY_ID = new UUID(0L, 1L);
     private static final LocalDate MIN_BIRTH_DATE = LocalDate.of(1880, 1, 1);
     private static final Pattern EMAIL_PATTERN = Pattern.compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$");
     private static final Set<String> VALID_FHIR_GENDERS = Set.of("male", "female", "other", "unknown");
@@ -888,7 +889,7 @@ public class PatientService {
         if (!incoming.getContact().isEmpty()) {
             Patient.ContactComponent cc = incoming.getContactFirstRep();
             if (cc.hasName()) {
-                demo.setEmergencyContactName(cc.getName().hasText() ? cc.getName().getText() : cc.getName().getNameAsSingleText());
+                demo.setEmergencyContactName(cc.getName().hasText() ? cc.getName().getText() : FhirHumanNameFormatter.display(cc.getName()));
             }
             for (ContactPoint cp : cc.getTelecom()) {
                 if (!cp.hasValue()) continue;
@@ -909,7 +910,7 @@ public class PatientService {
     private static void applyFhirFieldsToEntity(PatientAggregateEntity entity, Patient incoming) {
         if (!incoming.getName().isEmpty()) {
             HumanName hn = incoming.getNameFirstRep();
-            if (!hn.getPrefix().isEmpty()) entity.setNamePrefix(hn.getPrefixAsSingleText());
+            if (!hn.getPrefix().isEmpty()) entity.setNamePrefix(FhirHumanNameFormatter.prefixes(hn));
             if (hn.hasFamily()) entity.setFamilyName(hn.getFamily());
             List<StringType> givens = hn.getGiven();
             if (!givens.isEmpty()) {

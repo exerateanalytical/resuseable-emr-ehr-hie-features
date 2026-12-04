@@ -421,7 +421,7 @@ public class InternationalPatientSummaryService {
         // Section 6: Vital Signs & Observations (LOINC 8716-3)
         if (observationService != null) {
             ObservationSearchResult obsResult = observationService.searchObservations(new ObservationSearchCriteria(
-                    null, null, null, patientId, null, null, null, null, null, null, List.of(), null, null, 0, 10
+                    null, null, null, "Patient/" + patientId, null, null, null, null, null, null, List.of(), null, null, 0, 10
             ));
             if (!obsResult.observations().isEmpty()) {
                 Composition.SectionComponent vitalSection = comp.addSection();

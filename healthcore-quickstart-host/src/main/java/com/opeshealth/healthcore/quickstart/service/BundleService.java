@@ -161,7 +161,7 @@ public class BundleService {
             PractitionerService practitionerService,
             EncounterService encounterService,
             ObservationService observationService) {
-        this(patientService, practitionerService, encounterService, observationService, null, null, null, null, null);
+        this(patientService, practitionerService, encounterService, observationService, (PlatformTransactionManager) null, null, null, null, null);
     }
 
     public BundleService(

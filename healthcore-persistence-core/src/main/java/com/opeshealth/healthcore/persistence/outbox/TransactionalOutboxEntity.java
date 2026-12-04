@@ -11,6 +11,8 @@ package com.opeshealth.healthcore.persistence.outbox;
 
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import jakarta.persistence.*;
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
 import org.hibernate.annotations.Filter;
 import org.hibernate.annotations.FilterDef;
 import org.hibernate.annotations.ParamDef;
@@ -54,7 +56,7 @@ public class TransactionalOutboxEntity {
     private String eventType;
 
     /** Portable CLOB/NVARCHAR(MAX)/TEXT JSON payload (avoids vendor-locked JSONB types). */
-    @Lob
+    @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
     @Column(name = "payload_json", nullable = false)
     private String payloadJson;
 
@@ -72,7 +74,7 @@ public class TransactionalOutboxEntity {
     @Column(name = "next_attempt_at", nullable = false)
     private Instant nextAttemptAt = Instant.now();
 
-    @Lob
+    @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
     @Column(name = "last_error")
     private String lastError;
 

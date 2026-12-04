@@ -22,7 +22,6 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
-import kotlin.math.max
 import kotlin.random.Random
 
 @Serializable
@@ -87,20 +86,72 @@ class MobileHybridLogicalClock(private val nodeId: String) {
  */
 object OfflineClinicalSafetyEngine {
 
+    data class News2Assessment(val score: Int, val hasSingleParameterScoreOfThree: Boolean)
+
     fun computeNews2Score(
         tempC: Double?,
         heartRateBpm: Int?,
         respRate: Int?,
         systolicBp: Int?,
-        spo2Percent: Int?
-    ): Int {
-        var score = 0
-        if (spo2Percent != null && spo2Percent <= 91) score += 3
-        if (systolicBp != null && systolicBp <= 90) score += 3
-        if (heartRateBpm != null && (heartRateBpm >= 131 || heartRateBpm <= 40)) score += 3
-        if (respRate != null && (respRate >= 25 || respRate <= 8)) score += 3
-        if (tempC != null && tempC >= 39.1) score += 2
-        return max(0, score)
+        spo2Percent: Int?,
+        supplementalOxygen: Boolean? = null,
+        consciousnessAcvpu: String? = null
+    ): Int = requireNotNull(assessNews2ScaleOne(
+        tempC, heartRateBpm, respRate, systolicBp, spo2Percent, supplementalOxygen, consciousnessAcvpu
+    )) { "NEWS2 requires measured vital signs, oxygen use, and ACVPU" }.score
+
+    fun assessNews2ScaleOne(
+        tempC: Double?,
+        heartRateBpm: Int?,
+        respRate: Int?,
+        systolicBp: Int?,
+        spo2Percent: Int?,
+        supplementalOxygen: Boolean?,
+        consciousnessAcvpu: String?
+    ): News2Assessment? {
+        val consciousness = consciousnessAcvpu?.trim()?.uppercase()
+        if (tempC == null || !tempC.isFinite() || tempC <= 0
+            || heartRateBpm == null || heartRateBpm < 0
+            || respRate == null || respRate < 0
+            || systolicBp == null || systolicBp < 0
+            || spo2Percent == null || spo2Percent !in 0..100
+            || supplementalOxygen == null || consciousness !in setOf("A", "C", "V", "P", "U")) return null
+
+        val components = listOf(
+            when {
+                respRate <= 8 || respRate >= 25 -> 3
+                respRate >= 21 -> 2
+                respRate <= 11 -> 1
+                else -> 0
+            },
+            when {
+                spo2Percent <= 91 -> 3
+                spo2Percent <= 93 -> 2
+                spo2Percent <= 95 -> 1
+                else -> 0
+            },
+            if (supplementalOxygen) 2 else 0,
+            when {
+                systolicBp <= 90 || systolicBp >= 220 -> 3
+                systolicBp <= 100 -> 2
+                systolicBp <= 110 -> 1
+                else -> 0
+            },
+            when {
+                heartRateBpm <= 40 || heartRateBpm >= 131 -> 3
+                heartRateBpm >= 111 -> 2
+                heartRateBpm <= 50 || heartRateBpm >= 91 -> 1
+                else -> 0
+            },
+            if (consciousness == "A") 0 else 3,
+            when {
+                tempC <= 35.0 -> 3
+                tempC >= 39.1 -> 2
+                tempC <= 36.0 || tempC >= 38.1 -> 1
+                else -> 0
+            }
+        )
+        return News2Assessment(components.sum(), 3 in components)
     }
 
     fun evaluateOfflinePrescriptionSafety(
@@ -260,30 +311,37 @@ class OfflineVaultSyncRepository(
         respRate: Int?,
         systolicBp: Int?,
         spo2Percent: Int?,
-        wallClockMs: Long
+        wallClockMs: Long,
+        supplementalOxygen: Boolean? = null,
+        consciousnessAcvpu: String? = null
     ): Int {
-        val news2 = OfflineClinicalSafetyEngine.computeNews2Score(tempC, heartRateBpm, respRate, systolicBp, spo2Percent)
+        require(patientId.isNotBlank()) { "A patient ID is required" }
+        val news2 = OfflineClinicalSafetyEngine.computeNews2Score(
+            tempC, heartRateBpm, respRate, systolicBp, spo2Percent, supplementalOxygen, consciousnessAcvpu
+        )
         val vitalId = hlc.nextUuidV7(wallClockMs)
         val stamp = hlc.nextStamp(wallClockMs)
-        queries.insertVitalSigns(
-            id = vitalId,
-            patient_id = patientId,
-            temp_celsius = tempC,
-            heart_rate_bpm = heartRateBpm?.toLong(),
-            resp_rate_per_min = respRate?.toLong(),
-            systolic_bp = systolicBp?.toLong(),
-            spo2_percent = spo2Percent?.toLong(),
-            news2_score = news2.toLong(),
-            recorded_at = stamp
-        )
-        queries.enqueueOutboxMutation(
-            id = vitalId,
-            entity_type = "Observation",
-            entity_id = vitalId,
-            operation = "UPSERT",
-            hlc_timestamp = stamp,
-            payload_json = """{"patientId":"$patientId","news2Score":$news2,"spo2":${spo2Percent ?: 0}}"""
-        )
+        queries.transaction {
+            queries.insertVitalSigns(
+                id = vitalId,
+                patient_id = patientId,
+                temp_celsius = tempC,
+                heart_rate_bpm = heartRateBpm?.toLong(),
+                resp_rate_per_min = respRate?.toLong(),
+                systolic_bp = systolicBp?.toLong(),
+                spo2_percent = spo2Percent?.toLong(),
+                news2_score = news2.toLong(),
+                recorded_at = stamp
+            )
+            queries.enqueueOutboxMutation(
+                id = vitalId,
+                entity_type = "Observation",
+                entity_id = vitalId,
+                operation = "UPSERT",
+                hlc_timestamp = stamp,
+                payload_json = """{"patientId":${json.encodeToString(patientId)},"news2Score":$news2,"tempC":$tempC,"heartRateBpm":$heartRateBpm,"respRate":$respRate,"systolicBp":$systolicBp,"spo2":$spo2Percent,"supplementalOxygen":$supplementalOxygen,"consciousnessAcvpu":${json.encodeToString(consciousnessAcvpu?.trim()?.uppercase())}}"""
+            )
+        }
         return news2
     }
 

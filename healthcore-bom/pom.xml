@@ -33,7 +33,7 @@
         <caffeine.version>3.2.0</caffeine.version>
         <springdoc.version>3.0.0</springdoc.version>
         <openhtmltopdf.version>1.0.10</openhtmltopdf.version>
-        <archunit.version>1.4.0</archunit.version>
+        <archunit.version>1.5.1</archunit.version>
         <testcontainers.version>1.20.6</testcontainers.version>
         <postgresql.version>42.7.5</postgresql.version>
         <mssql.version>12.10.0.jre11</mssql.version>
@@ -204,6 +204,16 @@
             </dependency>
             <dependency>
                 <groupId>com.opeshealth.healthcore</groupId>
+                <artifactId>healthcore-starter-journey-queue-bridge</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.opeshealth.healthcore</groupId>
+                <artifactId>healthcore-starter-cpoe-event-router</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.opeshealth.healthcore</groupId>
                 <artifactId>healthcore-starter-clinical-ai</artifactId>
                 <version>${project.version}</version>
             </dependency>
@@ -353,6 +363,11 @@
             <dependency>
                 <groupId>ca.uhn.hapi.fhir</groupId>
                 <artifactId>hapi-fhir-structures-r4</artifactId>
+                <version>${hapi-fhir.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>ca.uhn.hapi.fhir</groupId>
+                <artifactId>hapi-fhir-validation-resources-r4</artifactId>
                 <version>${hapi-fhir.version}</version>
             </dependency>
             <dependency>

@@ -71,7 +71,7 @@ class MultiDbTestcontainersIT {
                 try (ResultSet rs = st.executeQuery("SELECT pg_try_advisory_xact_lock(hashtext('dhis2-weekly-push'))")) {
                     assertTrue(rs.next() && rs.getBoolean(1));
                 }
-                try (ResultSet rs = st.executeQuery("SELECT id FROM hc_transactional_outbox FOR UPDATE SKIP LOCKED LIMIT 1")) {
+                try (ResultSet rs = st.executeQuery("SELECT id FROM hc_outbox_events LIMIT 1 FOR UPDATE SKIP LOCKED")) {
                     assertTrue(!rs.next());
                 }
             }
@@ -82,11 +82,17 @@ class MultiDbTestcontainersIT {
     void liquibaseCleanInstallAndUpgradePassesOnWindowsSqlServer2022() throws Exception {
         try (MSSQLServerContainer<?> mssql = new MSSQLServerContainer<>("mcr.microsoft.com/mssql/server:2022-latest").acceptLicense()) {
             mssql.start();
-            runLiquibase(mssql.getJdbcUrl(), mssql.getUsername(), mssql.getPassword());
-            int countAfterInstall = assertLiquibaseTablesAndChangelogCount(mssql.getJdbcUrl(), mssql.getUsername(), mssql.getPassword());
+            try (Connection connection = DriverManager.getConnection(
+                    mssql.getJdbcUrl(), mssql.getUsername(), mssql.getPassword());
+                 Statement statement = connection.createStatement()) {
+                statement.execute("CREATE DATABASE healthcore_migrations");
+            }
+            String jdbcUrl = mssql.getJdbcUrl() + ";databaseName=healthcore_migrations";
+            runLiquibase(jdbcUrl, mssql.getUsername(), mssql.getPassword());
+            int countAfterInstall = assertLiquibaseTablesAndChangelogCount(jdbcUrl, mssql.getUsername(), mssql.getPassword());
 
-            runLiquibase(mssql.getJdbcUrl(), mssql.getUsername(), mssql.getPassword());
-            int countAfterUpgrade = assertLiquibaseTablesAndChangelogCount(mssql.getJdbcUrl(), mssql.getUsername(), mssql.getPassword());
+            runLiquibase(jdbcUrl, mssql.getUsername(), mssql.getPassword());
+            int countAfterUpgrade = assertLiquibaseTablesAndChangelogCount(jdbcUrl, mssql.getUsername(), mssql.getPassword());
             assertEquals(countAfterInstall, countAfterUpgrade, "SQL Server upgrade re-run must remain idempotent");
         }
     }
@@ -112,7 +118,7 @@ class MultiDbTestcontainersIT {
                     assertTrue(rs.next(), "Expected Liquibase-managed table to exist: " + table);
                 }
             }
-            try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM databasechangelog")) {
+            try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM DATABASECHANGELOG")) {
                 assertTrue(rs.next());
                 int applied = rs.getInt(1);
                 assertTrue(applied >= 38, "Expected at least 38 applied Liquibase changesets, got " + applied);

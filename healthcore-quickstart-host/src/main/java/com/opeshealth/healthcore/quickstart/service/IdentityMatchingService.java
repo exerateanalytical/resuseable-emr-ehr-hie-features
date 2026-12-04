@@ -314,7 +314,7 @@ public class IdentityMatchingService {
             if (probe.getId() != null && Objects.equals(probe.getId(), existing.getId())) {
                 continue;
             }
-            if (!existing.isActive() || existing.getMergedIntoPatientId() != null) {
+            if (!existing.isActive() || existing.getSurvivingPatientId() != null) {
                 continue;
             }
             PairwiseScoreResult scoreResult = computeProbabilisticScore(probe, existing);
@@ -410,7 +410,7 @@ public class IdentityMatchingService {
         Set<String> candidatePairKeys = buildCandidateBlocks(activePatients);
         Map<UUID, PatientAggregateEntity> byId = new LinkedHashMap<>();
         for (PatientAggregateEntity p : activePatients) {
-            if (p.getId() != null && p.isActive() && p.getMergedIntoPatientId() == null) {
+            if (p.getId() != null && p.isActive() && p.getSurvivingPatientId() == null) {
                 byId.put(p.getId(), p);
             }
         }
@@ -1163,7 +1163,7 @@ public class IdentityMatchingService {
         List<PatientAggregateEntity> activeList = new ArrayList<>();
 
         for (PatientAggregateEntity p : patients) {
-            if (p == null || p.getId() == null || !p.isActive() || p.getMergedIntoPatientId() != null) {
+            if (p == null || p.getId() == null || !p.isActive() || p.getSurvivingPatientId() != null) {
                 continue;
             }
             activeList.add(p);

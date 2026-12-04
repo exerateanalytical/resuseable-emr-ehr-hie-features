@@ -455,7 +455,7 @@ public class SmartHealthLinkService {
                 .encodeToString(shlPayloadJson.getBytes(StandardCharsets.UTF_8));
         String qrSvg = DigitalHealthCertificateService.QrCodeGeneratorUtility
                 .generateQrCodeAssets(shlinkUri, state.label)
-                .qrCodeSvg();
+                .svgXml();
 
         return new SmartHealthLinkResponse(
                 state.shlId,

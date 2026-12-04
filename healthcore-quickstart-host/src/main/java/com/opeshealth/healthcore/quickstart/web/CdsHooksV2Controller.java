@@ -15,7 +15,7 @@ import com.opeshealth.healthcore.quickstart.service.CdsHooksService.CdsFeedbackR
 import com.opeshealth.healthcore.quickstart.service.CdsHooksService.CdsHookRequest;
 import com.opeshealth.healthcore.quickstart.service.CdsHooksService.CdsHookResponse;
 import com.opeshealth.healthcore.quickstart.service.CdsHooksService.ServiceDiscoveryResponse;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
@@ -72,7 +72,7 @@ public class CdsHooksV2Controller {
             @PathVariable String serviceId,
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @RequestBody CdsHookRequest request) {
-        UUID scopedFacility = headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = headerFacilityId != null ? headerFacilityId : FacilityContext.getFacilityId().orElse(null);
         return ResponseEntity.ok(cdsHooksService.invokeService(serviceId, request, scopedFacility));
     }
 
@@ -87,7 +87,7 @@ public class CdsHooksV2Controller {
     public ResponseEntity<CdsHookResponse> invokePatientCareGaps(
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @RequestBody CdsHookRequest request) {
-        UUID scopedFacility = headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = headerFacilityId != null ? headerFacilityId : FacilityContext.getFacilityId().orElse(null);
         return ResponseEntity.ok(cdsHooksService.invokeService(CdsHooksService.SERVICE_PATIENT_CARE_GAPS, request, scopedFacility));
     }
 
@@ -102,7 +102,7 @@ public class CdsHooksV2Controller {
     public ResponseEntity<CdsHookResponse> invokeObservationAlerts(
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @RequestBody CdsHookRequest request) {
-        UUID scopedFacility = headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = headerFacilityId != null ? headerFacilityId : FacilityContext.getFacilityId().orElse(null);
         return ResponseEntity.ok(cdsHooksService.invokeService(CdsHooksService.SERVICE_OBSERVATION_ALERTS, request, scopedFacility));
     }
 
@@ -117,7 +117,7 @@ public class CdsHooksV2Controller {
     public ResponseEntity<CdsHookResponse> invokeEncounterTriage(
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @RequestBody CdsHookRequest request) {
-        UUID scopedFacility = headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = headerFacilityId != null ? headerFacilityId : FacilityContext.getFacilityId().orElse(null);
         return ResponseEntity.ok(cdsHooksService.invokeService(CdsHooksService.SERVICE_ENCOUNTER_TRIAGE, request, scopedFacility));
     }
 

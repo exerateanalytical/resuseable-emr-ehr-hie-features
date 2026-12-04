@@ -1467,10 +1467,10 @@ class ClinicalAiSuiteSafetyTest {
         assertThrows(IllegalStateException.class, () -> consentService.assertFhirResourceAiConsentValid(optedOutObs));
 
         // 4. Validate EncounterService.validateFhirEncounter integration enforces AI consent automatically
-        var encounterRepoProxy = (com.opeshealth.healthcore.quickstart.repository.EncounterRepository)
+        var encounterRepoProxy = (com.opeshealth.healthcore.quickstart.domain.EncounterRepository)
                 java.lang.reflect.Proxy.newProxyInstance(
                         getClass().getClassLoader(),
-                        new Class<?>[]{com.opeshealth.healthcore.quickstart.repository.EncounterRepository.class},
+                        new Class<?>[]{com.opeshealth.healthcore.quickstart.domain.EncounterRepository.class},
                         (proxy, method, args) -> null
                 );
         var encounterService = new com.opeshealth.healthcore.quickstart.service.EncounterService(

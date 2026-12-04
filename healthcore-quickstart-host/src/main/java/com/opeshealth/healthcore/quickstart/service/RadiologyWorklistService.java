@@ -301,7 +301,7 @@ public class RadiologyWorklistService {
             if (subscriptionTopicService != null) {
                 subscriptionTopicService.publishClinicalEvent(new SubscriptionEventDispatchRequest(
                         order.facilityId(),
-                        FhirSubscriptionTopicService.TOPIC_CRITICAL_LAB_RESULT,
+                        FhirSubscriptionTopicService.TOPIC_CRITICAL_OBSERVATION_ALERT,
                         "DiagnosticReport",
                         reportId.toString(),
                         order.patientId(),

@@ -19,7 +19,7 @@ import com.opeshealth.healthcore.quickstart.service.ObservationService.Observati
 import com.opeshealth.healthcore.quickstart.service.PractitionerService.PractitionerSearchCriteria;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
 import com.opeshealth.healthcore.service.PatientService;
-import com.opeshealth.healthcore.service.PatientService.PatientRecord;
+import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientAggregateEntity;
 import com.opeshealth.healthcore.service.PatientService.PatientSearchCriteria;
 import org.hl7.fhir.instance.model.api.IBaseResource;
 import org.hl7.fhir.r4.model.Bundle;
@@ -176,16 +176,16 @@ public class FhirBulkDataExportService {
         Instant since = request.since();
         List<Patient> cohortPatients = new ArrayList<>();
         for (UUID patId : cohortPatientIds) {
-            patientService.findRecordById(patId)
-                    .filter(rec -> facilityId.equals(rec.facilityId()))
-                    .filter(rec -> since == null || rec.updatedAt() == null || !rec.updatedAt().isBefore(since))
-                    .map(PatientService::toFhirPatient)
+            patientService.findPatientById(patId)
+                    .filter(rec -> facilityId.equals(rec.getFacilityId()))
+                    .filter(rec -> since == null || rec.getUpdatedAt() == null || !rec.getUpdatedAt().isBefore(since))
+                    .map(rec -> patientService.getFhirPatientById(rec.getId()))
                     .ifPresent(cohortPatients::add);
         }
 
         List<Encounter> cohortEncounters = allEncounters.stream()
                 .filter(e -> e.getPatientId() != null && cohortPatientIds.contains(e.getPatientId()))
-                .filter(e -> request.practitionerId() == null || Objects.equals(request.practitionerId(), e.getPractitionerId()))
+                .filter(e -> request.practitionerId() == null || request.practitionerId().toString().equals(e.getAttendingId()))
                 .filter(e -> since == null || e.getStartedAt() == null || !e.getStartedAt().isBefore(since))
                 .map(EncounterService::toFhirEncounter)
                 .toList();
@@ -202,7 +202,8 @@ public class FhirBulkDataExportService {
         }
         allEncounters.stream()
                 .filter(e -> e.getPatientId() != null && cohortPatientIds.contains(e.getPatientId()))
-                .map(EncounterEntity::getPractitionerId)
+                .map(EncounterEntity::getAttendingId)
+                .map(FhirBulkDataExportService::parsePractitionerId)
                 .filter(Objects::nonNull)
                 .forEach(referencedPractitionerIds::add);
         allObservations.stream()
@@ -400,7 +401,7 @@ public class FhirBulkDataExportService {
         if (practitionerId != null) {
             Set<UUID> attributed = new LinkedHashSet<>();
             for (EncounterEntity enc : encounters) {
-                if (Objects.equals(practitionerId, enc.getPractitionerId()) && enc.getPatientId() != null) {
+                if (practitionerId.toString().equals(enc.getAttendingId()) && enc.getPatientId() != null) {
                     attributed.add(enc.getPatientId());
                 }
             }
@@ -421,13 +422,22 @@ public class FhirBulkDataExportService {
             return cohort;
         }
 
-        List<PatientRecord> facPatients = patientService.searchPatients(new PatientSearchCriteria(
-                null, facilityId, null, List.of(), List.of(), List.of(), List.of(), null, null, null, null, null, 0, 100
+        List<PatientAggregateEntity> facPatients = patientService.searchPatients(new PatientSearchCriteria(
+                null, facilityId, null, List.of(), List.of(), List.of(), List.of(), null, null, null, null, null, null, 0, 100
         )).patients();
-        for (PatientRecord rec : facPatients) {
-            cohort.add(rec.id());
+        for (PatientAggregateEntity rec : facPatients) {
+            cohort.add(rec.getId());
         }
         return cohort;
+    }
+
+    private static UUID parsePractitionerId(String id) {
+        if (id == null) return null;
+        try {
+            return UUID.fromString(id);
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
     }
 
     private static void validateOutputFormat(String outputFormat) {

@@ -134,7 +134,9 @@ public class PriorAuthAndEligibilityService {
     );
 
     private final FhirAuditLoggingService fhirAuditLoggingService;
-    private final Map<UUID, PatientCoveragePlan> coverageByPatient = new ConcurrentHashMap<>();
+    private record CoverageKey(UUID facilityId, UUID patientId) {}
+
+    private final Map<CoverageKey, PatientCoveragePlan> coverageByPatient = new ConcurrentHashMap<>();
     private final Map<UUID, List<PriorAuthorizationAdjudication>> priorAuthsByPatient = new ConcurrentHashMap<>();
 
     @Autowired
@@ -147,6 +149,14 @@ public class PriorAuthAndEligibilityService {
         this(null);
     }
 
+    private static UUID resolveFacility(UUID requestedFacility) {
+        var activeFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        if (activeFacility.isPresent() && requestedFacility != null && !activeFacility.get().equals(requestedFacility)) {
+            throw new org.springframework.security.access.AccessDeniedException("Coverage facility is outside the active tenant");
+        }
+        return activeFacility.orElse(requestedFacility != null ? requestedFacility : PatientService.DEFAULT_FACILITY_ID);
+    }
+
     @ClinicalAudit(action = "COVERAGE_PLAN_REGISTER", resourceType = "Coverage")
     public PatientCoveragePlan registerPatientCoverage(PatientCoveragePlanRequest request) {
         if (request == null || request.patientId() == null) {
@@ -157,7 +167,7 @@ public class PriorAuthAndEligibilityService {
         }
 
         UUID coverageId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = resolveFacility(request.facilityId());
         BigDecimal annualLimit = request.annualBenefitLimitXaf() != null
                 ? request.annualBenefitLimitXaf()
                 : new BigDecimal("5000000.00");
@@ -189,7 +199,7 @@ public class PriorAuthAndEligibilityService {
                 active
         );
 
-        coverageByPatient.put(request.patientId(), plan);
+        coverageByPatient.put(new CoverageKey(facilityId, request.patientId()), plan);
         return plan;
     }
 
@@ -202,19 +212,11 @@ public class PriorAuthAndEligibilityService {
             throw new IllegalArgumentException("EligibilityCheckRequest with patientId is required");
         }
 
-        PatientCoveragePlan plan = coverageByPatient.computeIfAbsent(request.patientId(), pid ->
-                registerPatientCoverage(new PatientCoveragePlanRequest(
-                        request.facilityId(),
-                        pid,
-                        "Cameroon National UHC Fund",
-                        "UHC-MEM-" + pid.toString().substring(0, 8).toUpperCase(Locale.ROOT),
-                        "UHC-STANDARD",
-                        new BigDecimal("3500000.00"),
-                        new BigDecimal("150000.00"),
-                        20.0,
-                        LocalDate.now().minusMonths(2),
-                        LocalDate.now().plusMonths(10)
-                )));
+        UUID facilityId = resolveFacility(request.facilityId());
+        PatientCoveragePlan plan = coverageByPatient.get(new CoverageKey(facilityId, request.patientId()));
+        if (plan == null) {
+            throw new java.util.NoSuchElementException("No registered coverage for this patient in the requested facility");
+        }
 
         String category = (request.serviceCategoryCode() != null && !request.serviceCategoryCode().isBlank())
                 ? request.serviceCategoryCode().trim().toUpperCase(Locale.ROOT)
@@ -299,7 +301,7 @@ public class PriorAuthAndEligibilityService {
         }
 
         UUID priorAuthId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = resolveFacility(request.facilityId());
         BigDecimal requested = (request.requestedAmountXaf() != null && request.requestedAmountXaf().compareTo(BigDecimal.ZERO) > 0)
                 ? request.requestedAmountXaf()
                 : new BigDecimal("180000.00");

@@ -48,13 +48,13 @@ public class EmrClinicalWorkflowService {
     public interface AppointmentRepository extends JpaRepository<AppointmentEntity, UUID> {
         List<AppointmentEntity> findByFacilityIdAndScheduledStartBetween(UUID facilityId, Instant from, Instant to);
         @Modifying
-        @Query("UPDATE AppointmentEntity a SET a.patientId = :survivorId WHERE a.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} a SET a.patientId = :survivorId WHERE a.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
     public interface EncounterRepository extends JpaRepository<EncounterEntity, UUID> {
         List<EncounterEntity> findByPatientIdOrderByStartedAtDesc(UUID patientId);
         @Modifying
-        @Query("UPDATE EncounterEntity e SET e.patientId = :survivorId WHERE e.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} e SET e.patientId = :survivorId WHERE e.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
     public interface TriageRepository extends JpaRepository<TriageAssessmentEntity, UUID> {}
@@ -66,7 +66,7 @@ public class EmrClinicalWorkflowService {
         List<ClinicalOrderEntity> findByFacilityIdAndPatientIdAndOrderCategoryAndStatus(
                 UUID facilityId, UUID patientId, String orderCategory, String status);
         @Modifying
-        @Query("UPDATE ClinicalOrderEntity o SET o.patientId = :survivorId WHERE o.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} o SET o.patientId = :survivorId WHERE o.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
 
@@ -84,7 +84,7 @@ public class EmrClinicalWorkflowService {
     public interface EmarRepository extends JpaRepository<EmarAdministrationEntity, UUID> {}
     public interface CarePlanRepository extends JpaRepository<CarePlanEntity, UUID> {
         @Modifying
-        @Query("UPDATE CarePlanEntity c SET c.patientId = :survivorId WHERE c.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} c SET c.patientId = :survivorId WHERE c.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
     public interface SpecialtyRecordRepository extends JpaRepository<SpecialtyRecordEntity, UUID> {}
@@ -188,6 +188,11 @@ public class EmrClinicalWorkflowService {
 
     @Transactional
     public AppointmentEntity bookAppointment(AppointmentEntity appt) {
+        Objects.requireNonNull(appt, "Appointment required");
+        assertActiveFacility(appt.getFacilityId());
+        if (appt.getPatientId() == null) {
+            throw new IllegalArgumentException("Appointment patient identity required");
+        }
         if (appt.getStatus() == null || appt.getStatus().isBlank()) {
             appt.setStatus("REQUESTED");
         }
@@ -199,6 +204,7 @@ public class EmrClinicalWorkflowService {
     public AppointmentEntity transitionAppointment(UUID appointmentId, String nextStatus) {
         AppointmentEntity appt = appointmentRepo.findById(appointmentId)
                 .orElseThrow(() -> new NoSuchElementException("Appointment not found: " + appointmentId));
+        assertActiveFacility(appt.getFacilityId());
         String current = appt.getStatus().toUpperCase(Locale.ROOT);
         String target = nextStatus.toUpperCase(Locale.ROOT);
         Set<String> allowed = APPOINTMENT_TRANSITIONS.getOrDefault(current, Set.of());
@@ -209,9 +215,42 @@ public class EmrClinicalWorkflowService {
         return appointmentRepo.save(appt);
     }
 
+    private void assertActiveFacility(UUID facilityId) {
+        UUID authenticatedFacility = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new SecurityException("Authenticated facility context required"));
+        if (facilityId == null || !authenticatedFacility.equals(facilityId)) {
+            throw new SecurityException("Cross-facility clinical operation denied");
+        }
+    }
+
+    /** Enforces the authenticated facility and patient link for encounter-scoped clinical actions. */
+    private EncounterEntity requireEncounterInActiveFacility(UUID encounterId, UUID patientId) {
+        UUID activeFacility = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new SecurityException("Authenticated facility context required"));
+        if (encounterId == null || patientId == null) {
+            throw new IllegalArgumentException("Encounter and patient identifiers are required");
+        }
+        EncounterEntity encounter = encounterRepo.findById(encounterId)
+                .orElseThrow(() -> new SecurityException("Encounter not accessible in active facility"));
+        if (!activeFacility.equals(encounter.getFacilityId())
+                || !patientId.equals(encounter.getPatientId())) {
+            throw new SecurityException("Encounter, patient and authenticated facility must match");
+        }
+        return encounter;
+    }
+
     @Transactional
     @ClinicalAudit(action = "EMR_START_ENCOUNTER", resourceType = "Encounter")
     public EncounterEntity startEncounter(UUID facilityId, UUID patientId, String encounterClass, String department) {
+        UUID activeFacility = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new SecurityException("Authenticated facility context required"));
+        if (facilityId == null || !facilityId.equals(activeFacility)) {
+            throw new SecurityException("Cannot register an encounter in another facility");
+        }
+        if (patientId == null || encounterClass == null || encounterClass.isBlank()
+                || department == null || department.isBlank()) {
+            throw new IllegalArgumentException("Patient, encounter class and department are required");
+        }
         EncounterEntity enc = new EncounterEntity();
         enc.setFacilityId(facilityId);
         enc.setPatientId(patientId);
@@ -223,41 +262,82 @@ public class EmrClinicalWorkflowService {
 
     @Transactional
     public TriageAssessmentEntity recordTriage(TriageAssessmentEntity triage) {
+        Objects.requireNonNull(triage, "Triage record required");
         if (triage.getEsiLevel() < 1 || triage.getEsiLevel() > 5) {
             throw new IllegalArgumentException("ESI triage level must be between 1 (Resuscitation) and 5 (Non-urgent)");
+        }
+        if (triage.getChiefComplaint() == null || triage.getChiefComplaint().isBlank()
+                || triage.getTriagedBy() == null || triage.getTriagedBy().isBlank()) {
+            throw new IllegalArgumentException("Triage complaint and accountable clinician are required");
+        }
+        UUID activeFacility = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new SecurityException("Authenticated facility context required"));
+        EncounterEntity encounter = encounterRepo.findById(triage.getEncounterId())
+                .orElseThrow(() -> new SecurityException("Triage encounter inaccessible"));
+        if (!activeFacility.equals(encounter.getFacilityId())) {
+            throw new SecurityException("Cannot triage an encounter in another facility");
         }
         return triageRepo.save(triage);
     }
 
     @Transactional
     public Map<String, Object> recordVitalsAndCheckPanic(VitalSignsEntity vitals) {
-        int news2 = computeNews2(vitals);
-        vitals.setNews2Score(news2);
+        Objects.requireNonNull(vitals, "Vital signs record required");
+        requireEncounterInActiveFacility(vitals.getEncounterId(), vitals.getPatientId());
+        String acvpu = vitals.getConsciousnessAcvpu();
+        if (acvpu != null && !acvpu.isBlank()
+                && !Set.of("A", "ALERT", "C", "V", "P", "U")
+                        .contains(acvpu.trim().toUpperCase(Locale.ROOT))) {
+            throw new IllegalArgumentException("Unsupported ACVPU level; use A, C, V, P, or U");
+        }
+        boolean news2Complete = vitals.getTempCelsius() != null
+                && vitals.getHeartRateBpm() != null && vitals.getRespRatePerMin() != null
+                && vitals.getSystolicBp() != null && vitals.getSpo2Percent() != null
+                && vitals.getSupplementalOxygen() != null
+                && acvpu != null && !acvpu.isBlank();
+        // Do not persist an apparently normal NEWS2 score when essential measurements are missing.
+        vitals.setNews2Score(news2Complete ? computeNews2(vitals) : null);
         VitalSignsEntity saved = vitalsRepo.save(vitals);
-        List<CdsHooksEngine.CdsCard> alerts = cdsHooksEngine.evaluateVitalsAndLabPanic(
+        List<CdsHooksEngine.CdsCard> alerts = new ArrayList<>(cdsHooksEngine.evaluateVitalsAndLabPanic(
                 new CdsHooksEngine.VitalsPanicRequest(
                         vitals.getTempCelsius(), vitals.getHeartRateBpm(), vitals.getRespRatePerMin(),
-                        vitals.getSystolicBp(), vitals.getSpo2Percent(), null, null));
-        return Map.of("vitals", saved, "cdssCards", alerts);
+                        vitals.getSystolicBp(), vitals.getSpo2Percent(), null, null)));
+        if (!news2Complete) {
+            alerts.add(new CdsHooksEngine.CdsCard("NEWS2_INCOMPLETE_VITALS",
+                    "NEWS2 cannot be calculated from incomplete observations",
+                    "Record respiratory rate, oxygen saturation, blood pressure, pulse, temperature, "
+                            + "supplemental oxygen status and ACVPU; assess clinically until complete.",
+                    "warning", "Opes HealthCore Clinical Safety",
+                    List.of("Complete observations and reassess acuity"), false));
+        }
+        return Map.of("vitals", saved, "cdssCards", List.copyOf(alerts), "news2Complete", news2Complete);
     }
 
     @Transactional
     @ClinicalAudit(action = "EMR_SIGN_NOTE", resourceType = "ClinicalNote")
     public ClinicalNoteRevisionEntity signOrAmendNote(ClinicalNoteRevisionEntity note, boolean signNow) {
-        if (signNow) {
-            UUID facId = encounterRepo.findById(note.getEncounterId())
-                    .map(EncounterEntity::getFacilityId)
-                    .or(FacilityContext::getFacilityId)
-                    .orElse(null);
-            enforceActivePractitionerLicense(facId, note.getAuthorId());
+        Objects.requireNonNull(note, "Clinical note required");
+        EncounterEntity encounter = requireEncounterInActiveFacility(note.getEncounterId(), note.getPatientId());
+        if (note.getAuthorId() == null || note.getAuthorId().isBlank()
+                || note.getNoteType() == null || note.getNoteType().isBlank()) {
+            throw new IllegalArgumentException("Clinical note type and author are required");
+        }
+        if (noteRepo.findById(note.getId()).filter(existing -> "SIGNED".equals(existing.getStatus())).isPresent()) {
+            throw new IllegalStateException("Signed clinical notes cannot be overwritten; create a linked addendum");
         }
         if (note.getParentNoteId() != null) {
             ClinicalNoteRevisionEntity parent = noteRepo.findById(note.getParentNoteId())
                     .orElseThrow(() -> new NoSuchElementException("Parent note not found"));
+            if (!parent.getEncounterId().equals(note.getEncounterId())
+                    || !parent.getPatientId().equals(note.getPatientId())
+                    || !"SIGNED".equals(parent.getStatus())) {
+                throw new SecurityException("Addendum must reference a signed note in the same encounter");
+            }
             note.setRevisionNumber(parent.getRevisionNumber() + 1);
             note.setNoteType("ADDENDUM");
         }
         if (signNow) {
+            enforceActivePractitionerLicense(encounter.getFacilityId(), note.getAuthorId());
             note.setStatus("SIGNED");
             note.setSignedAt(Instant.now());
         }
@@ -270,11 +350,12 @@ public class EmrClinicalWorkflowService {
     public ClinicalNoteRevisionEntity cosignNote(UUID noteId, String attendingId) {
         ClinicalNoteRevisionEntity note = noteRepo.findById(noteId)
                 .orElseThrow(() -> new NoSuchElementException("Clinical note not found: " + noteId));
-        UUID facId = encounterRepo.findById(note.getEncounterId())
-                .map(EncounterEntity::getFacilityId)
-                .or(FacilityContext::getFacilityId)
-                .orElse(null);
-        enforceActivePractitionerLicense(facId, attendingId);
+        EncounterEntity encounter = requireEncounterInActiveFacility(
+                note.getEncounterId(), note.getPatientId());
+        if (!"PENDING_COSIGN".equals(note.getStatus())) {
+            throw new IllegalStateException("Only a note pending co-signature may be co-signed");
+        }
+        enforceActivePractitionerLicense(encounter.getFacilityId(), attendingId);
         note.setCosignedBy(attendingId);
         note.setStatus("SIGNED");
         note.setSignedAt(Instant.now());
@@ -291,6 +372,11 @@ public class EmrClinicalWorkflowService {
     public Map<String, Object> placeOrderWithLoadedPatientContext(CpoeOrderRequest request) {
         Objects.requireNonNull(request, "CpoeOrderRequest is required");
         ClinicalOrderEntity order = Objects.requireNonNull(request.order(), "ClinicalOrderEntity is required");
+        assertActiveFacility(order.getFacilityId());
+        if (order.getPatientId() == null || order.getEncounterId() == null) {
+            throw new IllegalArgumentException("Clinical order must identify the patient and encounter");
+        }
+        requireEncounterInActiveFacility(order.getEncounterId(), order.getPatientId());
 
         boolean isMedication = "MEDICATION".equalsIgnoreCase(order.getOrderCategory());
         boolean allergyProfileProvided = request.allergyCodes() != null && !request.allergyCodes().isEmpty();
@@ -361,6 +447,14 @@ public class EmrClinicalWorkflowService {
             BigDecimal patientWeightKg,
             BigDecimal patientEgfr) {
 
+        Objects.requireNonNull(order, "Clinical order required");
+        assertActiveFacility(order.getFacilityId());
+        if (order.getPatientId() == null || order.getEncounterId() == null) {
+            throw new IllegalArgumentException("Clinical order patient and encounter are mandatory");
+        }
+        // Validate the persisted encounter and patient together. A valid JWT facility alone
+        // must not permit attaching prescriptions to another patient's visit.
+        requireEncounterInActiveFacility(order.getEncounterId(), order.getPatientId());
         enforceActivePractitionerLicense(order.getFacilityId(), order.getOrderedBy());
 
         List<CdsHooksEngine.CdsCard> cards = cdsHooksEngine.evaluateOrderSafety(
@@ -378,17 +472,25 @@ public class EmrClinicalWorkflowService {
         }
 
         ClinicalOrderEntity saved = orderRepo.save(order);
+        // The outbox payload carries the clinical identity and encounter provenance.
+        // Downstream consumers MUST also re-read the persisted order and compare it;
+        // never authorize work solely from self-asserted event JSON.
         emitOutbox("ClinicalOrder", saved.getId(),
                 "MEDICATION".equals(saved.getOrderCategory()) ? "MedicationOrderedEvent" : "DiagnosticOrderedEvent",
-                "{\"orderId\":\"" + saved.getId() + "\",\"patientId\":\"" + saved.getPatientId() + "\"}");
+                clinicalOrderEventPayload(saved));
         return Map.of("order", saved, "cdssCards", cards);
     }
 
     @Transactional
     @ClinicalAudit(action = "EMR_ADMIT_INPATIENT", resourceType = "Admission")
     public AdmissionEntity admitPatient(UUID facilityId, UUID encounterId, UUID patientId, UUID wardBedId) {
+        assertActiveFacility(facilityId);
+        requireEncounterInActiveFacility(encounterId, patientId);
         WardBedEntity bed = bedRepo.findById(wardBedId)
                 .orElseThrow(() -> new NoSuchElementException("Ward bed not found: " + wardBedId));
+        if (!facilityId.equals(bed.getFacilityId())) {
+            throw new SecurityException("Bed belongs to a different facility");
+        }
         if (bed.isOccupied()) {
             throw new IllegalStateException("Ward bed " + bed.getBedNumber() + " is already occupied");
         }
@@ -412,19 +514,27 @@ public class EmrClinicalWorkflowService {
     public AdmissionEntity transferBed(UUID admissionId, UUID newWardBedId) {
         AdmissionEntity adm = admissionRepo.findById(admissionId)
                 .orElseThrow(() -> new NoSuchElementException("Admission not found: " + admissionId));
+        assertActiveFacility(adm.getFacilityId());
         if (adm.getDischargedAt() != null) {
             throw new IllegalStateException("Cannot transfer bed for an already discharged admission");
         }
         WardBedEntity targetBed = bedRepo.findById(newWardBedId)
                 .orElseThrow(() -> new NoSuchElementException("Target bed not found: " + newWardBedId));
+        if (!adm.getFacilityId().equals(targetBed.getFacilityId())) {
+            throw new SecurityException("Target bed belongs to a different facility");
+        }
         if (targetBed.isOccupied()) {
             throw new IllegalStateException("Target ward bed " + targetBed.getBedNumber() + " is already occupied");
         }
-        bedRepo.findById(adm.getWardBedId()).ifPresent(oldBed -> {
-            oldBed.setOccupied(false);
-            oldBed.setActiveAdmissionId(null);
-            bedRepo.save(oldBed);
-        });
+        WardBedEntity oldBed = bedRepo.findById(adm.getWardBedId())
+                .orElseThrow(() -> new IllegalStateException("Existing admission bed not found"));
+        if (!adm.getFacilityId().equals(oldBed.getFacilityId())
+                || !adm.getId().equals(oldBed.getActiveAdmissionId())) {
+            throw new SecurityException("Existing bed ownership does not match active admission");
+        }
+        oldBed.setOccupied(false);
+        oldBed.setActiveAdmissionId(null);
+        bedRepo.save(oldBed);
         targetBed.setOccupied(true);
         targetBed.setActiveAdmissionId(adm.getId());
         bedRepo.save(targetBed);
@@ -490,11 +600,7 @@ public class EmrClinicalWorkflowService {
                 .orElseThrow(() -> new NoSuchElementException(
                         "5-Rights Check FAILED: Medication order not found: " + mar.getOrderId()));
 
-        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
-        if (activeFacility != null && !activeFacility.equals(order.getFacilityId())) {
-            throw new org.springframework.security.access.AccessDeniedException(
-                    "5-Rights Check FAILED: Medication order belongs to a different facility tenant");
-        }
+        assertActiveFacility(order.getFacilityId());
         if (!"MEDICATION".equalsIgnoreCase(order.getOrderCategory())) {
             throw new IllegalStateException("5-Rights Check FAILED: Referenced order is not a MEDICATION order");
         }
@@ -540,15 +646,19 @@ public class EmrClinicalWorkflowService {
                 && mar.getAdministeredAt().isBefore(order.getOrderedAt())) {
             throw new IllegalStateException("5-Rights Check FAILED (Right Time): Administration timestamp precedes order creation");
         }
-        if (admissionRepo != null) {
-            admissionRepo.findById(mar.getAdmissionId()).ifPresent(adm -> {
-                if (!adm.getPatientId().equals(mar.getPatientId())) {
-                    throw new SecurityException("5-Rights Check FAILED (Right Patient): Admission belongs to a different patient");
-                }
-                if (adm.getDischargedAt() != null) {
-                    throw new IllegalStateException("5-Rights Check FAILED (Right Time): Cannot administer inpatient eMAR after discharge");
-                }
-            });
+        // A missing or foreign admission must never be treated as a successful 5-Rights check.
+        AdmissionEntity admission = admissionRepo.findById(mar.getAdmissionId())
+                .orElseThrow(() -> new SecurityException(
+                        "5-Rights Check FAILED: Active inpatient admission is required"));
+        assertActiveFacility(admission.getFacilityId());
+        if (!mar.getPatientId().equals(admission.getPatientId())
+                || !order.getEncounterId().equals(admission.getEncounterId())) {
+            throw new SecurityException(
+                    "5-Rights Check FAILED (Right Patient): Order, encounter and admission do not match");
+        }
+        if (admission.getDischargedAt() != null) {
+            throw new IllegalStateException(
+                    "5-Rights Check FAILED (Right Time): Cannot administer medication after discharge");
         }
 
         return emarRepo.save(mar);
@@ -574,8 +684,29 @@ public class EmrClinicalWorkflowService {
         return r;
     }
 
+    /** A nursing/medication record must reference the same active admission and patient. */
+    private AdmissionEntity requireActiveAdmission(UUID admissionId, UUID patientId) {
+        if (admissionId == null) {
+            throw new IllegalArgumentException("Admission ID is required");
+        }
+        AdmissionEntity admission = admissionRepo.findById(admissionId)
+                .orElseThrow(() -> new SecurityException("Active admission is not accessible"));
+        assertActiveFacility(admission.getFacilityId());
+        requireEncounterInActiveFacility(admission.getEncounterId(), admission.getPatientId());
+        if (patientId != null && !patientId.equals(admission.getPatientId())) {
+            throw new SecurityException("Nursing record patient does not match the active admission");
+        }
+        if (admission.getDischargedAt() != null) {
+            throw new IllegalStateException("Cannot document inpatient care after discharge");
+        }
+        return admission;
+    }
+
     @Transactional
     public FluidBalanceEntity recordFluidBalance(FluidBalanceEntity entry) {
+        Objects.requireNonNull(entry, "Fluid balance entry required");
+        assertActiveFacility(entry.getFacilityId());
+        requireActiveAdmission(entry.getAdmissionId(), entry.getPatientId());
         if (entry.getVolumeMl() <= 0) {
             throw new IllegalArgumentException("Fluid volume must be > 0 mL");
         }
@@ -584,16 +715,39 @@ public class EmrClinicalWorkflowService {
 
     @Transactional
     public ShiftHandoverEntity recordShiftHandover(ShiftHandoverEntity handover) {
+        Objects.requireNonNull(handover, "Shift handover required");
+        assertActiveFacility(handover.getFacilityId());
+        requireActiveAdmission(handover.getAdmissionId(), null);
+        if (handover.getSituation() == null || handover.getSituation().isBlank()
+                || handover.getHandedBy() == null || handover.getHandedBy().isBlank()
+                || handover.getReceivedBy() == null || handover.getReceivedBy().isBlank()) {
+            throw new IllegalArgumentException("SBAR situation, sender and receiver are required");
+        }
         return handoverRepo.save(handover);
     }
 
     @Transactional
     public MedReconciliationEntity reconcileMedication(MedReconciliationEntity medRec) {
+        Objects.requireNonNull(medRec, "Medication reconciliation required");
+        assertActiveFacility(medRec.getFacilityId());
+        requireActiveAdmission(medRec.getAdmissionId(), medRec.getPatientId());
+        if (medRec.getReconciledBy() == null || medRec.getReconciledBy().isBlank()
+                || medRec.getReconciliationAction() == null || medRec.getReconciliationAction().isBlank()) {
+            throw new IllegalArgumentException("Medication reconciliation action and author are required");
+        }
         return medRecRepo.save(medRec);
     }
 
     @Transactional
     public ClinicalReferralEntity createReferral(ClinicalReferralEntity referral) {
+        Objects.requireNonNull(referral, "Referral is required");
+        assertActiveFacility(referral.getFacilityId());
+        requireEncounterInActiveFacility(referral.getEncounterId(), referral.getPatientId());
+        if (referral.getTargetFacility() == null || referral.getTargetFacility().isBlank()
+                || referral.getSpecialty() == null || referral.getSpecialty().isBlank()
+                || referral.getReason() == null || referral.getReason().isBlank()) {
+            throw new IllegalArgumentException("Receiving facility, specialty and clinical reason are required");
+        }
         ClinicalReferralEntity saved = referralRepo.save(referral);
         emitOutbox("ClinicalReferral", saved.getId(), "ServiceRequestCreatedEvent",
                 "{\"referralId\":\"" + saved.getId() + "\",\"targetFacility\":\"" + saved.getTargetFacility() + "\"}");
@@ -602,10 +756,24 @@ public class EmrClinicalWorkflowService {
 
     @Transactional
     public ClinicalReferralEntity completeReferral(UUID referralId, String outcomeNotes) {
+        if (outcomeNotes == null || outcomeNotes.isBlank()) {
+            throw new IllegalArgumentException("A receiving-clinician outcome is required");
+        }
         ClinicalReferralEntity ref = referralRepo.findById(referralId)
                 .orElseThrow(() -> new NoSuchElementException("Referral not found: " + referralId));
+        assertActiveFacility(ref.getFacilityId());
+        requireEncounterInActiveFacility(ref.getEncounterId(), ref.getPatientId());
+        if ("COMPLETED".equals(ref.getStatus())) {
+            if (outcomeNotes.trim().equals(ref.getOutcomeNotes()) && ref.getCompletedAt() != null) {
+                return ref; // Retry must not rewrite a previously signed outcome timestamp.
+            }
+            throw new IllegalStateException("Referral already closed with a different outcome");
+        }
+        if (!"SENT".equals(ref.getStatus()) && !"ACCEPTED".equals(ref.getStatus())) {
+            throw new IllegalStateException("Referral is not in a completable state");
+        }
         ref.setStatus("COMPLETED");
-        ref.setOutcomeNotes(outcomeNotes);
+        ref.setOutcomeNotes(outcomeNotes.trim());
         ref.setCompletedAt(Instant.now());
         return referralRepo.save(ref);
     }
@@ -615,16 +783,30 @@ public class EmrClinicalWorkflowService {
     public AdmissionEntity dischargePatient(UUID admissionId, String disposition, String summary, LocalDate followUpDate) {
         AdmissionEntity adm = admissionRepo.findById(admissionId)
                 .orElseThrow(() -> new NoSuchElementException("Admission not found"));
+        assertActiveFacility(adm.getFacilityId());
+        requireEncounterInActiveFacility(adm.getEncounterId(), adm.getPatientId());
+        if (adm.getDischargedAt() != null) {
+            // Idempotent repeat: never free a bed now assigned to another patient,
+            // post a second follow-up plan, or duplicate discharge events.
+            return adm;
+        }
+        if (disposition == null || disposition.isBlank() || summary == null || summary.isBlank()) {
+            throw new IllegalArgumentException("Discharge disposition and clinical summary are required");
+        }
+        WardBedEntity bed = bedRepo.findById(adm.getWardBedId())
+                .orElseThrow(() -> new IllegalStateException("Assigned discharge bed cannot be located"));
+        if (!adm.getFacilityId().equals(bed.getFacilityId())
+                || !adm.getId().equals(bed.getActiveAdmissionId()) || !bed.isOccupied()) {
+            throw new SecurityException("Ward bed ownership mismatch: discharge cannot alter another admission");
+        }
         adm.setDischargedAt(Instant.now());
-        adm.setDischargeDisposition(disposition);
-        adm.setDischargeSummary(summary);
+        adm.setDischargeDisposition(disposition.trim());
+        adm.setDischargeSummary(summary.trim());
         admissionRepo.save(adm);
 
-        bedRepo.findById(adm.getWardBedId()).ifPresent(bed -> {
-            bed.setOccupied(false);
-            bed.setActiveAdmissionId(null);
-            bedRepo.save(bed);
-        });
+        bed.setOccupied(false);
+        bed.setActiveAdmissionId(null);
+        bedRepo.save(bed);
 
         CarePlanEntity followUp = new CarePlanEntity();
         followUp.setFacilityId(adm.getFacilityId());
@@ -642,6 +824,8 @@ public class EmrClinicalWorkflowService {
     public SpecialtyRecordEntity recordSpecialtyExam(
             UUID facilityId, UUID encounterId, UUID patientId, String specialtyCode,
             Map<String, Object> payload, String recordedBy) {
+        assertActiveFacility(facilityId);
+        requireEncounterInActiveFacility(encounterId, patientId);
         SpecialtyPackSpi pack = specialtyPacks.get(specialtyCode.toUpperCase(Locale.ROOT));
         if (pack == null) {
             throw new IllegalArgumentException("Unsupported specialty pack: " + specialtyCode);
@@ -666,7 +850,7 @@ public class EmrClinicalWorkflowService {
                 ? workforceCredentialProvider.getIfAvailable()
                 : null;
         if (spi == null) {
-            return;
+            throw new SecurityException("Clinical signing/prescribing requires a configured practitioner credential verifier");
         }
         if (facilityId == null || practitionerId == null || practitionerId.isBlank()) {
             throw new SecurityException(
@@ -689,7 +873,14 @@ public class EmrClinicalWorkflowService {
      * clinical domain validation is required prior to live patient care deployment.</p>
      */
     public int computeNews2(VitalSignsEntity v) {
-        return computeNews2(v, false, "A");
+        // The old default (room air + alert) produced false reassurance when neither
+        // respiratory support nor consciousness was actually documented.
+        if (v == null || v.getSupplementalOxygen() == null
+                || v.getConsciousnessAcvpu() == null || v.getConsciousnessAcvpu().isBlank()) {
+            throw new IllegalArgumentException(
+                    "NEWS2 requires documented supplemental oxygen and ACVPU status");
+        }
+        return computeNews2(v, v.getSupplementalOxygen(), v.getConsciousnessAcvpu());
     }
 
     /**
@@ -697,8 +888,15 @@ public class EmrClinicalWorkflowService {
      * and ACVPU consciousness level (C/V/P/U = +3).
      */
     public int computeNews2(VitalSignsEntity v, boolean supplementalOxygen, String consciousnessAcvpu) {
-        if (v == null) {
-            return 0;
+        if (v == null || v.getRespRatePerMin() == null || v.getSpo2Percent() == null
+                || v.getSystolicBp() == null || v.getHeartRateBpm() == null
+                || v.getTempCelsius() == null) {
+            throw new IllegalArgumentException("NEWS2 cannot be scored without all core measured vital signs");
+        }
+        if (consciousnessAcvpu == null || consciousnessAcvpu.isBlank()
+                || !Set.of("A", "ALERT", "C", "V", "P", "U")
+                        .contains(consciousnessAcvpu.trim().toUpperCase(Locale.ROOT))) {
+            throw new IllegalArgumentException("NEWS2 requires a valid recorded ACVPU consciousness status");
         }
         int score = 0;
 
@@ -758,8 +956,26 @@ public class EmrClinicalWorkflowService {
         return score;
     }
 
+    private String clinicalOrderEventPayload(ClinicalOrderEntity order) {
+        try {
+            Map<String, String> fields = new LinkedHashMap<>();
+            fields.put("orderId", order.getId().toString());
+            fields.put("facilityId", order.getFacilityId().toString());
+            fields.put("patientId", order.getPatientId().toString());
+            fields.put("encounterId", order.getEncounterId().toString());
+            fields.put("orderCategory", order.getOrderCategory());
+            fields.put("orderedBy", order.getOrderedBy());
+            return objectMapper.writeValueAsString(fields);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
+            throw new IllegalStateException("Clinical order outbox serialization failed", failure);
+        }
+    }
+
     private void emitOutbox(String type, UUID id, String eventType, String payload) {
         TransactionalOutboxEntity e = new TransactionalOutboxEntity();
+        // Facility is mandatory for clinical outbox records and is NOT recovered
+        // from caller-supplied payloads after event delivery.
+        e.setFacilityId(FacilityContext.requireFacilityId());
         e.setIdempotencyKey(type + ":" + eventType + ":" + id + ":" + e.getId());
         e.setAggregateType(type);
         e.setAggregateId(id);

@@ -9,6 +9,8 @@
  */
 package com.opeshealth.healthcore.analytics.domain;
 
+import org.hibernate.type.SqlTypes;
+import org.hibernate.annotations.JdbcTypeCode;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import jakarta.persistence.*;
 
@@ -66,7 +68,7 @@ public final class AnalyticsEntities {
         @Id @Column(name = "id", nullable = false, updatable = false) private UUID id = UuidV7Generator.nextUuid();
         @Column(name = "facility_id", nullable = false) private UUID facilityId;
         @Column(name = "cohort_name", nullable = false, length = 160) private String cohortName;
-        @Lob @Column(name = "filter_criteria_json", nullable = false) private String filterCriteriaJson;
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR) @Column(name = "filter_criteria_json", nullable = false) private String filterCriteriaJson;
         @Column(name = "export_purpose", nullable = false, length = 120) private String exportPurpose;
         @Column(name = "deidentified_flag", nullable = false) private boolean deidentifiedFlag = true;
         @Column(name = "minimum_cell_suppression", nullable = false) private int minimumCellSuppression = 5;

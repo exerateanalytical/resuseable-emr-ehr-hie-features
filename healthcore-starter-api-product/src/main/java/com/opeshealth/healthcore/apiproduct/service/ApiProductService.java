@@ -89,7 +89,7 @@ public class ApiProductService {
 
         @Modifying
         @Transactional
-        @Query("UPDATE DeveloperAppEntity d SET d.currentMonthCalls = d.currentMonthCalls + 1 WHERE d.id = :id AND d.active = true AND d.currentMonthCalls < d.monthlyQuota")
+        @Query("UPDATE #{#entityName} d SET d.currentMonthCalls = d.currentMonthCalls + 1 WHERE d.id = :id AND d.active = true AND d.currentMonthCalls < d.monthlyQuota")
         int incrementMonthlyUsageIfWithinQuota(@Param("id") UUID id);
     }
 

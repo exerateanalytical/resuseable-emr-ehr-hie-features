@@ -29,7 +29,7 @@ Does not embed proprietary laboratory analyzer serial/TCP device drivers beyond 
 - `POST /api/v1/orders-results/orders/{orderId}/acknowledge`
 - `POST /api/v1/orders-results/orders/{orderId}/specimen`
 - `POST /api/v1/orders-results/orders/{orderId}/cancel`
-- `POST /api/v1/orders-results/results`
+- `POST /api/v1/orders-results/results` records an omitted `abnormalFlag` as `UNKNOWN`. Clients should display it as unclassified.
 - `POST /api/v1/orders-results/results/{resultId}/verify`
 - `POST /api/v1/orders-results/results/{resultId}/amend`
 - `POST /api/v1/orders-results/results/{resultId}/acknowledge-critical`

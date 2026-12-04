@@ -40,6 +40,21 @@ class UnifiedOrdersResultsServiceTest {
     }
 
     @Test
+    void preservesUnknownAbnormalFlagWhenResultEntryOmitsIt() {
+        UUID facilityId = UUID.randomUUID();
+        UnifiedClinicalOrderEntity order = service.placeOrder(facilityId, new PlaceOrderRequest(
+                UUID.randomUUID(), null, OrderDomain.LABORATORY, "http://loinc.org", "2823-3",
+                "Serum Potassium", OrderPriority.STAT, "Synthetic workflow"), "clinician");
+        when(orderRepo.findByIdAndFacilityId(order.getId(), facilityId)).thenReturn(Optional.of(order));
+
+        ClinicalResultEntity result = service.enterResult(facilityId, new EnterResultRequest(
+                order.getId(), "2823-3", "Serum Potassium", new BigDecimal("4.1"), null,
+                "mmol/L", "3.5-5.1", null), "scientist");
+
+        assertEquals(AbnormalFlag.UNKNOWN, result.getAbnormalFlag());
+    }
+
+    @Test
     void verifiesCriticalResultTriggersReflexOrderAndClosedLoopAck() {
         UUID facId = UUID.randomUUID();
         UUID patientId = UUID.randomUUID();
@@ -67,7 +82,7 @@ class UnifiedOrdersResultsServiceTest {
 
         ClinicalResultEntity acked = service.acknowledgeCriticalResult(facId, prelim.getId(), "dr.attending",
                 "Verbal read-back completed and calcium gluconate ordered");
-        assertTrue(acked.isCriticalAcknowledged());
+        assertNotNull(acked.getCriticalAckAt());
         assertNotNull(service.toFhirServiceRequest(order));
         assertNotNull(service.toFhirDiagnosticReport(acked));
     }

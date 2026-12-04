@@ -53,7 +53,7 @@
 - **Specialized Clinic Systems** (`Dental`, `Eye/Ophthalmology`, `Cardiac`, `Pediatrics`, `Dermatology` via `SpecialtyPackSpi`)
 - **Regional / National HIE** (`healthcore-starter-fhir-hie`, `healthcore-starter-hl7-astm-dicom`, `healthcore-starter-interoperability-ihe`: FHIR R4 IPS `$summary`, Bulk NDJSON `$export`, Transaction Bundle, IHE PIXm/PDQm/MHD/mCSD, HL7v2 MLLP TCP port 2575, ASTM E1394, DICOMweb `QIDO/STOW/WADO-RS`, CDA R2)
 - **Universal Health Care (UHC / CBHI), CHW, Home Care & IDSR Disease Watch** (OpenIMIS FHIR `/Coverage` & `/Claim`, Health Vouchers, Signed Offline UHC Eligibility QR, MTN MoMo / Orange Money HMAC, CHW MUAC/ANC/iCCM, IDSR CIF + Malaria/HIV/TB/Hepatitis Cascades + DHIS2 ADX XML)
-- **Offline-First Android, iPhone & iPad Companion Suite** (`healthcore-mobile-kmp`: Android SQLCipher + Keystore + WorkManager + Camera QR, iPhone/iPadOS Keychain SQLite + Apple Pencil + BGTaskScheduler, HLC + `sync_seq`, SMART PKCE discovery)
+- **Offline-First Android, iPhone & iPad Companion Suite** (`healthcore-mobile-kmp`: Android SQLCipher + Keystore + WorkManager + Camera QR, iPhone/iPadOS Data Protection for SQLite + Apple Pencil + BGTaskScheduler, HLC + `sync_seq`, SMART PKCE discovery)
 
 > **Strict Technology Guarantee:** 0% TypeScript / JavaScript / Node.js. Maven Enforcer + ArchUnit enforce Java 25 and zero TypeScript artifacts.
 
@@ -90,7 +90,7 @@
 | `healthcore-starter-integration-ops` | Trading partner conformance registry, persistent message delivery ledger, idempotent outbox, circuit-breaker health, and auditable DLQ replay governance (`/api/v1/integration-ops`) |
 | `healthcore-starter-revenue-coding-claims` | Facility tariff schedules, clinician-attested ICD-10/11/CPT/DRG coding, insurance eligibility & prior authorization, and X12/FHIR payer claims + ERA 835 remittance (`/api/v1/revenue-claims`) |
 | `healthcore-quickstart-host` | Reference Spring Boot 4.0 + PostgreSQL 16+ host with **17 Pure Java Spring MVC + Thymeleaf Reference Hospital Consoles** (`/ui/overview` through `/ui/revenue-claims`), `dev-seed` demonstration hospital seeder, Liquibase multi-RDBMS master changelog (38 includes), `enable-rls-policies.sql`, Keycloak realm, Logback PHI redaction, hardened Java 25 `Dockerfile`, DR scripts (`scripts/`), ArchUnit & Testcontainers multi-DB suite |
-| `healthcore-mobile-kmp` | Pure Kotlin + Compose Multiplatform Android (SQLCipher/WorkManager/Camera QR) + iPhone/iPadOS (Keychain/Apple Pencil/BGTaskScheduler) companion foundation with Vitals/NEWS2, 5-Rights eMAR, Encrypted Chunked Media Sync, Offline Conflict Queue, and Device Revocation Lockout |
+| `healthcore-mobile-kmp` | Pure Kotlin + Compose Multiplatform Android (SQLCipher/WorkManager/Camera QR) + iPhone/iPadOS (Data Protection/Apple Pencil/BGTaskScheduler) companion foundation with Vitals/NEWS2, 5-Rights eMAR, Encrypted Chunked Media Sync, Offline Conflict Queue, and Device Revocation Lockout |
 
 ### Granular Composable Standalone Starters
 Pick only the exact slices your facility or SaaS product requires:

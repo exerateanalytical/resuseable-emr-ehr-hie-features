@@ -379,7 +379,7 @@ public class CoreModulesDataDrivenTestFixture {
                             patientIdsByMrn.get(r.patientMrn()), encounterIdsByKey.get(r.encounterKey()),
                             r.modality(), r.procedureCode(), r.procedureName(), r.bodyPart(),
                             r.clinicalIndication(), r.aeTitle(), r.orderingProvider(),
-                            r.contrastRequired(), Instant.now().plus(Duration.ofMinutes(30))));
+                            r.contrastRequired(), null));
                     radCount++;
                 }
             }
