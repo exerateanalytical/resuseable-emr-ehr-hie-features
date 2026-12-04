@@ -181,15 +181,12 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
         return saved;
     }
 
-    /** Releases a mortuary body cleanly to Next-of-Kin under CRVS custody tracking. */
+    /** Legacy release cannot prove independently authenticated custody approvals. */
     @Transactional
     @ClinicalAudit(action = "CRVS_MORTUARY_RELEASE", resourceType = "CrvsBirthDeath")
     public CrvsBirthDeathEntity releaseMortuaryBody(UUID crvsEventId, String nextOfKinName) {
-        CrvsBirthDeathEntity evt = crvsRepo.findById(crvsEventId)
-                .orElseThrow(() -> new NoSuchElementException("CRVS event not found: " + crvsEventId));
-        evt.setMortuaryCustodyStatus("RELEASED");
-        evt.setReleasedToNextOfKin(nextOfKinName);
-        return crvsRepo.save(evt);
+        throw new org.springframework.security.access.AccessDeniedException(
+                "Legacy mortuary release unavailable until verified custody approvals are implemented");
     }
 
     /**
@@ -409,14 +406,16 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
         @PostMapping("/crvs/events")
         @PreAuthorize("hasAuthority('PERM_encounter:sign') or hasAuthority('PERM_facility:manage')")
-        @Operation(summary = "Record Civil Registration & Vital Statistics (Birth / WHO MCCD Cause of Death / Mortuary)")
+        @Operation(summary = "Legacy raw CRVS write unavailable pending verified registration workflow")
         public CrvsBirthDeathEntity recordCrvs(@RequestBody CrvsBirthDeathEntity evt) {
-            return crvsRepo.save(evt);
+            // Raw entity binding can assert a release, certificate or foreign facility.
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Legacy raw CRVS write unavailable until verified registration is implemented");
         }
 
         @PostMapping("/crvs/events/{id}/mortuary-release")
         @PreAuthorize("hasAuthority('PERM_facility:manage') or hasAuthority('PERM_encounter:sign')")
-        @Operation(summary = "Log mortuary body custody release to Next-of-Kin")
+        @Operation(summary = "Legacy mortuary release unavailable pending verified custody approvals")
         public CrvsBirthDeathEntity releaseMortuary(@PathVariable UUID id, @RequestParam String nextOfKin) {
             return service.releaseMortuaryBody(id, nextOfKin);
         }

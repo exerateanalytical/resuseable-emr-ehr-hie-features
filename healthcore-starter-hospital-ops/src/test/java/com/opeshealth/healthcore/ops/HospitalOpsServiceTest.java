@@ -22,6 +22,7 @@ class HospitalOpsServiceTest {
     private TransfusionReactionRepository reactionRepo;
     private SurgicalScheduleRepository surgeryRepo;
     private AnesthesiaPacuRepository pacuRepo;
+    private CrvsRepository crvsRepo;
     private HospitalOpsService service;
     private UUID facility;
 
@@ -37,6 +38,7 @@ class HospitalOpsServiceTest {
         reactionRepo = mock(TransfusionReactionRepository.class);
         surgeryRepo = mock(SurgicalScheduleRepository.class);
         pacuRepo = mock(AnesthesiaPacuRepository.class);
+        crvsRepo = mock(CrvsRepository.class);
         when(donorRepo.save(any())).thenAnswer(i -> i.getArgument(0));
         when(unitRepo.save(any())).thenAnswer(i -> i.getArgument(0));
         when(reactionRepo.save(any())).thenAnswer(i -> i.getArgument(0));
@@ -45,7 +47,7 @@ class HospitalOpsServiceTest {
         service = new HospitalOpsService(
                 unitRepo, donorRepo, reactionRepo, surgeryRepo, pacuRepo,
                 mock(TelemedicineRepository.class), mock(ColdChainRepository.class),
-                mock(BiomedMaintenanceRepository.class), mock(CrvsRepository.class),
+                mock(BiomedMaintenanceRepository.class), crvsRepo,
                 mock(CredentialRepository.class), mock(WorkforceRosterRepository.class),
                 mock(com.opeshealth.healthcore.persistence.outbox.OutboxRelayService.OutboxRepository.class));
     }
@@ -115,5 +117,33 @@ class HospitalOpsServiceTest {
         assertEquals("SCHEDULED", foreign.getStatus());
         assertNull(foreign.getImplantUdi());
         verify(surgeryRepo, never()).save(any());
+    }
+
+    @Test
+    void legacyMortuaryReleaseFailsClosedWithoutLookingUpOrMutatingRecords() {
+        UUID id = UUID.randomUUID();
+        assertThrows(AccessDeniedException.class,
+                () -> service.releaseMortuaryBody(id, "Synthetic recipient"));
+        FacilityContext.clear();
+        assertThrows(AccessDeniedException.class,
+                () -> service.releaseMortuaryBody(id, "Synthetic recipient"));
+        verifyNoInteractions(crvsRepo);
+    }
+
+    @Test
+    void legacyRawCrvsWriteCannotAssertCustodyReleaseOrCertificate() {
+        CrvsMortuaryController controller = new CrvsMortuaryController(service, crvsRepo);
+        CrvsBirthDeathEntity forged = new CrvsBirthDeathEntity();
+        forged.setFacilityId(facility);
+        forged.setEventType("DEATH");
+        forged.setCertificateNumber("SYNTHETIC-UNVERIFIED");
+        forged.setMortuaryCustodyStatus("RELEASED");
+        forged.setReleasedToNextOfKin("Synthetic recipient");
+        assertThrows(AccessDeniedException.class, () -> controller.recordCrvs(forged));
+        forged.setFacilityId(UUID.randomUUID());
+        assertThrows(AccessDeniedException.class, () -> controller.recordCrvs(forged));
+        assertThrows(AccessDeniedException.class,
+                () -> controller.releaseMortuary(forged.getId(), "Synthetic recipient"));
+        verifyNoInteractions(crvsRepo);
     }
 }
