@@ -127,7 +127,7 @@ class RadiologyRisServiceTest {
         assertThrows(IllegalStateException.class, () -> service.acknowledgeCriticalFinding(
                 report.getId(), new AcknowledgeCriticalRequest(
                         "another-clinician", "I now claim the existing acknowledgment")));
-        verify(reportRepo, times(2)).save(any()); // First sign, first ACK only.
+        verify(reportRepo, times(3)).save(any()); // Original report, amendment, and first acknowledgment.
     }
 
     @Test
