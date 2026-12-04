@@ -279,6 +279,11 @@ class PatientJourneyEndToEndAcceptanceTest {
                 int seq = providerSubmissions.incrementAndGet();
                 return new ProviderSubmissionResult(true, "PROVIDER-RCPT-" + seq, null);
             }
+
+            @Override
+            public boolean verifiesDelivery(String submissionId, String deliveryReceiptId) {
+                return deliveryReceiptId.equals("DELIVERY:" + submissionId);
+            }
         };
 
         workflowService = new WorkflowOrchestrationService(defRepo, instRepo, logRepo, outboxRepo, List.of(), List.of());
@@ -670,7 +675,11 @@ class PatientJourneyEndToEndAcceptanceTest {
         assertEquals(NotificationDeliveryState.SUBMITTED_TO_PROVIDER, submitted.getDeliveryState());
         assertThrows(SecurityException.class,
                 () -> journeyService.confirmNotificationDeliveryReceipt(facB, submitted.getId(), "FORGED"));
-        DurableNotificationEntity delivered = journeyService.confirmNotificationDeliveryReceipt(facA, submitted.getId(), "CARRIER-ACK-99");
+        assertThrows(SecurityException.class,
+                () -> journeyService.confirmNotificationDeliveryReceipt(facA, submitted.getId(), "FORGED"));
+        assertEquals(NotificationDeliveryState.SUBMITTED_TO_PROVIDER, submitted.getDeliveryState());
+        DurableNotificationEntity delivered = journeyService.confirmNotificationDeliveryReceipt(
+                facA, submitted.getId(), "DELIVERY:" + submitted.getProviderReceiptId());
         assertEquals(NotificationDeliveryState.DELIVERED, delivered.getDeliveryState());
     }
 
@@ -709,7 +718,7 @@ class PatientJourneyEndToEndAcceptanceTest {
         assertEquals(OrderRoutingStatus.ACTIVE_IN_DEPARTMENT, released.getRoutingStatus());
 
         DurableNotificationEntity confirmed = journeyService.confirmNotificationDeliveryReceipt(
-                facId, notif.getId(), "DELIVERY-POST-RESTART");
+                facId, notif.getId(), "DELIVERY:" + notif.getProviderReceiptId());
         assertEquals(NotificationDeliveryState.DELIVERED, confirmed.getDeliveryState());
     }
 
@@ -947,11 +956,12 @@ class PatientJourneyEndToEndAcceptanceTest {
                 new RequestDurableNotificationCommand(
                         facility, patient, encounter, NotificationChannel.SMS, "RESULT_READY",
                         "en", "+237699112233", Map.of(), false, false, false, "RECEIPT-EXACT"));
+        String verifiedReceipt = "DELIVERY:" + submitted.getProviderReceiptId();
         DurableNotificationEntity delivered = journeyService.confirmNotificationDeliveryReceipt(
-                facility, submitted.getId(), "DELIVERY-OK");
+                facility, submitted.getId(), verifiedReceipt);
         Instant firstDelivery = delivered.getDeliveredAt();
         assertSame(delivered, journeyService.confirmNotificationDeliveryReceipt(
-                facility, submitted.getId(), "DELIVERY-OK"));
+                facility, submitted.getId(), verifiedReceipt));
         assertEquals(firstDelivery, delivered.getDeliveredAt());
         assertThrows(SecurityException.class, () -> journeyService.confirmNotificationDeliveryReceipt(
                 facility, submitted.getId(), "SOMEONE-ELSES-RECEIPT"));

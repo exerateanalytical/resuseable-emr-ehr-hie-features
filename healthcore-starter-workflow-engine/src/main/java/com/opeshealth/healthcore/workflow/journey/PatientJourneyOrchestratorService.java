@@ -67,6 +67,14 @@ public class PatientJourneyOrchestratorService {
     public interface NotificationProviderAdapterSpi {
         boolean supports(NotificationChannel channel);
         ProviderSubmissionResult submit(DurableNotificationEntity notification);
+
+        /**
+         * Verify delivery against the provider's authenticated evidence for this submission.
+         * Implementations must match the receipt to the stored submission and confirm a delivered state.
+         */
+        default boolean verifiesDelivery(String submissionId, String deliveryReceiptId) {
+            return false;
+        }
     }
 
     public record ProviderSubmissionResult(boolean accepted, String providerReceiptId, String errorDetail) {}
@@ -758,6 +766,14 @@ public class PatientJourneyOrchestratorService {
                 || entity.getProviderReceiptId() == null
                 || entity.getProviderReceiptId().isBlank()) {
             throw new IllegalStateException("Cannot confirm delivery without a recorded provider submission receipt");
+        }
+        boolean verified = notificationAdapters.stream()
+                .filter(adapter -> adapter.supports(entity.getChannel()))
+                .findFirst()
+                .map(adapter -> adapter.verifiesDelivery(entity.getProviderReceiptId(), normalizedReceipt))
+                .orElse(false);
+        if (!verified) {
+            throw new SecurityException("Notification delivery could not be verified by its provider");
         }
         entity.setDeliveryState(NotificationDeliveryState.DELIVERED);
         entity.setProviderReceiptId(normalizedReceipt);
