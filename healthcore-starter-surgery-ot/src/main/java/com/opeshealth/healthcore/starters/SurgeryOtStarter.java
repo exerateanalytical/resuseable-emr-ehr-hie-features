@@ -101,8 +101,9 @@ public class SurgeryOtStarter {
         }
 
         /**
-         * Verifies all 3 phases of the WHO Surgical Safety Checklist before marking
-         * the surgical schedule checklist complete and authorizing incision.
+         * Verifies the five recorded safety gates, including the final sign-out count,
+         * before marking the checklist complete. This combined endpoint is not a
+         * pre-incision authorization or a full 19-item checklist implementation.
          */
         @Transactional
         @ClinicalAudit(action = "SURGERY_WHO_CHECKLIST_VERIFY", resourceType = "SurgicalSchedule")
@@ -124,8 +125,11 @@ public class SurgeryOtStarter {
             if (!submission.teamTimeOutCompleted()) {
                 failedGates.add("TIME_OUT: Surgical team verbal Time-Out not completed");
             }
+            if (!submission.spongeNeedleInstrumentCountCorrect()) {
+                failedGates.add("SIGN_OUT: Sponge, needle and instrument counts not confirmed correct");
+            }
             if (!failedGates.isEmpty()) {
-                throw new IllegalStateException("WHO Surgical Safety Checklist gate blocked incision: "
+                throw new IllegalStateException("Surgical safety checklist completion blocked: "
                         + String.join("; ", failedGates));
             }
 
@@ -133,7 +137,7 @@ public class SurgeryOtStarter {
             if (submission.implantUdiBarcode() != null && !submission.implantUdiBarcode().isBlank()) {
                 schedule.setImplantUdi(submission.implantUdiBarcode().trim());
             }
-            schedule.setStatus(submission.spongeNeedleInstrumentCountCorrect() ? "COMPLETED_COUNT_VERIFIED" : "IN_SURGERY");
+            schedule.setStatus("COMPLETED_COUNT_VERIFIED");
             return surgicalScheduleRepository.save(schedule);
         }
 
@@ -200,7 +204,7 @@ public class SurgeryOtStarter {
 
         @PostMapping("/checklist-verify")
         @PreAuthorize("hasAuthority('PERM_surgery:manage')")
-        @Operation(summary = "Verify WHO 3-Phase Surgical Safety Checklist and authorize incision / completion")
+        @Operation(summary = "Verify recorded surgical safety gates and final count before checklist completion")
         public SurgicalScheduleEntity verifyWhoChecklist(@RequestBody WhoSurgicalChecklistSubmission submission) {
             return perioperativeService.completeWhoSurgicalSafetyChecklist(submission);
         }
