@@ -178,7 +178,12 @@ class ReferenceHospitalWorkflowsTest {
     @Test
     void workflow2InpatientAdmissionNursingNews2EmarAndDischargeReadiness() {
         UUID patientId = UUID.randomUUID();
-        UUID encounterId = UUID.randomUUID();
+        EncounterEntity encounter = new EncounterEntity();
+        encounter.setFacilityId(facilityId);
+        encounter.setPatientId(patientId);
+        UUID encounterId = encounter.getId();
+        EncounterRepository encounterRepo = mock(EncounterRepository.class);
+        when(encounterRepo.findById(encounterId)).thenReturn(Optional.of(encounter));
 
         // 1. Inpatient Bed Admission & 5-Rights eMAR
         WardBedEntity bed = new WardBedEntity();
@@ -202,7 +207,7 @@ class ReferenceHospitalWorkflowsTest {
         when(emarRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
         EmrClinicalWorkflowService emr = new EmrClinicalWorkflowService(
-                mock(AppointmentRepository.class), mock(EncounterRepository.class), mock(TriageRepository.class),
+                mock(AppointmentRepository.class), encounterRepo, mock(TriageRepository.class),
                 mock(VitalSignsRepository.class), mock(ClinicalNoteRepository.class), orderRepo,
                 bedRepo, admRepo, emarRepo, mock(CarePlanRepository.class), mock(SpecialtyRecordRepository.class),
                 mock(FluidBalanceRepository.class), mock(ShiftHandoverRepository.class),

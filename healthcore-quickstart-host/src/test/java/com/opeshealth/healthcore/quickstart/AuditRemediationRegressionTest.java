@@ -35,6 +35,7 @@ import com.opeshealth.healthcore.apiproduct.service.ApiProductService.DeveloperA
 import com.opeshealth.healthcore.emr.domain.EmrEntities.AdmissionEntity;
 import com.opeshealth.healthcore.emr.domain.EmrEntities.ClinicalOrderEntity;
 import com.opeshealth.healthcore.emr.domain.EmrEntities.EmarAdministrationEntity;
+import com.opeshealth.healthcore.emr.domain.EmrEntities.EncounterEntity;
 import com.opeshealth.healthcore.emr.domain.EmrEntities.VitalSignsEntity;
 import com.opeshealth.healthcore.emr.service.EmrClinicalWorkflowService;
 import com.opeshealth.healthcore.emr.service.EmrClinicalWorkflowService.AdmissionRepository;
@@ -479,6 +480,13 @@ class AuditRemediationRegressionTest {
         UUID patientId = UUID.randomUUID();
         FacilityContext.setFacilityId(facId);
 
+        EncounterEntity encounter = new EncounterEntity();
+        encounter.setFacilityId(facId);
+        encounter.setPatientId(patientId);
+        EmrClinicalWorkflowService.EncounterRepository encounterRepo =
+                mock(EmrClinicalWorkflowService.EncounterRepository.class);
+        when(encounterRepo.findById(encounter.getId())).thenReturn(Optional.of(encounter));
+
         VitalSignsRepository vitalsRepo = mock(VitalSignsRepository.class);
         ClinicalOrderRepository orderRepo = mock(ClinicalOrderRepository.class);
         AdmissionRepository admissionRepo = mock(AdmissionRepository.class);
@@ -493,7 +501,7 @@ class AuditRemediationRegressionTest {
 
         EmrClinicalWorkflowService emr = new EmrClinicalWorkflowService(
                 mock(EmrClinicalWorkflowService.AppointmentRepository.class),
-                mock(EmrClinicalWorkflowService.EncounterRepository.class),
+                encounterRepo,
                 mock(EmrClinicalWorkflowService.TriageRepository.class),
                 vitalsRepo,
                 mock(EmrClinicalWorkflowService.ClinicalNoteRepository.class),
@@ -517,6 +525,7 @@ class AuditRemediationRegressionTest {
         ClinicalOrderEntity medOrder = new ClinicalOrderEntity();
         medOrder.setFacilityId(facId);
         medOrder.setPatientId(patientId);
+        medOrder.setEncounterId(encounter.getId());
         medOrder.setOrderCategory("MEDICATION");
         medOrder.setOrderCode("RX-AMOX-500");
         medOrder.setOrderDisplay("Amoxicillin 500mg PO TID");
@@ -537,6 +546,7 @@ class AuditRemediationRegressionTest {
         AdmissionEntity adm = new AdmissionEntity();
         adm.setFacilityId(facId);
         adm.setPatientId(patientId);
+        adm.setEncounterId(encounter.getId());
         when(admissionRepo.findById(adm.getId())).thenReturn(Optional.of(adm));
         when(orderRepo.findById(medOrder.getId())).thenReturn(Optional.of(medOrder));
         when(emarRepo.save(any(EmarAdministrationEntity.class))).thenAnswer(inv -> inv.getArgument(0));

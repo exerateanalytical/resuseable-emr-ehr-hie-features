@@ -86,7 +86,7 @@ class IndependentWorkflowIT {
         String response = hie.processFhirTransactionBundle("""
                 {"resourceType":"Bundle","type":"transaction","entry":[{
                   "request":{"method":"POST","url":"Patient"},
-                  "resource":{"resourceType":"Patient","active":true,"name":[{"family":"Synthetic","given":["Patient"]}]}
+                  "resource":{"resourceType":"Patient","active":true,"birthDate":"1980-01-01","name":[{"family":"Synthetic","given":["Patient"]}]}
                 }]}
                 """);
         var result = FhirContext.forR4Cached().newJsonParser().parseResource(Bundle.class, response);
