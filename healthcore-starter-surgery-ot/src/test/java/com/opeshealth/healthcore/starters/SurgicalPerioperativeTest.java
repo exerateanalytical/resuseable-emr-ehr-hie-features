@@ -49,10 +49,47 @@ class SurgicalPerioperativeTest {
         SurgicalScheduleEntity sched = new SurgicalScheduleEntity();
         when(scheduleRepo.findById(schedId)).thenReturn(Optional.of(sched));
 
-        // Incorrect sponge/instrument count must fail closed
-        assertThrows(IllegalStateException.class, () ->
+        // Incorrect sponge/instrument count must fail closed, without any state change.
+        IllegalStateException error = assertThrows(IllegalStateException.class, () ->
                 service.completeWhoSurgicalSafetyChecklist(new WhoSurgicalChecklistSubmission(
-                        schedId, true, true, true, true, false, null)));
+                        schedId, true, true, true, true, false, "UNVERIFIED-UDI")));
+        assertTrue(error.getMessage().contains("SIGN_OUT"));
+        assertFalse(sched.isWhoChecklistCompleted());
+        assertEquals("SCHEDULED", sched.getStatus());
+        assertNull(sched.getImplantUdi());
+        verify(scheduleRepo, never()).save(any());
+    }
+
+    @Test
+    void everyRecordedGateIsRequiredBeforeChecklistCompletion() {
+        UUID schedId = UUID.randomUUID();
+        SurgicalScheduleEntity sched = new SurgicalScheduleEntity();
+        when(scheduleRepo.findById(schedId)).thenReturn(Optional.of(sched));
+        for (int missing = 0; missing < 5; missing++) {
+            boolean[] gates = {true, true, true, true, true};
+            gates[missing] = false;
+            var submission = new WhoSurgicalChecklistSubmission(
+                    schedId, gates[0], gates[1], gates[2], gates[3], gates[4], null);
+            assertThrows(IllegalStateException.class,
+                    () -> service.completeWhoSurgicalSafetyChecklist(submission));
+            assertFalse(sched.isWhoChecklistCompleted());
+            assertEquals("SCHEDULED", sched.getStatus());
+        }
+        verify(scheduleRepo, never()).save(any());
+    }
+
+    @Test
+    void allRecordedGatesAllowVerifiedCompletionAndPersistExactlyOnce() {
+        UUID schedId = UUID.randomUUID();
+        SurgicalScheduleEntity sched = new SurgicalScheduleEntity();
+        when(scheduleRepo.findById(schedId)).thenReturn(Optional.of(sched));
+        when(scheduleRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        SurgicalScheduleEntity result = service.completeWhoSurgicalSafetyChecklist(
+                new WhoSurgicalChecklistSubmission(schedId, true, true, true, true, true, "UDI-TEST-01"));
+        assertTrue(result.isWhoChecklistCompleted());
+        assertEquals("COMPLETED_COUNT_VERIFIED", result.getStatus());
+        assertEquals("UDI-TEST-01", result.getImplantUdi());
+        verify(scheduleRepo, times(1)).save(sched);
     }
 
     @Test
