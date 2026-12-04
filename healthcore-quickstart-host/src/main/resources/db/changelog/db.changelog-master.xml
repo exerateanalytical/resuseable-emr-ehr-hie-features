@@ -39,6 +39,7 @@
     <include file="db/changelog/mpi/001-mpi.xml"/>
     <include file="db/changelog/mpi/002-mpi-fhir-demographics.xml"/>
     <include file="db/changelog/emr/001-emr-clinical.xml"/>
+    <include file="db/changelog/emr/003-emr-news2-observation-context.xml"/>
     <include file="db/changelog/emr/002-emr-ward-workflows.xml"/>
     <include file="db/changelog/pharmacy_lis/001-pharmacy-lis.xml"/>
     <include file="db/changelog/hie/001-hie-interop.xml"/>
@@ -60,6 +61,7 @@
     <include file="db/changelog/api_product/001-api-product.xml"/>
     <include file="db/changelog/workflow/001-workflow-engine.xml"/>
     <include file="db/changelog/workflow/002-clinical-journey-contracts.xml"/>
+    <include file="db/changelog/workflow/003-one-routing-per-order.xml"/>
     <include file="db/changelog/queue_management/001-queue-management.xml"/>
     <include file="db/changelog/clinical_ai/001-clinical-ai-governance.xml"/>
     <include file="db/changelog/tenant_governance/001-tenant-governance.xml"/>
