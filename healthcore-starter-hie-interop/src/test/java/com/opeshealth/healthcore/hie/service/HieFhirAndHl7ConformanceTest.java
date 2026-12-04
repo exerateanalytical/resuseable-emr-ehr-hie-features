@@ -230,6 +230,19 @@ class HieFhirAndHl7ConformanceTest {
     }
 
     @Test
+    void oruRejectsMissingStatusAndUnsupportedMultipleObservations() {
+        when(jdbcTemplate.queryForObject(anyString(), eq(Integer.class), anyString())).thenReturn(0);
+        String header = "MSH|^~\\&|SYNTHETIC|DLA|OPES|DLA|20261119122000||ORU^R01|SYN-ORU|P|2.5.1\r"
+                + "PID|1||SYNTHETIC-01^^^OPES^MR||Sample^Synthetic\r"
+                + "OBR|1|SYN-ORDER|SYN-FILLER|2823-3^Potassium^LN\r";
+        String observation = "OBX|1|NM|2823-3^Potassium^LN||6.7|mmol/L|3.5-5.1|HH|||";
+        assertEquals("AE", service.ingestHl7v2Message(facilityId, header + observation + "\r").get("ackCode"));
+        assertEquals("AE", service.ingestHl7v2Message(facilityId,
+                header + observation + "F\r" + observation.replace("OBX|1", "OBX|2") + "F\r").get("ackCode"));
+        verifyNoInteractions(hl7ResultRepo);
+    }
+
+    @Test
     void hl7SiuBooksAndCancelsAppointmentState() {
         when(jdbcTemplate.queryForObject(anyString(), eq(Integer.class), anyString())).thenReturn(0);
         when(patientRepo.findByFacilityIdAndMrn(facilityId, "MRN-SCH-01")).thenReturn(Optional.empty());
