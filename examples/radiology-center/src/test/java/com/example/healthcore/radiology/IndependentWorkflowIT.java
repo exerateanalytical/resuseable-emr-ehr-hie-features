@@ -158,7 +158,7 @@ class IndependentWorkflowIT {
         assertEquals("FINAL", original.getReportStatus());
         assertTrue(original.isCriticalAcknowledged());
 
-        assertThrows(SecurityException.class, () -> radiology.signReport(new SignRadiologyReportRequest(
+        assertThrows(ResponseStatusException.class, () -> radiology.signReport(new SignRadiologyReportRequest(
                 second.getId(), "Copied first report", "Wrong patient's report",
                 "radiologist-synthetic", false, null, original.getId())));
         assertEquals(1L, countReportsForWorklist(facility, first.getId()));

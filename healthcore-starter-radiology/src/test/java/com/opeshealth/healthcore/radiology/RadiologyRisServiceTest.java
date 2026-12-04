@@ -151,7 +151,7 @@ class RadiologyRisServiceTest {
                 "radiologist-1", false, null, null));
         when(reportRepo.findByIdAndFacilityId(original.getId(), facilityId)).thenReturn(Optional.of(original));
 
-        assertThrows(SecurityException.class, () -> service.signReport(
+        assertThrows(ResponseStatusException.class, () -> service.signReport(
                 new SignRadiologyReportRequest(b.getId(), "Copied findings", "Wrong patient",
                         "radiologist-1", false, null, original.getId())));
         verify(reportRepo, times(1)).save(any());
