@@ -50,6 +50,7 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
     public interface CrvsRepository extends JpaRepository<CrvsBirthDeathEntity, UUID> {}
     public interface CredentialRepository extends JpaRepository<PractitionerCredentialEntity, UUID> {
         Optional<PractitionerCredentialEntity> findByFacilityIdAndPractitionerId(UUID facilityId, String practitionerId);
+        List<PractitionerCredentialEntity> findByFacilityId(UUID facilityId);
     }
     public interface WorkforceRosterRepository extends JpaRepository<WorkforceRosterEntity, UUID> {
         List<WorkforceRosterEntity> findByFacilityIdAndShiftDate(UUID facilityId, LocalDate shiftDate);
