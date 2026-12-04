@@ -101,6 +101,7 @@ class RadiologyRisServiceTest {
                 UUID.randomUUID(), null, "CT", "70450", "CT Head Without Contrast",
                 "Brain", "Acute headache", "CT_MAIN", "dr-er-1", true, null));
         when(worklistRepo.findByIdAndFacilityId(otherExam.getId(), facilityId)).thenReturn(Optional.of(otherExam));
+        service.updateMpps(otherExam.getId(), new MppsUpdateRequest("IN_PROGRESS", "tech-01", 0, 0));
         service.updateMpps(otherExam.getId(), new MppsUpdateRequest("COMPLETED", "tech-01", 3, 210));
 
         ResponseStatusException mismatch = assertThrows(ResponseStatusException.class, () ->
