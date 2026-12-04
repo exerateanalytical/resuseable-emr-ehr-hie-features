@@ -2866,10 +2866,16 @@ class HealthCoreDomainSafetyTest {
                 });
         TelemedicineStarter.TelemedicineVirtualCareService teleService =
                 new TelemedicineStarter.TelemedicineVirtualCareService(teleRepo);
-        var provisionedSession = teleService.provisionVirtualSession(
-                new TelemedicineStarter.TelemedicineProvisionRequest(UUID.randomUUID(), UUID.randomUUID(), "dr.nshome", 1200));
-        var fallbackDecision = teleService.evaluateAndAdaptBandwidth(
-                provisionedSession.getId(), new TelemedicineStarter.NetworkTelemetryUpdate(120, 1.5, 220));
+        TelemedicineStarter.AdaptiveBandwidthDecision fallbackDecision;
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(surgeryFacilityId);
+        try {
+            var provisionedSession = teleService.provisionVirtualSession(
+                    new TelemedicineStarter.TelemedicineProvisionRequest(surgeryFacilityId, UUID.randomUUID(), "dr.nshome", 1200));
+            fallbackDecision = teleService.evaluateAndAdaptBandwidth(
+                    provisionedSession.getId(), new TelemedicineStarter.NetworkTelemetryUpdate(120, 1.5, 220));
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
         assertTrue(fallbackDecision.lowBandwidth3gFallbackActive());
         assertEquals("ACTIVE_3G_AUDIO_FALLBACK", fallbackDecision.adaptedTransportMode());
 
