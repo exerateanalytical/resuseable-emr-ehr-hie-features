@@ -2924,12 +2924,13 @@ class HealthCoreDomainSafetyTest {
         DeidentificationResearchStarter.HipaaSafeHarborDeidentificationService deidService =
                 new DeidentificationResearchStarter.HipaaSafeHarborDeidentificationService(dummyOps);
         var cohortRes = deidService.exportSafeHarborCohort(new DeidentificationResearchStarter.SafeHarborCohortExportRequest(
-                "PROTO-2026", "SALT-99", 2, List.of(
+                "PROTO-2026", "unit-test-key-for-synthetic-records", 3, List.of(
                         new DeidentificationResearchStarter.ClinicalResearchSourceRow(UUID.randomUUID(), 1980, "female", "23701", "B50.9", "Call +237 699112233"),
                         new DeidentificationResearchStarter.ClinicalResearchSourceRow(UUID.randomUUID(), 1980, "female", "23799", "B50.9", "Normal follow up"),
+                        new DeidentificationResearchStarter.ClinicalResearchSourceRow(UUID.randomUUID(), 1980, "female", "23722", "B50.9", "Synthetic follow-up"),
                         new DeidentificationResearchStarter.ClinicalResearchSourceRow(UUID.randomUUID(), 1930, "male", "10100", "I10", "Unique outlier")
                 )));
-        assertEquals(2, cohortRes.exportedRecordCount());
+        assertEquals(3, cohortRes.exportedRecordCount());
         assertEquals(1, cohortRes.suppressedForKAnonymityCount());
         assertTrue(cohortRes.kAnonymitySatisfied());
 
