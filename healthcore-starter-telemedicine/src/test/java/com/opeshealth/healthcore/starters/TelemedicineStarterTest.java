@@ -19,14 +19,38 @@ class TelemedicineStarterTest {
         when(repo.save(any())).thenAnswer(i -> i.getArgument(0));
         TelemedicineVirtualCareService service = new TelemedicineVirtualCareService(repo);
 
+        UUID facilityId = UUID.randomUUID();
+        UUID patientId = UUID.randomUUID();
         TelemedicineSessionEntity session = service.provisionVirtualSession(
-                new TelemedicineProvisionRequest(UUID.randomUUID(), UUID.randomUUID(), "dr.tele", 1200));
-        assertNotNull(session.getRoomTokenHash());
+                new TelemedicineProvisionRequest(facilityId, patientId, "dr.tele", 1200));
+        assertEquals(facilityId, session.getFacilityId());
+        assertEquals(patientId, session.getPatientId());
+        assertEquals("dr.tele", session.getClinicianId());
+        assertNotNull(session.getSignalingRoomToken());
+        assertTrue(session.getSignalingRoomToken().matches("OPES-RTC-[0-9A-F]{24}"));
+        assertFalse(session.isLowBandwidthAudioMode());
+        assertEquals("ACTIVE_WEBRTC_VIDEO", session.getStatus());
+        String roomReference = session.getSignalingRoomToken();
         when(repo.findById(session.getId())).thenReturn(Optional.of(session));
 
         AdaptiveBandwidthDecision degraded = service.evaluateAndAdaptBandwidth(
                 session.getId(), new NetworkTelemetryUpdate(40, 12.0, 950));
-        assertNotNull(degraded.recommendedMode());
-        assertNotEquals("HD_VIDEO", degraded.recommendedMode());
+        assertEquals(session.getId(), degraded.sessionId());
+        assertEquals("ACTIVE_WEBRTC_VIDEO", degraded.previousMode());
+        assertEquals("ASYNC_STORE_AND_FORWARD_2G", degraded.adaptedTransportMode());
+        assertTrue(degraded.lowBandwidth3gFallbackActive());
+        assertEquals(degraded.adaptedTransportMode(), session.getStatus());
+        assertTrue(session.isLowBandwidthAudioMode());
+        assertEquals(roomReference, degraded.roomToken());
+
+        AdaptiveBandwidthDecision recovered = service.evaluateAndAdaptBandwidth(
+                session.getId(), new NetworkTelemetryUpdate(1200, 0.5, 100));
+        assertEquals("ASYNC_STORE_AND_FORWARD_2G", recovered.previousMode());
+        assertEquals("ACTIVE_HD_WEBRTC_VIDEO", recovered.adaptedTransportMode());
+        assertFalse(recovered.lowBandwidth3gFallbackActive());
+        assertFalse(session.isLowBandwidthAudioMode());
+        assertEquals(recovered.adaptedTransportMode(), session.getStatus());
+        assertEquals(roomReference, recovered.roomToken());
+        verify(repo, times(3)).save(session);
     }
 }
