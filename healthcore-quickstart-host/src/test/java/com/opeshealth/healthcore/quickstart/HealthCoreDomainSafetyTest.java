@@ -2911,9 +2911,14 @@ class HealthCoreDomainSafetyTest {
                 (p, m, a) -> "save".equals(m.getName()) ? a[0] : Optional.empty());
         CrvsMortuaryStarter.CrvsAndMortuaryChainOfCustodyService crvsService =
                 new CrvsMortuaryStarter.CrvsAndMortuaryChainOfCustodyService(dummyOps, crvsRepo);
-        assertThrows(IllegalArgumentException.class, () -> crvsService.validateAndRegisterWhoMccdDeath(
-                new CrvsMortuaryStarter.WhoMccdDeathRegistrationRequest(
-                        UUID.randomUUID(), UUID.randomUUID(), "R99", null, null, "dr.nshome", "BAY-1")));
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(surgeryFacilityId);
+        try {
+            assertThrows(IllegalArgumentException.class, () -> crvsService.validateAndRegisterWhoMccdDeath(
+                    new CrvsMortuaryStarter.WhoMccdDeathRegistrationRequest(
+                            surgeryFacilityId, UUID.randomUUID(), "R99", null, null, "dr.nshome", "BAY-1")));
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
 
         // 6. DeidentificationResearchStarter: HIPAA Safe Harbor & k-anonymity equivalence class suppression
         DeidentificationResearchStarter.HipaaSafeHarborDeidentificationService deidService =
