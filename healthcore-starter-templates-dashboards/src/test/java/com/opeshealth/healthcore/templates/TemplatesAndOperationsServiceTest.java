@@ -78,15 +78,34 @@ class TemplatesAndOperationsServiceTest {
         assertNotNull(dash);
         assertFalse(dash.isEmpty());
 
-        BackupManifestEntity manifest = service.recordBackupSnapshot("postgresql", "s3://backups/healthcore-2026.dump");
-        assertNotNull(manifest);
-        when(backupRepo.findById(manifest.getId())).thenReturn(Optional.of(manifest));
-
-        BackupManifestEntity verified = service.verifyRestoreDrill(manifest.getId());
-        assertTrue(verified.isRestoreVerified());
+        assertThrows(UnsupportedOperationException.class, () ->
+                service.recordBackupSnapshot("postgresql", "s3://backups/healthcore-2026.dump"));
+        verify(backupRepo, never()).save(any());
 
         UUID facId = UUID.randomUUID();
         EdgeDrStateEntity state = service.setFailoverMode(facId, "EDGE_ISOLATED", "WAN fiber cut", "ops.lead");
         assertEquals("EDGE_ISOLATED", state.getFailoverMode());
     }
+    @Test
+    void recordsRestoreOnlyAfterExternalVerifierCompletes() {
+        BackupProviderSpi provider = mock(BackupProviderSpi.class);
+        when(provider.dbEngine()).thenReturn("POSTGRESQL");
+        String uri = "s3://backups/synthetic.dump";
+        BackupManifestEntity manifest = new BackupManifestEntity();
+        manifest.setDbEngine("POSTGRESQL");
+        manifest.setSnapshotUri(uri);
+        manifest.setSha256Checksum("a".repeat(64));
+        when(provider.executeSnapshot(eq(uri), any(JdbcTemplate.class))).thenReturn(manifest);
+        when(backupRepo.findById(manifest.getId())).thenReturn(Optional.of(manifest));
+        var withProvider = new TemplatesAndOperationsService(facilityRepo, templateRepo, responseRepo,
+                backupRepo, edgeDrRepo, mock(JdbcTemplate.class), List.of(provider));
+
+        assertFalse(withProvider.recordBackupSnapshot("postgresql", uri).isRestoreVerified());
+        doThrow(new IllegalStateException("Restore could not be completed")).when(provider).verifyRestore(manifest);
+        assertThrows(IllegalStateException.class, () -> withProvider.verifyRestoreDrill(manifest.getId()));
+        assertFalse(manifest.isRestoreVerified());
+        doNothing().when(provider).verifyRestore(manifest);
+        assertTrue(withProvider.verifyRestoreDrill(manifest.getId()).isRestoreVerified());
+    }
+
 }

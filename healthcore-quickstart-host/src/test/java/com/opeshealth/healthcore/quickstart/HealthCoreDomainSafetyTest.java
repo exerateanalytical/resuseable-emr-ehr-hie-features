@@ -50,9 +50,7 @@ import com.opeshealth.healthcore.security.crypto.PiiVaultCrypto;
 import com.opeshealth.healthcore.sync.clock.HybridLogicalClock;
 import com.opeshealth.healthcore.sync.service.OfflineSyncService;
 import com.opeshealth.healthcore.sync.service.OfflineSyncService.*;
-import com.opeshealth.healthcore.templates.domain.TemplatesAndOnboardingEntities.BackupManifestEntity;
 import com.opeshealth.healthcore.templates.service.HospitalTemplateCatalog;
-import com.opeshealth.healthcore.templates.service.TemplatesAndOperationsService.PostgresBackupProvider;
 import com.opeshealth.healthcore.terminology.cdss.CdsHooksEngine;
 import com.opeshealth.healthcore.terminology.domain.TerminologyEntities.CodeConceptEntity;
 import com.opeshealth.healthcore.terminology.domain.TerminologyEntities.ConceptClosureEntity;
@@ -436,17 +434,6 @@ class HealthCoreDomainSafetyTest {
         assertTrue(readings.getFirst().isExcursionAlert());
         assertEquals(1, outbox.size());
         assertEquals("ColdChainExcursionEvent", outbox.getFirst().getEventType());
-    }
-
-    @Test
-    void postgresBackupProviderBuildsVerifiedManifestWithoutLiveDb() {
-        PostgresBackupProvider provider = new PostgresBackupProvider();
-        assertEquals("POSTGRESQL", provider.dbEngine());
-        BackupManifestEntity manifest = provider.executeSnapshot("s3://opes-backups/pg/base-001.tar.zst", null);
-        assertEquals("POSTGRESQL", manifest.getDbEngine());
-        assertTrue(manifest.isRestoreVerified());
-        assertNotNull(manifest.getSha256Checksum());
-        assertEquals(64, manifest.getSha256Checksum().length());
     }
 
     @Test
