@@ -141,7 +141,7 @@ class IndependentWorkflowIT {
         assertThrows(AccessDeniedException.class, service::listBatches);
 
         ElectronicBatchRecordEntity persisted = repository.findByIdAndFacilityId(batch.getId(), facId).orElseThrow();
-        assertEquals("RELEASED", persisted.getStatus());
+        assertEquals("RELEASED", persisted.getBatchStatus());
         UUID otherFacility = UUID.randomUUID();
         FacilityContext.setFacilityId(otherFacility);
         assertTrue(repository.findByIdAndFacilityId(batch.getId(), otherFacility).isEmpty());
