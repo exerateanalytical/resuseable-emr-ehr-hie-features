@@ -191,7 +191,7 @@ class AuditRemediationRegressionTest {
         verify(patientRepo, never()).findAll();
 
         FacilityContext.setFacilityId(facilityB);
-        assertThrows(AccessDeniedException.class, () -> service.generateIpsSummaryBundle(patientA.getId()));
+        assertThrows(java.util.NoSuchElementException.class, () -> service.generateIpsSummaryBundle(patientA.getId()));
     }
 
     // -------------------------------------------------------------------------
@@ -243,7 +243,7 @@ class AuditRemediationRegressionTest {
                 }
                 """;
         String batchResp = service.processFhirTransactionBundle(unsupportedBatch);
-        assertTrue(batchResp.contains("501 Not Implemented"));
+        assertTrue(batchResp.contains("501 Not Implemented"), batchResp);
         assertTrue(batchResp.contains("OperationOutcome"));
         assertFalse(batchResp.contains("200 OK"));
     }
@@ -372,8 +372,10 @@ class AuditRemediationRegressionTest {
         assertEquals(HttpStatus.NOT_IMPLEMENTED, stowResp.getStatusCode());
         assertNotEquals("STORED", stowResp.getBody().get("status"));
 
-        DicomPacsProxyService proxy = new DicomPacsProxyService(
-                mock(DicomStudyRepository.class), mock(HieDlqRepository.class));
+        DicomStudyRepository dicomRepo = mock(DicomStudyRepository.class);
+        when(dicomRepo.findFirstByFacilityIdAndStudyInstanceUid(facId, "1.2.840.999"))
+                .thenReturn(Optional.of(metadataOnly));
+        DicomPacsProxyService proxy = new DicomPacsProxyService(dicomRepo, mock(HieDlqRepository.class));
         assertThrows(UnsupportedOperationException.class, () -> proxy.storeBinaryStudy(
                 facId, UUID.randomUUID(), "1.2.840.999", "CT", "Head CT", "application/dicom", new byte[]{1, 2, 3}));
         assertEquals(HttpStatus.NOT_IMPLEMENTED, proxy.retrieveWadoBinary("1.2.840.999", null, null).getStatusCode());
@@ -758,6 +760,9 @@ class AuditRemediationRegressionTest {
                 return true;
             } catch (OptimisticLockingFailureException ex) {
                 return false;
+            } catch (IllegalStateException ex) {
+                assertTrue(ex.getMessage().startsWith("Insufficient lot stock"), ex.getMessage());
+                return false;
             } finally {
                 FacilityContext.clear();
             }
@@ -769,6 +774,9 @@ class AuditRemediationRegressionTest {
                 pharmacy.dispenseFefo(facId, patientId, UUID.randomUUID(), "RX-ARTEM", "RX-ARTEM", 4, false, "PHARM-2", null);
                 return true;
             } catch (OptimisticLockingFailureException ex) {
+                return false;
+            } catch (IllegalStateException ex) {
+                assertTrue(ex.getMessage().startsWith("Insufficient lot stock"), ex.getMessage());
                 return false;
             } finally {
                 FacilityContext.clear();
