@@ -1,6 +1,13 @@
 # OPES HealthCore — Test Evidence Register
 
-> **Execution Environment Disclosure**: This workspace container does not have a local JDK 25, Maven, or Docker daemon installed. Therefore, this register strictly separates **(A) Implemented Test Suites & Statically Verified Checks (Executed Locally)** from **(B) Full JDK 25 / Maven / Multi-DB Testcontainers Execution (Executed in External CI via `.github/workflows/ci.yml`)**. No unexecuted runtime test is claimed as executed here.
+## Repair candidate verification
+
+| Check | Evidence |
+| --- | --- |
+| Release build and pack isolation | [PR #45](https://github.com/exerateanalytical/resuseable-emr-ehr-hie-features/pull/45) tracks the candidate. Check status and commit hashes on each linked GitHub Actions run. |
+| PostgreSQL consumer runtime | [Standalone consumer release workflow](https://github.com/exerateanalytical/resuseable-emr-ehr-hie-features/actions/runs/47429310617) executes all eleven apps individually. Each example provides a PostgreSQL integration test. The structural job checks test presence. |
+| Host schema and migration replay | Local Java 25 and Testcontainers validation applied 56 host Liquibase changesets on PostgreSQL, 53 on SQL Server, and 52 on MySQL. Flyway reached version 2 on all three. Neither migration tool applied additional changes on replay. All eight packs applied and replayed on isolated PostgreSQL databases. |
+| Mobile | Android compilation and JVM tests plus iOS simulator framework linking are configured in [the CI workflow](https://github.com/exerateanalytical/resuseable-emr-ehr-hie-features/actions/workflows/ci.yml). Physical-device storage protection and clinical acceptance still require evidence. |
 
 ## A. Implemented Automated Test Suites (70 JUnit 5 Suites + 2 KMP Suites + 11 Example Smoke Tests & Scripts)
 
@@ -43,6 +50,6 @@
 
 ## C. External CI Verification Required for Release Sign-Off
 Run on a JDK 25 + Maven 3.9+ + Docker runner (automated in `.github/workflows/ci.yml` and `.github/workflows/pack-isolation-and-test-suites.yml`):
-1. `mvn -B -T 1C clean verify` (compiles all 60 modules & executes all 70 JUnit suites including `PatientJourneyEndToEndAcceptanceTest` Tests A–J, `QueueManagementServiceTest`, `HealthCoreDataFixtureTest`, `CapabilityPackIsolationTest`, and `UniversalSdkContractsTest`).
-2. `mvn -B -pl healthcore-quickstart-host -Dtest=MultiDbTestcontainersIT,PatientJourneyPostgresIT test` (PostgreSQL 16, SQL Server 2022, MySQL 8.4).
+1. `mvn -B -T 1C clean verify` (compiles all 63 modules & executes all 70 JUnit suites including `PatientJourneyEndToEndAcceptanceTest` Tests A–J, `QueueManagementServiceTest`, `HealthCoreDataFixtureTest`, `CapabilityPackIsolationTest`, and `UniversalSdkContractsTest`).
+2. `mvn -B -pl healthcore-quickstart-host -am -Dit.test=MultiDbTestcontainersIT,PatientJourneyPostgresIT -Dfailsafe.failIfNoSpecifiedTests=false verify` (PostgreSQL 16, SQL Server 2022, MySQL 8.4).
 3. Independent build of each `examples/*` project after `mvn install -DskipTests`.
