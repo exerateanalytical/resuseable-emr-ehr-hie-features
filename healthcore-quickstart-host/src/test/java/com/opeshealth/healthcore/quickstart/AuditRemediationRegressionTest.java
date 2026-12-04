@@ -526,9 +526,10 @@ class AuditRemediationRegressionTest {
         when(cdsEngine.evaluateOrderSafety(any()))
                 .thenReturn(List.of());
 
-        Map<String, Object> blockedResp = emr.placeOrderWithLoadedPatientContext(
-                new CpoeOrderRequest(medOrder, List.of(), List.of(), null, null, false));
-        assertEquals(true, blockedResp.get("blocked"));
+        IllegalStateException blocked = assertThrows(IllegalStateException.class, () ->
+                emr.placeOrderWithLoadedPatientContext(
+                        new CpoeOrderRequest(medOrder, List.of(), List.of(), null, null, false)));
+        assertTrue(blocked.getMessage().startsWith("MISSING_PATIENT_SAFETY_CONTEXT"));
 
         // #11: 5-Rights eMAR rejects wrong drug barcode & expired nurse license, accepts valid 5-rights
         AdmissionEntity adm = new AdmissionEntity();
@@ -607,15 +608,13 @@ class AuditRemediationRegressionTest {
                 mock(HospitalOpsService.TransfusionReactionRepository.class)
         );
 
-        // PRBC: O- universal donor; AB+ cannot donate to O-
-        assertTrue(bloodBank.evaluateCompatibility("AB+", "O-", "PRBC").compatible());
-        assertFalse(bloodBank.evaluateCompatibility("O-", "AB+", "PRBC").compatible());
-        assertFalse(bloodBank.evaluateCompatibility("A-", "A+", "PRBC").compatible());
+        // Arguments are donor, recipient, component.
+        assertTrue(bloodBank.evaluateCompatibility("O-", "AB+", "PRBC").compatible());
+        assertFalse(bloodBank.evaluateCompatibility("AB+", "O-", "PRBC").compatible());
+        assertFalse(bloodBank.evaluateCompatibility("A+", "A-", "PRBC").compatible());
 
-        // FFP: AB plasma is universal plasma donor; O plasma only compatible with O recipient
-        CompatibilityEvaluation abFfpToO = bloodBank.evaluateCompatibility("O-", "AB+", "FFP");
-        assertTrue(abFfpToO.compatible());
-        assertFalse(bloodBank.evaluateCompatibility("AB+", "O-", "FFP").compatible());
+        assertTrue(bloodBank.evaluateCompatibility("AB+", "O-", "FFP").compatible());
+        assertFalse(bloodBank.evaluateCompatibility("O-", "AB+", "FFP").compatible());
 
         // Unsupported component type must fail explicitly rather than falling back to PRBC
         assertThrows(IllegalArgumentException.class,
@@ -668,7 +667,7 @@ class AuditRemediationRegressionTest {
         UhcBillingService billing = new UhcBillingService(
                 accountRepo, ledgerRepo, cbhiRepo, mock(UhcBillingService.InsuranceClaimRepository.class),
                 txRepo, mock(UhcBillingService.UhcVoucherRepository.class),
-                mock(OutboxRelayService.OutboxRepository.class), List.of());
+                mock(OutboxRelayService.OutboxRepository.class), List.of(new UhcBillingService.MtnMomoAdapter()));
 
         // #18: Empty secrets must fail closed
         assertThrows(IllegalStateException.class, billing::requireConfiguredMobileMoneyWebhookSecret);
@@ -736,7 +735,6 @@ class AuditRemediationRegressionTest {
                     return 0;
                 }
                 if (remainingStock.compareAndSet(current, current - qty)) {
-                    batch.setQuantityOnHand(current - qty);
                     return 1;
                 }
             }

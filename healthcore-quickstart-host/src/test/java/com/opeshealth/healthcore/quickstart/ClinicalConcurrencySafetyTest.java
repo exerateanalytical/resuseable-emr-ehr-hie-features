@@ -72,7 +72,8 @@ class ClinicalConcurrencySafetyTest {
                         scheduling.bookAppointment(facId, new BookAppointmentRequest(
                                 cal.getId(), null, UUID.randomUUID(), "CONSULT", start, end, "Contended slot"), "clerk");
                         successes.incrementAndGet();
-                    } catch (IllegalStateException ex) {
+                    } catch (org.springframework.web.server.ResponseStatusException ex) {
+                        assertEquals(409, ex.getStatusCode().value());
                         conflicts.incrementAndGet();
                     }
                 }
