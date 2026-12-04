@@ -217,7 +217,8 @@ public class RadiologyRisService {
                     || !item.getPatientId().equals(prior.getPatientId())
                     || !item.getStudyInstanceUid().equals(prior.getStudyInstanceUid())
                     || !Set.of("FINAL", "AMENDED").contains(prior.getReportStatus())) {
-                throw new SecurityException("Amendment must reference a signed report for the same patient and imaging study");
+                throw new ResponseStatusException(HttpStatus.CONFLICT,
+                        "Amendment must reference a signed report for the same patient and imaging study");
             }
             status = "AMENDED";
         }
