@@ -88,4 +88,17 @@ class DicomWebAndIheStandardsFixtureTest {
         doc.setFacilityId(facilityId);
         assertDoesNotThrow(() -> HieInteropService.enforcePayloadFacilityMatchesTenant(doc.getFacilityId(), facilityId));
     }
+
+    @Test
+    void parsesCrLfAndCrLfPairsWithoutDroppingLaboratoryResults() {
+        for (String delimiter : List.of("\r", "\n", "\r\n")) {
+            String payload = String.join(delimiter, "H|synthetic", "R|1|^^^2345-7|5.4|mmol/L", "L|1|N");
+            var rows = service.parseAstmAnalyzerFrame(payload);
+            assertEquals(1, rows.size());
+            assertEquals("2345-7", rows.getFirst().get("testCode"));
+            assertEquals("5.4", rows.getFirst().get("value"));
+            assertEquals("mmol/L", rows.getFirst().get("unit"));
+        }
+    }
+
 }
