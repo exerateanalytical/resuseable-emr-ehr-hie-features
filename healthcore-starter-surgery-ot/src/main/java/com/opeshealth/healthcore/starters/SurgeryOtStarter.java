@@ -158,7 +158,7 @@ public class SurgeryOtStarter {
                     + req.oxygenSaturationScore();
 
             AnesthesiaPacuLogEntity logEntity = new AnesthesiaPacuLogEntity();
-            logEntity.setSurgicalScheduleId(req.surgicalScheduleId());
+            logEntity.setSurgeryId(req.surgicalScheduleId());
             logEntity.setAsaClass(req.asaClass() != null && !req.asaClass().isBlank() ? req.asaClass().trim() : "ASA_II");
             logEntity.setEstimatedBloodLossMl(Math.max(0, req.estimatedBloodLossMl()));
             logEntity.setPacuAldreteScore(totalScore);

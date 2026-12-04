@@ -56,6 +56,20 @@ class SurgicalPerioperativeTest {
     }
 
     @Test
+    void mapsAssessmentScheduleIdToPersistedSurgeryId() {
+        UUID scheduleId = UUID.randomUUID();
+        when(pacuRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
+
+        PacuDischargeDecision decision = service.evaluateAndRecordPacuAldreteScore(
+                new PacuAldreteAssessmentRequest(scheduleId, 2, 2, 2, 2, 1, 150, "ASA_II"));
+
+        var saved = org.mockito.ArgumentCaptor.forClass(AnesthesiaPacuLogEntity.class);
+        verify(pacuRepo).save(saved.capture());
+        assertEquals(scheduleId, saved.getValue().getSurgeryId());
+        assertEquals(scheduleId, decision.surgicalScheduleId());
+    }
+
+    @Test
     void evaluatesModifiedAldretePacuDischargeCriteria() {
         when(pacuRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
         UUID schedId = UUID.randomUUID();
