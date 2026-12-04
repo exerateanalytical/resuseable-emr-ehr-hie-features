@@ -80,12 +80,21 @@ class HospitalOpsServiceTest {
         assertEquals(410, retired.getStatusCode().value());
 
         SurgicalScheduleEntity sched = new SurgicalScheduleEntity();
+        sched.setFacilityId(facilityId);
         sched.setWhoChecklistCompleted(false);
-        when(surgeryRepo.findById(sched.getId())).thenReturn(Optional.of(sched));
+        when(surgeryRepo.findByIdAndFacilityId(sched.getId(), facilityId)).thenReturn(Optional.of(sched));
+        FacilityContext.setFacilityId(UUID.randomUUID());
+        assertThrows(AccessDeniedException.class, () -> service.completeSurgeryWithWhoGate(sched.getId(), "UDI-001"));
+        FacilityContext.setFacilityId(facilityId);
         assertThrows(IllegalStateException.class, () -> service.completeSurgeryWithWhoGate(sched.getId(), "UDI-001"));
 
         sched.setWhoChecklistCompleted(true);
         SurgicalScheduleEntity done = service.completeSurgeryWithWhoGate(sched.getId(), "UDI-001");
         assertEquals("COMPLETED", done.getStatus());
+        var surgeryController = new HospitalOpsService.SurgeryOtController(service, surgeryRepo);
+        SurgicalScheduleEntity newlyScheduled = surgeryController.scheduleSurgery(done);
+        assertFalse(newlyScheduled.isWhoChecklistCompleted());
+        assertEquals("SCHEDULED", newlyScheduled.getStatus());
+        assertNotEquals(done.getId(), newlyScheduled.getId());
     }
 }

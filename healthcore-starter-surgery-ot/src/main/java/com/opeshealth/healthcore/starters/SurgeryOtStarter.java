@@ -131,7 +131,7 @@ public class SurgeryOtStarter {
                 failedGates.add("SIGN_OUT: Sponge, needle and instrument count not reconciled");
             }
             if (!failedGates.isEmpty()) {
-                throw new IllegalStateException("WHO Surgical Safety Checklist gate blocked incision: "
+                throw new IllegalStateException("Surgical checklist cannot be completed: "
                         + String.join("; ", failedGates));
             }
 
@@ -214,7 +214,7 @@ public class SurgeryOtStarter {
 
         @PostMapping("/checklist-verify")
         @PreAuthorize("hasAuthority('PERM_surgery:manage')")
-        @Operation(summary = "Verify WHO 3-Phase Surgical Safety Checklist and authorize incision / completion")
+        @Operation(summary = "Verify recorded surgical checklist gates before completion")
         public SurgicalScheduleEntity verifyWhoChecklist(@RequestBody WhoSurgicalChecklistSubmission submission) {
             return perioperativeService.completeWhoSurgicalSafetyChecklist(submission);
         }

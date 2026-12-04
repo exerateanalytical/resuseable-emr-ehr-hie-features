@@ -164,11 +164,11 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
         return saved;
     }
 
-    /** Gates Operating Theater incision on completed WHO Surgical Safety Checklist. */
+    /** Finalizes a surgery after the operative checklist has been recorded. */
     @Transactional
     public SurgicalScheduleEntity completeSurgeryWithWhoGate(UUID surgeryId, String implantUdi) {
-        SurgicalScheduleEntity op = surgeryRepo.findById(surgeryId)
-                .orElseThrow(() -> new NoSuchElementException("Surgical schedule not found"));
+        SurgicalScheduleEntity op = surgeryRepo.findByIdAndFacilityId(surgeryId, FacilityContext.requireFacilityId())
+                .orElseThrow(() -> new AccessDeniedException("Surgical schedule is not accessible in this facility"));
         if (!op.isWhoChecklistCompleted()) {
             throw new IllegalStateException("WHO Surgical Safety Checklist (Sign-In/Time-Out/Sign-Out) must be completed");
         }
@@ -179,6 +179,12 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
     @Transactional
     public AnesthesiaPacuLogEntity recordAnesthesiaAndPacu(AnesthesiaPacuLogEntity log) {
+        UUID facilityId = FacilityContext.requireFacilityId();
+        if (log.getSurgeryId() == null || (log.getFacilityId() != null && !facilityId.equals(log.getFacilityId()))
+                || surgeryRepo.findByIdAndFacilityId(log.getSurgeryId(), facilityId).isEmpty()) {
+            throw new AccessDeniedException("Surgical schedule is not accessible in this facility");
+        }
+        log.setFacilityId(facilityId);
         if (log.getPacuAldreteScore() != null && (log.getPacuAldreteScore() < 0 || log.getPacuAldreteScore() > 10)) {
             throw new IllegalArgumentException("PACU Aldrete score must be between 0 and 10");
         }
@@ -344,8 +350,19 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
         @PostMapping("/ot/surgeries")
         @PreAuthorize("hasAuthority('PERM_ot:schedule')")
         @Operation(summary = "Schedule operating theater procedure")
-        public SurgicalScheduleEntity scheduleSurgery(@RequestBody SurgicalScheduleEntity op) {
-            return surgeryRepo.save(op);
+        public SurgicalScheduleEntity scheduleSurgery(@RequestBody SurgicalScheduleEntity request) {
+            UUID facilityId = FacilityContext.requireFacilityId();
+            if (request.getFacilityId() != null && !facilityId.equals(request.getFacilityId())) {
+                throw new AccessDeniedException("Surgical schedules must use the active facility");
+            }
+            SurgicalScheduleEntity schedule = new SurgicalScheduleEntity();
+            schedule.setFacilityId(facilityId);
+            schedule.setPatientId(request.getPatientId());
+            schedule.setTheaterRoom(request.getTheaterRoom());
+            schedule.setProcedureName(request.getProcedureName());
+            schedule.setLeadSurgeonId(request.getLeadSurgeonId());
+            schedule.setScheduledAt(request.getScheduledAt());
+            return surgeryRepo.save(schedule);
         }
 
         @PostMapping("/ot/surgeries/{id}/complete")
