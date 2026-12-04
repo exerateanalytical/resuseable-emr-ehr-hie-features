@@ -25,6 +25,9 @@ mvn -B -ntp -fae -DskipTests install
 
 # Verify this consumer with Failsafe: startup + real PostgreSQL migrations + persisted workflows
 mvn -B -ntp -f examples/diagnostic-laboratory/pom.xml clean verify -DskipITs=false
+
+# Start after configuring the datasource and identity provider
+mvn -B -ntp -f examples/diagnostic-laboratory/pom.xml spring-boot:run
 ```
 
 `IndependentWorkflowIT.java` boots this application's Spring context on PostgreSQL 16 Testcontainers and runs two synthetic scenarios: a persisted referral/order→critical notification→read-back→report release→amendment; and rejected specimen/QC release blocking plus cross-facility negative checks. It reads state through **fresh database connections**. The original `WorkflowSmokeTest` is only a classpath check.
