@@ -5,6 +5,8 @@
  */
 package com.opeshealth.healthcore.clinicalresearch.domain;
 
+import org.hibernate.type.SqlTypes;
+import org.hibernate.annotations.JdbcTypeCode;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import jakarta.persistence.*;
 import org.hibernate.annotations.BatchSize;
@@ -104,7 +106,7 @@ public final class ClinicalResearchEntities {
         @Column(name = "sdtm_domain", nullable = false, length = 16)
         private String sdtmDomain; // DM, VS, LB, AE, EX, CM
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "form_payload_json", nullable = false)
         private String formPayloadJson;
 

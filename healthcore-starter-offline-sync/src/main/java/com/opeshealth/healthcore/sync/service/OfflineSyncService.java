@@ -9,6 +9,8 @@
  */
 package com.opeshealth.healthcore.sync.service;
 
+import org.hibernate.type.SqlTypes;
+import org.hibernate.annotations.JdbcTypeCode;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
 import com.opeshealth.healthcore.security.tenant.FacilityContext;
@@ -51,7 +53,7 @@ public class OfflineSyncService {
         @Column(name = "entity_type", nullable = false, length = 64) private String entityType;
         @Column(name = "entity_id", nullable = false) private UUID entityId;
         @Column(name = "operation", nullable = false, length = 16) private String operation; // UPSERT, DELETE
-        @Lob @Column(name = "payload_json", nullable = false) private String payloadJson;
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR) @Column(name = "payload_json", nullable = false) private String payloadJson;
         @Column(name = "recorded_at", nullable = false) private Instant recordedAt = Instant.now();
 
         public UUID getId() { return id; }
@@ -106,7 +108,7 @@ public class OfflineSyncService {
         @Column(name = "origin_node_id", nullable = false, length = 80) private String originNodeId;
         @Column(name = "incoming_hlc", nullable = false, length = 48) private String incomingHlc;
         @Column(name = "server_hlc", nullable = false, length = 48) private String serverHlc;
-        @Lob @Column(name = "incoming_payload", nullable = false) private String incomingPayload;
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR) @Column(name = "incoming_payload", nullable = false) private String incomingPayload;
         @Column(name = "status", nullable = false, length = 24) private String status = "OPEN";
         @Column(name = "resolved_by", length = 120) private String resolvedBy;
         @Column(name = "created_at", nullable = false) private Instant createdAt = Instant.now();

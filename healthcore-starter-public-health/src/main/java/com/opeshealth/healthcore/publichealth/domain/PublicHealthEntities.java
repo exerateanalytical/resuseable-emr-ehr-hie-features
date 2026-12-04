@@ -9,6 +9,8 @@
  */
 package com.opeshealth.healthcore.publichealth.domain;
 
+import org.hibernate.type.SqlTypes;
+import org.hibernate.annotations.JdbcTypeCode;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import jakarta.persistence.*;
 
@@ -309,7 +311,7 @@ public final class PublicHealthEntities {
         @Column(name = "sync_mode", nullable = false, length = 32) private String syncMode; // DATA_VALUE_SET, TRACKER_EVENT
         @Column(name = "district_code", nullable = false, length = 64) private String districtCode;
         @Column(name = "period_code", nullable = false, length = 32) private String periodCode;
-        @Lob @Column(name = "payload_json", nullable = false) private String payloadJson;
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR) @Column(name = "payload_json", nullable = false) private String payloadJson;
         @Column(name = "http_status") private Integer httpStatus;
         @Column(name = "status", nullable = false, length = 24) private String status = "DRY_RUN"; // DRY_RUN, SENT, FAILED
         @Column(name = "dhis2_import_summary", length = 600) private String dhis2ImportSummary;

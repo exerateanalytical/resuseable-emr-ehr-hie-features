@@ -9,6 +9,8 @@
  */
 package com.opeshealth.healthcore.integrationops.domain;
 
+import org.hibernate.type.SqlTypes;
+import org.hibernate.annotations.JdbcTypeCode;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import jakarta.persistence.*;
 
@@ -79,7 +81,7 @@ public final class IntegrationOpsEntities {
         @Column(name = "protocol_family", nullable = false, length = 32) private String protocolFamily;
         @Column(name = "message_type", nullable = false, length = 64) private String messageType;
         @Column(name = "payload_sha256", nullable = false, length = 64) private String payloadSha256;
-        @Lob @Column(name = "payload_body", nullable = false) private String payloadBody;
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR) @Column(name = "payload_body", nullable = false) private String payloadBody;
         @Column(name = "delivery_status", nullable = false, length = 24) private String deliveryStatus = "QUEUED";
         @Column(name = "attempt_count", nullable = false) private int attemptCount;
         @Column(name = "max_attempts", nullable = false) private int maxAttempts = 5;

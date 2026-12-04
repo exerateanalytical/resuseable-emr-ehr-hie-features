@@ -9,6 +9,8 @@
  */
 package com.opeshealth.healthcore.pharma.manufacturing.domain;
 
+import org.hibernate.type.SqlTypes;
+import org.hibernate.annotations.JdbcTypeCode;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import jakarta.persistence.*;
 import org.hibernate.annotations.BatchSize;
@@ -122,11 +124,11 @@ public final class PharmaManufacturingEntities {
         @Column(name = "batch_unit", nullable = false, length = 24)
         private String batchUnit;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "bom_spec_json", nullable = false)
         private String bomSpecJson;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "instructions_json", nullable = false)
         private String instructionsJson;
 

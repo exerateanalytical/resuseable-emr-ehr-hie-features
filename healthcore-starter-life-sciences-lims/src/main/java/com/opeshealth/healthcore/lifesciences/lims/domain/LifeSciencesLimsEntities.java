@@ -5,6 +5,8 @@
  */
 package com.opeshealth.healthcore.lifesciences.lims.domain;
 
+import org.hibernate.type.SqlTypes;
+import org.hibernate.annotations.JdbcTypeCode;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import jakarta.persistence.*;
 import org.hibernate.annotations.BatchSize;
@@ -180,11 +182,11 @@ public final class LifeSciencesLimsEntities {
         @Column(name = "instrument_id", length = 64)
         private String instrumentId;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "notebook_markdown", nullable = false)
         private String notebookMarkdown;
 
-        @Lob
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR)
         @Column(name = "observations_json")
         private String observationsJson;
 

@@ -9,6 +9,8 @@
  */
 package com.opeshealth.healthcore.templates.domain;
 
+import org.hibernate.type.SqlTypes;
+import org.hibernate.annotations.JdbcTypeCode;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import jakarta.persistence.*;
 
@@ -82,8 +84,8 @@ public final class TemplatesAndOnboardingEntities {
         @Column(name = "title_en", nullable = false, length = 240) private String titleEn;
         @Column(name = "title_fr", nullable = false, length = 240) private String titleFr;
         @Column(name = "version_semver", nullable = false, length = 24) private String versionSemver = "1.0.0";
-        @Lob @Column(name = "fhir_questionnaire_json", nullable = false) private String fhirQuestionnaireJson;
-        @Lob @Column(name = "xhtml_print_template", nullable = false) private String xhtmlPrintTemplate;
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR) @Column(name = "fhir_questionnaire_json", nullable = false) private String fhirQuestionnaireJson;
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR) @Column(name = "xhtml_print_template", nullable = false) private String xhtmlPrintTemplate;
         @Column(name = "published", nullable = false) private boolean published = true;
 
         public UUID getId() { return id; }
@@ -136,7 +138,7 @@ public final class TemplatesAndOnboardingEntities {
         @Column(name = "template_code", nullable = false, length = 80) private String templateCode;
         @Column(name = "patient_id") private UUID patientId;
         @Column(name = "encounter_id") private UUID encounterId;
-        @Lob @Column(name = "answers_json", nullable = false) private String answersJson;
+        @JdbcTypeCode(SqlTypes.LONG32VARCHAR) @Column(name = "answers_json", nullable = false) private String answersJson;
         @Column(name = "submitted_by", nullable = false, length = 120) private String submittedBy;
         @Column(name = "submitted_at", nullable = false) private Instant submittedAt = Instant.now();
 
