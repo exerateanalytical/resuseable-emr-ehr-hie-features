@@ -85,3 +85,9 @@ Does not include live production payer clearinghouse credentials or X12 837/835 
 ## 16. Known Limitations
 - Live Maven/JUnit/Testcontainers execution must be verified in JDK 25 + Docker CI.
 - Refer to `docs/KNOWN_LIMITATIONS_REGISTER.md` for full platform-level caveats and go-live gates.
+
+
+Mobile-money settlement verifies the signature of the received JSON and binds
+the signed `accountId`, `externalRef`, `amountMinor`, and `currency` to the callback
+parameters before posting. A payment adapter must submit this normalized signed
+envelope. A conflicting reference replay is rejected before ledger changes.

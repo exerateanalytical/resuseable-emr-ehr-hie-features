@@ -695,8 +695,13 @@ class AuditRemediationRegressionTest {
 
         // Webhook settlement is idempotent on replay
         billing.setMobileMoneyWebhookSecret("unit-test-momo-secret");
-        String payload = "{\"tx\":\"TX-99\"}";
+        String payload = """
+                {"accountId":"%s","externalRef":"TX-99","amountMinor":5000,"currency":"XAF"}
+                """.formatted(acct.getId());
         String sig = UhcBillingService.computeHmacSha256(payload, "unit-test-momo-secret");
+        assertThrows(SecurityException.class, () -> billing.settleMobileMoneyWebhook(
+                "MTN_MOMO", acct.getId(), "TX-99", 6000L, "XAF", payload, sig, "unit-test-momo-secret"));
+        assertEquals(15000L, acct.getBalanceMinor());
         PaymentTransactionEntity first = billing.settleMobileMoneyWebhook("MTN_MOMO", acct.getId(), "TX-99", 5_000L, "XAF", payload, sig, "unit-test-momo-secret");
         PaymentTransactionEntity replay = billing.settleMobileMoneyWebhook("MTN_MOMO", acct.getId(), "TX-99", 5_000L, "XAF", payload, sig, "unit-test-momo-secret");
         assertEquals(first.getId(), replay.getId());

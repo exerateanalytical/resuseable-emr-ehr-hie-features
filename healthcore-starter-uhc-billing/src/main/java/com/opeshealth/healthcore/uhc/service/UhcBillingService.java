@@ -11,6 +11,10 @@ package com.opeshealth.healthcore.uhc.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService.HealthCoreDomainEvent;
@@ -83,6 +87,35 @@ public class UhcBillingService {
     public interface PaymentGatewaySpi {
         String providerCode();
         boolean verifyWebhookSignature(String rawPayload, String signatureHeader, String secret);
+    }
+
+    private static final ObjectMapper WEBHOOK_JSON = new ObjectMapper()
+            .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+
+    private record SignedSettlement(UUID accountId, String externalRef, long amountMinor, String currency) {
+        static SignedSettlement parse(String payload) {
+            try {
+                JsonNode root = WEBHOOK_JSON.readTree(payload);
+                if (root == null || !root.isObject()) throw new IllegalArgumentException("Expected JSON object");
+                JsonNode amount = root.path("amountMinor");
+                if (!amount.isIntegralNumber() || !amount.canConvertToLong()) {
+                    throw new IllegalArgumentException("Expected integer amountMinor");
+                }
+                return new SignedSettlement(UUID.fromString(requiredText(root, "accountId")),
+                        requiredText(root, "externalRef"), amount.longValue(), requiredText(root, "currency"));
+            } catch (java.io.IOException | IllegalArgumentException e) {
+                throw new SecurityException("Signed webhook has invalid settlement details", e);
+            }
+        }
+
+        private static String requiredText(JsonNode root, String field) {
+            JsonNode value = root.path(field);
+            if (!value.isTextual() || value.textValue().isBlank()) {
+                throw new IllegalArgumentException("Missing " + field);
+            }
+            return value.textValue();
+        }
     }
 
     public static class MtnMomoAdapter implements PaymentGatewaySpi {
@@ -482,13 +515,23 @@ public class UhcBillingService {
             throw new SecurityException("Invalid Mobile Money webhook signature for provider " + providerCode);
         }
 
-        // Idempotency guard: duplicate webhook callbacks return existing settled transaction without double-crediting
-        Optional<PaymentTransactionEntity> existingTx = txRepo.findByProviderCodeAndExternalTxRef(normProvider, externalRef.trim());
-        if (existingTx.isPresent()) {
-            return existingTx.get();
+        String normCurrency = currency != null ? currency.trim().toUpperCase(Locale.ROOT) : "";
+        SignedSettlement signed = SignedSettlement.parse(rawPayload);
+        if (!signed.equals(new SignedSettlement(accountId, externalRef.trim(), amountMinor, normCurrency))) {
+            throw new SecurityException("Webhook settlement details do not match the signed body");
         }
 
-        String normCurrency = currency != null ? currency.trim().toUpperCase(Locale.ROOT) : "";
+        Optional<PaymentTransactionEntity> existingTx =
+                txRepo.findByProviderCodeAndExternalTxRef(normProvider, externalRef.trim());
+        if (existingTx.isPresent()) {
+            PaymentTransactionEntity previous = existingTx.get();
+            if (!Objects.equals(previous.getAccountId(), accountId)
+                    || previous.getAmountMinor() != amountMinor || !normCurrency.equals(previous.getCurrency())) {
+                throw new SecurityException("Webhook reference was already used for a different settlement");
+            }
+            return previous;
+        }
+
         PatientAccountEntity acct = accountRepo.findById(accountId)
                 .orElseThrow(() -> new NoSuchElementException("PatientAccount not found: " + accountId));
         if (!normCurrency.equalsIgnoreCase(acct.getCurrency())) {
