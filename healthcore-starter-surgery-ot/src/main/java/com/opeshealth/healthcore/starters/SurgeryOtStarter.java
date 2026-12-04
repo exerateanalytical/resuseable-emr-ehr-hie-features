@@ -16,6 +16,8 @@ import com.opeshealth.healthcore.ops.service.HospitalOpsService;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.AnesthesiaPacuRepository;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.SurgicalScheduleRepository;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -109,8 +111,7 @@ public class SurgeryOtStarter {
         @ClinicalAudit(action = "SURGERY_WHO_CHECKLIST_VERIFY", resourceType = "SurgicalSchedule")
         public SurgicalScheduleEntity completeWhoSurgicalSafetyChecklist(WhoSurgicalChecklistSubmission submission) {
             Objects.requireNonNull(submission, "WhoSurgicalChecklistSubmission must not be null");
-            SurgicalScheduleEntity schedule = surgicalScheduleRepository.findById(submission.surgicalScheduleId())
-                    .orElseThrow(() -> new NoSuchElementException("Surgical schedule not found: " + submission.surgicalScheduleId()));
+            SurgicalScheduleEntity schedule = requireScopedSchedule(submission.surgicalScheduleId());
 
             List<String> failedGates = new ArrayList<>();
             if (!submission.patientIdentityAndSiteConfirmed()) {
@@ -155,6 +156,8 @@ public class SurgeryOtStarter {
             validateDomainScore("consciousnessScore", req.consciousnessScore());
             validateDomainScore("oxygenSaturationScore", req.oxygenSaturationScore());
 
+            SurgicalScheduleEntity schedule = requireScopedSchedule(req.surgicalScheduleId());
+
             int totalScore = req.activityScore()
                     + req.respirationScore()
                     + req.circulationScore()
@@ -162,6 +165,7 @@ public class SurgeryOtStarter {
                     + req.oxygenSaturationScore();
 
             AnesthesiaPacuLogEntity logEntity = new AnesthesiaPacuLogEntity();
+            logEntity.setFacilityId(schedule.getFacilityId());
             logEntity.setSurgeryId(req.surgicalScheduleId());
             logEntity.setAsaClass(req.asaClass() != null && !req.asaClass().isBlank() ? req.asaClass().trim() : "ASA_II");
             logEntity.setEstimatedBloodLossMl(Math.max(0, req.estimatedBloodLossMl()));
@@ -182,6 +186,18 @@ public class SurgeryOtStarter {
                     disposition,
                     recommendation
             );
+        }
+
+        private SurgicalScheduleEntity requireScopedSchedule(UUID scheduleId) {
+            UUID facilityId = FacilityContext.getFacilityId().orElseThrow(
+                    () -> new AccessDeniedException("Active facility scope required"));
+            Objects.requireNonNull(scheduleId, "surgicalScheduleId must not be null");
+            SurgicalScheduleEntity schedule = surgicalScheduleRepository.findByIdAndFacilityId(scheduleId, facilityId)
+                    .orElseThrow(() -> new NoSuchElementException("Surgical schedule not found"));
+            if (!facilityId.equals(schedule.getFacilityId())) {
+                throw new AccessDeniedException("Surgical schedule is outside active facility scope");
+            }
+            return schedule;
         }
 
         private static void validateDomainScore(String domain, int score) {
