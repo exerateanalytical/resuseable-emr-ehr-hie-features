@@ -2894,7 +2894,13 @@ class HealthCoreDomainSafetyTest {
                 (p, m, a) -> List.of());
         BiomedicalColdChainStarter.BiomedicalColdChainGovernanceService biomedService =
                 new BiomedicalColdChainStarter.BiomedicalColdChainGovernanceService(dummyOps, ccRepo, bmRepo);
-        var stability = biomedService.analyzeSensorThermalStability("SENS-EPI-01");
+        BiomedicalColdChainStarter.ColdChainStabilityReport stability;
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(surgeryFacilityId);
+        try {
+            stability = biomedService.analyzeSensorThermalStability("SENS-EPI-01");
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
         assertTrue(stability.vaccineLotQuarantineRequired());
         assertEquals("FREEZE_COMPROMISED", stability.vvmStageEstimate());
 
