@@ -467,28 +467,36 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
         @PostMapping("/workforce/credentials")
         @PreAuthorize("hasAuthority('PERM_staff:onboard') or hasAuthority('PERM_facility:manage')")
-        @Operation(summary = "Register clinician medical/nursing license expiry")
+        @Operation(summary = "Legacy raw credential write unavailable pending verified credential onboarding")
         public PractitionerCredentialEntity registerCredential(@RequestBody PractitionerCredentialEntity cred) {
-            return credentialRepo.save(cred);
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Legacy raw credential write unavailable until verified onboarding is implemented");
         }
 
         @PostMapping("/workforce/rosters")
         @PreAuthorize("hasAuthority('PERM_staff:onboard') or hasAuthority('PERM_facility:manage')")
-        @Operation(summary = "Assign department shift or on-call roster entry")
+        @Operation(summary = "Legacy raw roster write unavailable; use validated roster workflow")
         public WorkforceRosterEntity assignRoster(@RequestBody WorkforceRosterEntity entry) {
-            return rosterRepo.save(entry);
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Legacy raw roster write cannot bypass credential and duty-hour checks");
         }
 
         @GetMapping("/workforce/rosters")
         @PreAuthorize("hasAuthority('PERM_staff:onboard') or hasAuthority('PERM_facility:manage') or hasAuthority('PERM_encounter:sign')")
         @Operation(summary = "List facility staff shift & on-call roster by date")
         public List<WorkforceRosterEntity> getRosters(@RequestParam UUID facilityId, @RequestParam LocalDate shiftDate) {
-            UUID activeFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId().orElse(null);
-            if (activeFacility != null && !activeFacility.equals(facilityId)) {
-                throw new org.springframework.security.access.AccessDeniedException(
-                        "Cross-tenant roster read denied for facility " + facilityId);
+            UUID activeFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId()
+                    .orElseThrow(() -> new org.springframework.security.access.AccessDeniedException("Active facility required"));
+            if (!activeFacility.equals(facilityId)) {
+                throw new org.springframework.security.access.AccessDeniedException("Cross-tenant roster read denied");
             }
-            return rosterRepo.findByFacilityIdAndShiftDate(facilityId, shiftDate);
+            Objects.requireNonNull(shiftDate, "Shift date required");
+            List<WorkforceRosterEntity> rows = rosterRepo.findByFacilityIdAndShiftDate(activeFacility, shiftDate);
+            if (rows.stream().anyMatch(row -> row == null || !activeFacility.equals(row.getFacilityId())
+                    || !shiftDate.equals(row.getShiftDate()))) {
+                throw new org.springframework.security.access.AccessDeniedException("Roster result scope mismatch");
+            }
+            return List.copyOf(rows);
         }
     }
 

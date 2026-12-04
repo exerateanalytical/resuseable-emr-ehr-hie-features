@@ -237,4 +237,63 @@ class HospitalOpsServiceTest {
         assertEquals(log.getPacuAldreteScore(), saved.getPacuAldreteScore());
         verify(pacuRepo).save(saved);
     }
+
+    @Test
+    void legacyWorkforceRawWritesCannotBypassVerificationOrScope() {
+        CredentialRepository credentials = mock(CredentialRepository.class);
+        WorkforceRosterRepository rosters = mock(WorkforceRosterRepository.class);
+        WorkforceRosterController controller = new WorkforceRosterController(credentials, rosters);
+        PractitionerCredentialEntity credential = new PractitionerCredentialEntity();
+        WorkforceRosterEntity roster = new WorkforceRosterEntity();
+        credential.setFacilityId(facility);
+        roster.setFacilityId(facility);
+        assertThrows(AccessDeniedException.class, () -> controller.registerCredential(credential));
+        assertThrows(AccessDeniedException.class, () -> controller.assignRoster(roster));
+        credential.setFacilityId(UUID.randomUUID());
+        roster.setFacilityId(UUID.randomUUID());
+        assertThrows(AccessDeniedException.class, () -> controller.registerCredential(credential));
+        assertThrows(AccessDeniedException.class, () -> controller.assignRoster(roster));
+        FacilityContext.clear();
+        assertThrows(AccessDeniedException.class, () -> controller.registerCredential(credential));
+        assertThrows(AccessDeniedException.class, () -> controller.assignRoster(roster));
+        verifyNoInteractions(credentials, rosters);
+    }
+
+    @Test
+    void legacyRosterReadRejectsForeignOrMissingScopeBeforeQuery() {
+        CredentialRepository credentials = mock(CredentialRepository.class);
+        WorkforceRosterRepository rosters = mock(WorkforceRosterRepository.class);
+        WorkforceRosterController controller = new WorkforceRosterController(credentials, rosters);
+        java.time.LocalDate date = java.time.LocalDate.of(2026, 12, 4);
+        assertThrows(AccessDeniedException.class, () -> controller.getRosters(UUID.randomUUID(), date));
+        FacilityContext.clear();
+        assertThrows(AccessDeniedException.class, () -> controller.getRosters(facility, date));
+        verifyNoInteractions(credentials, rosters);
+    }
+
+    @Test
+    void legacyRosterReadPreservesAuthorizedRowsAndRejectsUnexpectedScopeOrDate() {
+        CredentialRepository credentials = mock(CredentialRepository.class);
+        WorkforceRosterRepository rosters = mock(WorkforceRosterRepository.class);
+        WorkforceRosterController controller = new WorkforceRosterController(credentials, rosters);
+        java.time.LocalDate date = java.time.LocalDate.of(2026, 12, 4);
+        WorkforceRosterEntity valid = new WorkforceRosterEntity();
+        valid.setFacilityId(facility);
+        valid.setShiftDate(date);
+        WorkforceRosterEntity foreign = new WorkforceRosterEntity();
+        foreign.setFacilityId(UUID.randomUUID());
+        foreign.setShiftDate(date);
+        WorkforceRosterEntity wrongDate = new WorkforceRosterEntity();
+        wrongDate.setFacilityId(facility);
+        wrongDate.setShiftDate(date.plusDays(1));
+        when(rosters.findByFacilityIdAndShiftDate(facility, date))
+                .thenReturn(List.of(valid), List.of(valid, foreign), List.of(wrongDate), List.of());
+        assertEquals(List.of(valid), controller.getRosters(facility, date));
+        assertThrows(AccessDeniedException.class, () -> controller.getRosters(facility, date));
+        assertThrows(AccessDeniedException.class, () -> controller.getRosters(facility, date));
+        assertTrue(controller.getRosters(facility, date).isEmpty());
+        verify(rosters, times(4)).findByFacilityIdAndShiftDate(facility, date);
+        verifyNoMoreInteractions(rosters);
+        verifyNoInteractions(credentials);
+    }
 }
