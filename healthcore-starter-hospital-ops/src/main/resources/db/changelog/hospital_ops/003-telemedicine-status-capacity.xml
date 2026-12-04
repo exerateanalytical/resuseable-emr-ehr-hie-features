@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+                   https://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+    <!-- Forward-only widening: preserve existing status values and API vocabulary.
+         Do not narrow on rollback; that could destroy previously recorded 2G states. -->
+    <changeSet id="003-telemedicine-status-capacity" author="opes-healthcore">
+        <modifyDataType tableName="hc_telemedicine_sessions" columnName="status" newDataType="VARCHAR(32)"/>
+    </changeSet>
+</databaseChangeLog>

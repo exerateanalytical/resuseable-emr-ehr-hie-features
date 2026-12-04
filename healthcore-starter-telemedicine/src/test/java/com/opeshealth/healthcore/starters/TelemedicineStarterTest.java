@@ -20,6 +20,32 @@ class TelemedicineStarterTest {
 
 
     @Test
+    void allTransportModesFitPersistedStatusColumn() throws Exception {
+        int capacity = TelemedicineSessionEntity.class.getDeclaredField("status")
+                .getAnnotation(jakarta.persistence.Column.class).length();
+        var repo = mock(TelemedicineRepository.class);
+        when(repo.save(any())).thenAnswer(i -> i.getArgument(0));
+        var service = new TelemedicineVirtualCareService(repo);
+        UUID facility = UUID.randomUUID();
+        FacilityContext.setFacilityId(facility);
+        var session = service.provisionVirtualSession(
+                new TelemedicineProvisionRequest(facility, UUID.randomUUID(), "synthetic-clinician", 1000));
+        assertTrue(session.getStatus().length() <= capacity);
+        when(repo.findByIdAndFacilityId(session.getId(), facility)).thenReturn(Optional.of(session));
+        int[] bandwidths = {40, 128, 500, 1200};
+        String[] expected = {"ASYNC_STORE_AND_FORWARD_2G", "ACTIVE_3G_AUDIO_FALLBACK",
+                "ACTIVE_SD_ADAPTIVE_VIDEO", "ACTIVE_HD_WEBRTC_VIDEO"};
+        for (int i = 0; i < bandwidths.length; i++) {
+            var decision = service.evaluateAndAdaptBandwidth(session.getId(),
+                    new NetworkTelemetryUpdate(bandwidths[i], 0.0, 100));
+            assertEquals(expected[i], decision.adaptedTransportMode());
+            assertEquals(expected[i], session.getStatus());
+            assertTrue(session.getStatus().length() <= capacity, "Transport state exceeds mapped column");
+        }
+        verify(repo, times(5)).save(session);
+    }
+
+    @Test
     void provisionsSessionAndDowngradesToAudioOrStoreAndForwardOnLowBandwidth() {
         TelemedicineRepository repo = mock(TelemedicineRepository.class);
         when(repo.save(any())).thenAnswer(i -> i.getArgument(0));

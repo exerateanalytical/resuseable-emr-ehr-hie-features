@@ -97,7 +97,7 @@ public final class HospitalOpsEntities {
         @Column(name = "clinician_id", nullable = false, length = 120) private String clinicianId;
         @Column(name = "signaling_room_token", nullable = false, length = 160) private String signalingRoomToken;
         @Column(name = "low_bandwidth_audio_mode", nullable = false) private boolean lowBandwidthAudioMode = false;
-        @Column(name = "status", nullable = false, length = 24) private String status = "READY";
+        @Column(name = "status", nullable = false, length = 32) private String status = "READY";
         @Column(name = "started_at", nullable = false) private Instant startedAt = Instant.now();
 
         public UUID getId() { return id; }
