@@ -166,4 +166,75 @@ class HospitalOpsServiceTest {
         assertThrows(AccessDeniedException.class, () -> controller.scheduleSurgery(ordinary));
         verifyNoInteractions(surgeryRepo);
     }
+
+    private AnesthesiaPacuLogEntity syntheticPacu(SurgicalScheduleEntity schedule) {
+        AnesthesiaPacuLogEntity log = new AnesthesiaPacuLogEntity();
+        log.setFacilityId(facility);
+        log.setSurgeryId(schedule.getId());
+        log.setAsaClass("ASA_II");
+        log.setInductionAgent("Synthetic agent");
+        log.setAnesthetistId("synthetic.clinician");
+        log.setPacuAldreteScore(7);
+        return log;
+    }
+
+    @Test
+    void legacyPacuRejectsMissingAndForeignFacilityBeforeLookup() {
+        AnesthesiaPacuLogEntity log = syntheticPacu(new SurgicalScheduleEntity());
+        log.setFacilityId(UUID.randomUUID());
+        assertThrows(AccessDeniedException.class, () -> service.recordAnesthesiaAndPacu(log));
+        FacilityContext.clear();
+        assertThrows(AccessDeniedException.class, () -> service.recordAnesthesiaAndPacu(log));
+        verifyNoInteractions(surgeryRepo, pacuRepo);
+    }
+
+    @Test
+    void legacyPacuCannotReferenceForeignOrUnexpectedSchedule() {
+        SurgicalScheduleEntity schedule = new SurgicalScheduleEntity();
+        schedule.setFacilityId(UUID.randomUUID());
+        AnesthesiaPacuLogEntity log = syntheticPacu(schedule);
+        when(surgeryRepo.findByIdAndFacilityId(schedule.getId(), facility)).thenReturn(Optional.empty(), Optional.of(schedule));
+        assertThrows(NoSuchElementException.class, () -> service.recordAnesthesiaAndPacu(log));
+        assertThrows(AccessDeniedException.class, () -> service.recordAnesthesiaAndPacu(log));
+        verify(surgeryRepo, never()).findById(any());
+        verifyNoInteractions(pacuRepo);
+    }
+
+    @Test
+    void legacyPacuRejectsMissingEvidenceAndInvalidScoreWithoutWrite() {
+        SurgicalScheduleEntity schedule = new SurgicalScheduleEntity();
+        schedule.setFacilityId(facility);
+        when(surgeryRepo.findByIdAndFacilityId(schedule.getId(), facility)).thenReturn(Optional.of(schedule));
+        AnesthesiaPacuLogEntity log = syntheticPacu(schedule);
+        log.setPacuAldreteScore(11);
+        assertThrows(IllegalArgumentException.class, () -> service.recordAnesthesiaAndPacu(log));
+        log.setPacuAldreteScore(7);
+        log.setAsaClass(null);
+        assertThrows(IllegalArgumentException.class, () -> service.recordAnesthesiaAndPacu(log));
+        log.setAsaClass("ASA_II");
+        log.setInductionAgent(null);
+        assertThrows(IllegalArgumentException.class, () -> service.recordAnesthesiaAndPacu(log));
+        log.setInductionAgent("Synthetic agent");
+        log.setAnesthetistId(null);
+        assertThrows(IllegalArgumentException.class, () -> service.recordAnesthesiaAndPacu(log));
+        verifyNoInteractions(pacuRepo);
+    }
+
+    @Test
+    void legacyPacuPersistsNewRecordWithinAuthorizedScheduleWithoutInventingEvidence() {
+        SurgicalScheduleEntity schedule = new SurgicalScheduleEntity();
+        schedule.setFacilityId(facility);
+        when(surgeryRepo.findByIdAndFacilityId(schedule.getId(), facility)).thenReturn(Optional.of(schedule));
+        AnesthesiaPacuLogEntity log = syntheticPacu(schedule);
+        AnesthesiaPacuLogEntity saved = service.recordAnesthesiaAndPacu(log);
+        assertNotSame(log, saved);
+        assertNotEquals(log.getId(), saved.getId());
+        assertEquals(facility, saved.getFacilityId());
+        assertEquals(schedule.getId(), saved.getSurgeryId());
+        assertEquals(log.getAsaClass(), saved.getAsaClass());
+        assertEquals(log.getInductionAgent(), saved.getInductionAgent());
+        assertEquals(log.getAnesthetistId(), saved.getAnesthetistId());
+        assertEquals(log.getPacuAldreteScore(), saved.getPacuAldreteScore());
+        verify(pacuRepo).save(saved);
+    }
 }

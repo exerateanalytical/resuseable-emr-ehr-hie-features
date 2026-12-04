@@ -161,10 +161,37 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
     @Transactional
     public AnesthesiaPacuLogEntity recordAnesthesiaAndPacu(AnesthesiaPacuLogEntity log) {
+        UUID facilityId = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId()
+                .orElseThrow(() -> new org.springframework.security.access.AccessDeniedException("Active facility required"));
+        Objects.requireNonNull(log, "PACU log required");
+        if (!facilityId.equals(log.getFacilityId())) {
+            throw new org.springframework.security.access.AccessDeniedException("PACU log outside active facility");
+        }
+        UUID surgeryId = Objects.requireNonNull(log.getSurgeryId(), "Surgical schedule required");
+        SurgicalScheduleEntity schedule = surgeryRepo.findByIdAndFacilityId(surgeryId, facilityId)
+                .orElseThrow(() -> new NoSuchElementException("Surgical schedule not found"));
+        if (!facilityId.equals(schedule.getFacilityId()) || !surgeryId.equals(schedule.getId())) {
+            throw new org.springframework.security.access.AccessDeniedException("Surgical schedule scope mismatch");
+        }
         if (log.getPacuAldreteScore() != null && (log.getPacuAldreteScore() < 0 || log.getPacuAldreteScore() > 10)) {
             throw new IllegalArgumentException("PACU Aldrete score must be between 0 and 10");
         }
-        return anesthesiaRepo.save(log);
+        if (log.getAsaClass() == null || log.getAsaClass().isBlank() || log.getAsaClass().length() > 16
+                || log.getInductionAgent() == null || log.getInductionAgent().isBlank() || log.getInductionAgent().length() > 160
+                || log.getAnesthetistId() == null || log.getAnesthetistId().isBlank() || log.getAnesthetistId().length() > 120) {
+            throw new IllegalArgumentException("Recorded ASA class, induction agent and anesthetist are required");
+        }
+        // Persist a new server-owned record rather than accepting a caller-supplied entity identity.
+        AnesthesiaPacuLogEntity recorded = new AnesthesiaPacuLogEntity();
+        recorded.setFacilityId(facilityId);
+        recorded.setSurgeryId(schedule.getId());
+        recorded.setAsaClass(log.getAsaClass());
+        recorded.setInductionAgent(log.getInductionAgent());
+        recorded.setAirwayManagement(log.getAirwayManagement());
+        recorded.setEstimatedBloodLossMl(log.getEstimatedBloodLossMl());
+        recorded.setPacuAldreteScore(log.getPacuAldreteScore());
+        recorded.setAnesthetistId(log.getAnesthetistId());
+        return anesthesiaRepo.save(recorded);
     }
 
     /** Records vaccine/blood fridge telemetry and triggers alert if outside WHO 2.0C - 8.0C range. */
