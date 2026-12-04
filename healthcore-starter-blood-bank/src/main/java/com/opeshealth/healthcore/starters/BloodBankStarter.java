@@ -210,8 +210,10 @@ public class BloodBankStarter {
         @ClinicalAudit(action = "BLOOD_BANK_COMPATIBLE_CROSSMATCH", resourceType = "BloodComponentUnit")
         public BloodComponentUnitEntity crossmatchAndIssueCompatibleUnit(CrossmatchAndIssueRequest request) {
             Objects.requireNonNull(request, "CrossmatchAndIssueRequest must not be null");
-            BloodComponentUnitEntity unit = bloodUnitRepository.findById(request.unitId())
-                    .orElseThrow(() -> new NoSuchElementException("Blood component unit not found: " + request.unitId()));
+            UUID facilityId = com.opeshealth.healthcore.security.tenant.FacilityContext.requireFacilityId();
+            BloodComponentUnitEntity unit = bloodUnitRepository.findForUpdateByIdAndFacilityId(request.unitId(), facilityId)
+                    .orElseThrow(() -> new org.springframework.security.access.AccessDeniedException(
+                            "Blood component unit is not accessible in this facility"));
 
             if (!"AVAILABLE".equalsIgnoreCase(unit.getStatus()) && !"RESERVED".equalsIgnoreCase(unit.getStatus())) {
                 throw new IllegalStateException("Blood unit " + unit.getIsbtUnitCode()

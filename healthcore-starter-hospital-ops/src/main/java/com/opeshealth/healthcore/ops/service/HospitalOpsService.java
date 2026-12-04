@@ -13,10 +13,16 @@ import com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.*;
 import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import com.opeshealth.healthcore.security.rbac.WorkforceCredentialSpi;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
@@ -31,6 +37,9 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
     public interface BloodUnitRepository extends JpaRepository<BloodComponentUnitEntity, UUID> {
         List<BloodComponentUnitEntity> findByFacilityId(UUID facilityId);
+
+        @Lock(LockModeType.PESSIMISTIC_WRITE)
+        Optional<BloodComponentUnitEntity> findForUpdateByIdAndFacilityId(UUID id, UUID facilityId);
     }
     public interface BloodDonorRepository extends JpaRepository<BloodDonorEntity, UUID> {}
     public interface TransfusionReactionRepository extends JpaRepository<TransfusionReactionEntity, UUID> {}
@@ -117,17 +126,26 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
     @ClinicalAudit(action = "BLOOD_BANK_TRANSFUSE", resourceType = "BloodComponentUnit")
     public BloodComponentUnitEntity verifyAndIssueBloodUnit(
             UUID unitId, UUID patientId, String verifier1, String verifier2) {
-        if (Objects.equals(verifier1, verifier2) || verifier1 == null || verifier2 == null) {
+        if (verifier1 == null || verifier1.isBlank() || verifier2 == null || verifier2.isBlank()
+                || verifier1.trim().equalsIgnoreCase(verifier2.trim())) {
             throw new SecurityException("Blood transfusion requires 2 distinct clinical verifiers at bedside");
         }
-        BloodComponentUnitEntity unit = bloodRepo.findById(unitId)
-                .orElseThrow(() -> new NoSuchElementException("Blood unit not found"));
-        if (unit.getExpiryDate().isBefore(LocalDate.now())) {
-            throw new IllegalStateException("Blood unit expired on " + unit.getExpiryDate());
+        Objects.requireNonNull(patientId, "Recipient patient ID is required");
+        UUID facilityId = FacilityContext.requireFacilityId();
+        BloodComponentUnitEntity unit = bloodRepo.findForUpdateByIdAndFacilityId(unitId, facilityId)
+                .orElseThrow(() -> new AccessDeniedException("Blood unit is not accessible in this facility"));
+        if (!"AVAILABLE".equalsIgnoreCase(unit.getStatus()) && !"RESERVED".equalsIgnoreCase(unit.getStatus())) {
+            throw new IllegalStateException("Blood unit is not available for issue");
+        }
+        if (unit.getExpiryDate() == null || unit.getExpiryDate().isBefore(LocalDate.now())) {
+            throw new IllegalStateException("Blood unit is expired or has no expiry date");
+        }
+        if (unit.getCrossmatchedPatientId() != null && !patientId.equals(unit.getCrossmatchedPatientId())) {
+            throw new IllegalStateException("Blood unit is assigned to another recipient");
         }
         unit.setCrossmatchedPatientId(patientId);
-        unit.setTransfusionVerifier1(verifier1);
-        unit.setTransfusionVerifier2(verifier2);
+        unit.setTransfusionVerifier1(verifier1.trim());
+        unit.setTransfusionVerifier2(verifier2.trim());
         unit.setStatus("ISSUED");
         return bloodRepo.save(unit);
     }
@@ -295,11 +313,12 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
         @PostMapping("/blood/units/{id}/transfuse")
         @PreAuthorize("hasAuthority('PERM_bloodbank:crossmatch') or hasAuthority('PERM_emar:administer')")
-        @Operation(summary = "2-person bedside verify and issue blood component")
+        @Operation(summary = "Retired blood issue endpoint", deprecated = true)
         public BloodComponentUnitEntity issueBlood(
                 @PathVariable UUID id, @RequestParam UUID patientId,
                 @RequestParam String verifier1, @RequestParam String verifier2) {
-            return service.verifyAndIssueBloodUnit(id, patientId, verifier1, verifier2);
+            throw new ResponseStatusException(HttpStatus.GONE,
+                    "Use the blood bank crossmatch-and-issue workflow");
         }
 
         @PostMapping("/blood/reactions")
