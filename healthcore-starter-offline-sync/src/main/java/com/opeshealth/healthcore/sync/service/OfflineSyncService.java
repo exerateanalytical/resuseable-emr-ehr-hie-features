@@ -142,7 +142,7 @@ public class OfflineSyncService {
         Optional<SyncDeltaRecordEntity> findTopByFacilityIdAndEntityTypeAndEntityIdOrderBySyncSeqDesc(
                 UUID facilityId, String entityType, UUID entityId);
 
-        @Query("SELECT COALESCE(MAX(d.syncSeq), 0) FROM SyncDeltaRecordEntity d WHERE d.facilityId = :facilityId")
+        @Query("SELECT COALESCE(MAX(d.syncSeq), 0) FROM #{#entityName} d WHERE d.facilityId = :facilityId")
         long findMaxSyncSeq(@Param("facilityId") UUID facilityId);
     }
 

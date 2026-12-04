@@ -89,7 +89,7 @@ public class HieInteropService {
         Optional<DicomStudyEntity> findFirstByFacilityIdAndStudyInstanceUid(UUID facilityId, String studyInstanceUid);
 
         @Modifying
-        @Query("UPDATE DicomStudyEntity d SET d.patientId = :survivorId WHERE d.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} d SET d.patientId = :survivorId WHERE d.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
 
@@ -100,7 +100,7 @@ public class HieInteropService {
         List<IheDocumentEntity> findByFacilityIdAndPatientIdOrderByIndexedAtDesc(UUID facilityId, UUID patientId);
 
         @Modifying
-        @Query("UPDATE IheDocumentEntity i SET i.patientId = :survivorId WHERE i.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} i SET i.patientId = :survivorId WHERE i.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
 

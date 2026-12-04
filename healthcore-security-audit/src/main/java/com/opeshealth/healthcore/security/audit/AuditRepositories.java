@@ -40,7 +40,7 @@ public interface AuditRepositories {
          * transactions serialize their SHA-256 chain link without forking.
          */
         @Lock(LockModeType.PESSIMISTIC_WRITE)
-        @Query("SELECT h FROM AuditChainHeadEntity h WHERE h.facilityKey = :facilityKey")
+        @Query("SELECT h FROM #{#entityName} h WHERE h.facilityKey = :facilityKey")
         Optional<AuditChainHeadEntity> findByFacilityKeyForUpdate(@Param("facilityKey") String facilityKey);
     }
 

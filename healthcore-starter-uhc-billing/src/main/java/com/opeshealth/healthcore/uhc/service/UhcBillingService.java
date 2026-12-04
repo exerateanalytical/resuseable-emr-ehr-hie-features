@@ -53,7 +53,7 @@ public class UhcBillingService {
     public interface PatientAccountRepository extends JpaRepository<PatientAccountEntity, UUID> {
         Optional<PatientAccountEntity> findByFacilityIdAndPatientId(UUID facilityId, UUID patientId);
         @Modifying
-        @Query("UPDATE PatientAccountEntity a SET a.patientId = :survivorId WHERE a.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} a SET a.patientId = :survivorId WHERE a.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
     public interface LedgerEntryRepository extends JpaRepository<LedgerEntryEntity, UUID> {
@@ -65,12 +65,12 @@ public class UhcBillingService {
         List<CbhiPolicyEntity> findByPatientIdAndActiveTrue(UUID patientId);
         List<CbhiPolicyEntity> findByFacilityIdAndPatientIdAndActiveTrue(UUID facilityId, UUID patientId);
         @Modifying
-        @Query("UPDATE CbhiPolicyEntity p SET p.patientId = :survivorId WHERE p.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} p SET p.patientId = :survivorId WHERE p.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
     public interface InsuranceClaimRepository extends JpaRepository<InsuranceClaimEntity, UUID> {
         @Modifying
-        @Query("UPDATE InsuranceClaimEntity c SET c.patientId = :survivorId WHERE c.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} c SET c.patientId = :survivorId WHERE c.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
     public interface PaymentTransactionRepository extends JpaRepository<PaymentTransactionEntity, UUID> {
@@ -79,7 +79,7 @@ public class UhcBillingService {
     public interface UhcVoucherRepository extends JpaRepository<UhcVoucherEntity, UUID> {
         Optional<UhcVoucherEntity> findByVoucherCode(String voucherCode);
         @Modifying
-        @Query("UPDATE UhcVoucherEntity v SET v.patientId = :survivorId WHERE v.patientId = :sourceId")
+        @Query("UPDATE #{#entityName} v SET v.patientId = :survivorId WHERE v.patientId = :sourceId")
         int relinkPatient(@Param("sourceId") UUID sourceId, @Param("survivorId") UUID survivorId);
     }
 
