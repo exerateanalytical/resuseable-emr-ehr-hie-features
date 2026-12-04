@@ -898,7 +898,17 @@ class HealthCoreDomainSafetyTest {
                 """;
 
         UUID facId = UUID.randomUUID();
-        ResponseEntity<String> created = controller.createFhirPatient(facId, fhirJson);
+        // Direct controller tests bypass the authenticated servlet filter; supply only a synthetic trusted scope.
+        com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        assertEquals(403, controller.createFhirPatient(facId, fhirJson).getStatusCode().value());
+        ResponseEntity<String> created;
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
+        try {
+            assertEquals(403, controller.createFhirPatient(UUID.randomUUID(), fhirJson).getStatusCode().value());
+            created = controller.createFhirPatient(facId, fhirJson);
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
         assertEquals(201, created.getStatusCode().value());
         String body = Objects.requireNonNull(created.getBody());
         assertTrue(body.contains("\"DLA-7788\""));
