@@ -225,7 +225,7 @@ class HealthCoreDomainSafetyTest {
     }
 
     @Test
-    void fellegiSunterMatchesMinorSpellingVariance() {
+    void fellegiSunterRequiresReviewForMinorSpellingVariance() {
         PatientAggregateEntity existing = new PatientAggregateEntity();
         existing.setFamilyName("Nshome");
         existing.setGivenName("Jude");
@@ -234,7 +234,7 @@ class HealthCoreDomainSafetyTest {
         existing.setPrimaryPhone("+237670000001");
 
         double score = FellegiSunterMatcher.score("Nchome", "Jude", LocalDate.of(1990, 5, 14), "male", "+237670000001", existing);
-        assertTrue(score >= 0.88, "Expected AUTO_MATCH score >= 0.88, got " + score);
+        assertEquals("PROBABLE_REVIEW", FellegiSunterMatcher.classify(score));
     }
 
     @Test
@@ -880,7 +880,13 @@ class HealthCoreDomainSafetyTest {
                 """;
 
         UUID facId = UUID.randomUUID();
-        ResponseEntity<String> created = controller.createFhirPatient(facId, fhirJson);
+        ResponseEntity<String> created;
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
+        try {
+            created = controller.createFhirPatient(facId, fhirJson);
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
         assertEquals(201, created.getStatusCode().value());
         String body = Objects.requireNonNull(created.getBody());
         assertTrue(body.contains("\"DLA-7788\""));
@@ -916,7 +922,7 @@ class HealthCoreDomainSafetyTest {
         assertTrue(names.contains("ROLE_ATTENDING_PHYSICIAN"));
         assertTrue(names.contains("ROLE_PHARMACIST"));
         assertTrue(names.contains("PERM_patient:read"));
-        assertTrue(names.contains("PERM_medication:dispense"));
+        assertTrue(names.contains("PERM_rx:dispense"));
         assertTrue(names.contains("SCOPE_openid"));
         assertTrue(names.contains("SCOPE_patient/Patient.rs"));
     }
@@ -2815,11 +2821,17 @@ class HealthCoreDomainSafetyTest {
                 () -> BloodBankStarter.BloodBankHemovigilanceService.validateIsbt128Barcode("12"));
 
         // 2. SurgeryOtStarter: Modified Aldrete PACU discharge scoring gate (>= 9/10 required)
-        List< com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.AnesthesiaPacuLogEntity > pacuStore = new ArrayList<>();
-        HospitalOpsService.AnesthesiaPacuRepository pacuRepo = (HospitalOpsService.AnesthesiaPacuRepository) Proxy.newProxyInstance(
-                HospitalOpsService.AnesthesiaPacuRepository.class.getClassLoader(),
-                new Class<?>[]{HospitalOpsService.AnesthesiaPacuRepository.class},
-                (p, m, a) -> "save".equals(m.getName()) ? a[0] : pacuStore);
+        UUID surgeryFacilityId = UUID.randomUUID();
+        UUID surgeryId = UUID.randomUUID();
+        var pacuLog = new com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.AnesthesiaPacuLogEntity();
+        pacuLog.setFacilityId(surgeryFacilityId);
+        pacuLog.setSurgeryId(surgeryId);
+        pacuLog.setInductionAgent("synthetic");
+        pacuLog.setAnesthetistId("synthetic-anesthetist");
+        var pacuRepo = org.mockito.Mockito.mock(HospitalOpsService.AnesthesiaPacuRepository.class);
+        org.mockito.Mockito.when(pacuRepo.findTopByFacilityIdAndSurgeryIdOrderByRecordedAtDesc(surgeryFacilityId, surgeryId))
+                .thenReturn(Optional.of(pacuLog));
+        org.mockito.Mockito.when(pacuRepo.save(pacuLog)).thenReturn(pacuLog);
         HospitalOpsService.SurgicalScheduleRepository surgRepo = (HospitalOpsService.SurgicalScheduleRepository) Proxy.newProxyInstance(
                 HospitalOpsService.SurgicalScheduleRepository.class.getClassLoader(),
                 new Class<?>[]{HospitalOpsService.SurgicalScheduleRepository.class},
@@ -2827,8 +2839,14 @@ class HealthCoreDomainSafetyTest {
         HospitalOpsService dummyOps = new HospitalOpsService(null, null, null, surgRepo, pacuRepo, null, null, null, null, null, null, null);
         SurgeryOtStarter.SurgicalPerioperativeService surgService =
                 new SurgeryOtStarter.SurgicalPerioperativeService(dummyOps, surgRepo, pacuRepo);
-        SurgeryOtStarter.PacuDischargeDecision aldreteCleared = surgService.evaluateAndRecordPacuAldreteScore(
-                new SurgeryOtStarter.PacuAldreteAssessmentRequest(UUID.randomUUID(), 2, 2, 2, 2, 2, 150, "ASA_II"));
+        SurgeryOtStarter.PacuDischargeDecision aldreteCleared;
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(surgeryFacilityId);
+        try {
+            aldreteCleared = surgService.evaluateAndRecordPacuAldreteScore(
+                    new SurgeryOtStarter.PacuAldreteAssessmentRequest(surgeryId, 2, 2, 2, 2, 2, 150, "ASA_II"));
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
         assertEquals(10, aldreteCleared.totalAldreteScore());
         assertTrue(aldreteCleared.eligibleForWardDischarge());
 
