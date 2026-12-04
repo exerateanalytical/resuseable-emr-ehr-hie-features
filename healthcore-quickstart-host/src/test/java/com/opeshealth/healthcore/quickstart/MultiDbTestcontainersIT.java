@@ -112,7 +112,7 @@ class MultiDbTestcontainersIT {
                     assertTrue(rs.next(), "Expected Liquibase-managed table to exist: " + table);
                 }
             }
-            try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM databasechangelog")) {
+            try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM DATABASECHANGELOG")) {
                 assertTrue(rs.next());
                 int applied = rs.getInt(1);
                 assertTrue(applied >= 38, "Expected at least 38 applied Liquibase changesets, got " + applied);
