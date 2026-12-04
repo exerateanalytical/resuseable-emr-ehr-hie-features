@@ -6,6 +6,8 @@
 package com.opeshealth.healthcore.workflow.journey;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
@@ -133,7 +135,9 @@ public class PatientJourneyOrchestratorService {
     private final OutboxRelayService.OutboxRepository outboxRepo;
     private final WorkflowBillingClearancePolicySpi billingPolicy;
     private final List<NotificationProviderAdapterSpi> notificationAdapters;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    private final ObjectMapper objectMapper = new ObjectMapper()
+            .registerModule(new JavaTimeModule())
+            .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
 
     public PatientJourneyOrchestratorService(
             WorkflowOrchestrationService workflowService,

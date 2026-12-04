@@ -297,15 +297,17 @@ class HealthCoreDataFixtureTest {
         QueueManagementService queueSvc = mock(QueueManagementService.class);
 
         WorkflowInstanceEntity parentWf = mock(WorkflowInstanceEntity.class);
-        when(parentWf.getId()).thenReturn(UUID.randomUUID());
+        UUID parentWorkflowId = UUID.randomUUID();
+        when(parentWf.getId()).thenReturn(parentWorkflowId);
         when(journeySvc.startParentOutpatientJourney(eq(facId), eq(patientId), eq(encounterId), eq(true), eq(false), anyString()))
                 .thenReturn(parentWf);
         when(journeySvc.evaluateTriageAndConsultationClearance(eq(facId), eq(patientId), eq(encounterId),
-                eq(parentWf.getId()), eq(3), eq(false), any(), any(), anyString()))
+                eq(parentWorkflowId), eq(3), eq(false), any(), any(), anyString()))
                 .thenReturn(new BillingClearanceDecision(PaymentClearanceOutcome.INSURANCE_AUTHORIZED, true, false, true, "Pre-authorized"));
 
         DepartmentQueueEntryEntity qEntry = mock(DepartmentQueueEntryEntity.class);
-        when(qEntry.getId()).thenReturn(UUID.randomUUID());
+        UUID queueEntryId = UUID.randomUUID();
+        when(qEntry.getId()).thenReturn(queueEntryId);
         when(queueSvc.enqueue(eq(facId), any(), anyString())).thenReturn(qEntry);
 
         DepartmentOrderRoutingEntity routedOrder = mock(DepartmentOrderRoutingEntity.class);
@@ -322,7 +324,7 @@ class HealthCoreDataFixtureTest {
         assertEquals("patient-journey-queues", summary.consoleKey());
         assertEquals(4, summary.operationsExecuted());
         assertEquals(3, summary.createdIds().size());
-        verify(queueSvc, times(1)).claimTask(eq(facId), eq(qEntry.getId()), eq("dr.iso.ngono"));
+        verify(queueSvc, times(1)).claimTask(eq(facId), eq(queueEntryId), eq("dr.iso.ngono"));
         verify(journeySvc, times(1)).routeSignedOrder(any(), any());
         assertTrue(FacilityContext.getFacilityId().isEmpty());
     }
