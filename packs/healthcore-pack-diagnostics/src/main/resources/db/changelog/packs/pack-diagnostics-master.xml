@@ -21,9 +21,9 @@
     <property name="bool_type" value="BIT" dbms="mssql"/>
     <property name="bool_type" value="TINYINT(1)" dbms="mysql"/>
 
-    <include file="classpath:db/changelog/core/000-persistence-master.xml"/>
-    <include file="classpath:db/changelog/security/001-security-audit.xml"/>
-    <include file="classpath:db/changelog/diagnostics_core/001-diagnostics-core.xml"/>
-    <include file="classpath:db/changelog/diagnostics_core/002-diagnostics-core-workflows.xml"/>
-    <include file="classpath:db/changelog/diagnostics_core/003-diagnostics-accession-uniqueness.xml"/>
+    <include file="db/changelog/core/000-persistence-master.xml"/>
+    <include file="db/changelog/security/001-security-audit.xml"/>
+    <include file="db/changelog/diagnostics_core/001-diagnostics-core.xml"/>
+    <include file="db/changelog/diagnostics_core/002-diagnostics-core-workflows.xml"/>
+    <include file="db/changelog/diagnostics_core/003-diagnostics-accession-uniqueness.xml"/>
 </databaseChangeLog>

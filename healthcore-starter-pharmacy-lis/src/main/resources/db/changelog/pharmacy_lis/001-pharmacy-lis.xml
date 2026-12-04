@@ -85,4 +85,9 @@
             <column name="verified_at" type="${ts_type}"/>
         </createTable>
     </changeSet>
+    <changeSet id="pharmacy-lis-specimen-loinc-panel" author="healthcore">
+        <addColumn tableName="hc_lab_specimens">
+            <column name="loinc_panel_code" type="varchar(64)"/>
+        </addColumn>
+    </changeSet>
 </databaseChangeLog>

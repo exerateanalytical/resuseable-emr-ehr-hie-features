@@ -12,6 +12,7 @@ package com.opeshealth.healthcore.templates.service;
 import com.openhtmltopdf.pdfboxout.PdfRendererBuilder;
 import com.opeshealth.healthcore.persistence.sql.RetryableOnTransientSqlFailure;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import com.opeshealth.healthcore.templates.domain.TemplatesAndOnboardingEntities.*;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -565,23 +566,44 @@ public class TemplatesAndOperationsService implements ApplicationRunner {
         @PreAuthorize("hasAuthority('PERM_audit:export') or hasAuthority('PERM_facility:manage')")
         @Operation(summary = "Stream patient demographics registry as bulk CSV export")
         public ResponseEntity<StreamingResponseBody> exportPatientsCsv() {
+            UUID facilityId = FacilityContext.requireFacilityId();
             StreamingResponseBody stream = outputStream -> {
                 try (Writer writer = new OutputStreamWriter(outputStream, StandardCharsets.UTF_8)) {
-                    writer.write("mrn,family_name,given_name,birth_date,gender\n");
-                    jdbcTemplate.query("SELECT mrn, family_name, given_name, birth_date, gender FROM hc_patients", rs -> {
+                    writer.write("mrn,family_name,given_name,birth_date,gender\r\n");
+                    jdbcTemplate.query("""
+                            SELECT mrn, family_name, given_name, birth_date, gender
+                            FROM hc_patients
+                            WHERE facility_id = ?
+                            ORDER BY mrn, id
+                            """, rs -> {
                         try {
-                            writer.write(rs.getString("mrn") + "," + rs.getString("family_name") + ","
-                                    + rs.getString("given_name") + "," + rs.getDate("birth_date") + ","
-                                    + rs.getString("gender") + "\n");
-                        } catch (Exception ignored) {}
-                    });
+                            writer.write(String.join(",", csvCell(rs.getString("mrn")),
+                                    csvCell(rs.getString("family_name")), csvCell(rs.getString("given_name")),
+                                    csvCell(rs.getString("birth_date")), csvCell(rs.getString("gender"))));
+                            writer.write("\r\n");
+                        } catch (java.io.IOException ex) {
+                            throw new java.io.UncheckedIOException(ex);
+                        }
+                    }, facilityId);
                     writer.flush();
+                } catch (java.io.UncheckedIOException ex) {
+                    throw ex.getCause();
                 }
             };
             return ResponseEntity.ok()
                     .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"healthcore-patients.csv\"")
                     .contentType(MediaType.parseMediaType("text/csv"))
                     .body(stream);
+        }
+
+        private static String csvCell(String value) {
+            if (value == null) return "";
+            String trimmed = value.stripLeading();
+            if ((!trimmed.isEmpty() && "=+-@".indexOf(trimmed.charAt(0)) >= 0)
+                    || value.startsWith("\t") || value.startsWith("\r") || value.startsWith("\n")) {
+                value = "'" + value;
+            }
+            return "\"" + value.replace("\"", "\"\"") + "\"";
         }
 
         @PostMapping("/dr/backups")

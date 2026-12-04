@@ -289,7 +289,7 @@ class AuditRemediationRegressionTest {
         doc.setPatientId(patient.getId());
         doc.setDocumentTypeLoinc("34133-9");
         doc.setTitle("Discharge Summary");
-        doc.setContentHashSha256("abc123");
+        doc.setSha256Hash("abc123");
 
         DicomStudyEntity study = new DicomStudyEntity();
         study.setFacilityId(facId);
@@ -303,7 +303,7 @@ class AuditRemediationRegressionTest {
         DicomStudyRepository dicomRepo = mock(DicomStudyRepository.class);
         when(patientRepo.findByIdAndFacilityId(patient.getId(), facId)).thenReturn(Optional.of(patient));
         when(docRepo.findByFacilityIdAndPatientIdOrderByIndexedAtDesc(facId, patient.getId())).thenReturn(List.of(doc));
-        when(dicomRepo.findByFacilityIdAndPatientId(facId, patient.getId())).thenReturn(List.of(study));
+        when(dicomRepo.findByFacilityIdAndPatientIdOrderByStudyDateDesc(facId, patient.getId())).thenReturn(List.of(study));
 
         HieInteropService service = new HieInteropService(
                 patientRepo, mock(FhirSubscriptionRepository.class), dicomRepo,
@@ -486,8 +486,8 @@ class AuditRemediationRegressionTest {
         ObjectProvider<WorkforceCredentialSpi> credProvider = mock(ObjectProvider.class);
         WorkforceCredentialSpi credSpi = mock(WorkforceCredentialSpi.class);
         when(credProvider.getIfAvailable()).thenReturn(credSpi);
-        when(credSpi.isPractitionerCredentialActive(facId, "NURSE-01")).thenReturn(true);
-        when(credSpi.isPractitionerCredentialActive(facId, "NURSE-EXPIRED")).thenReturn(false);
+        when(credSpi.isPractitionerActive(facId, "NURSE-01")).thenReturn(true);
+        when(credSpi.isPractitionerActive(facId, "NURSE-EXPIRED")).thenReturn(false);
 
         EmrClinicalWorkflowService emr = new EmrClinicalWorkflowService(
                 mock(EmrClinicalWorkflowService.AppointmentRepository.class),
@@ -522,8 +522,8 @@ class AuditRemediationRegressionTest {
 
         when(orderRepo.findByFacilityIdAndPatientIdAndOrderCategoryAndStatus(facId, patientId, "MEDICATION", "ACTIVE"))
                 .thenReturn(List.of());
-        when(vitalsRepo.findTop20ByPatientIdOrderByRecordedAtDesc(patientId)).thenReturn(List.of());
-        when(cdsEngine.evaluateOrderSign(any(), any(), any(), any(), any(), any(), any(), any(), any()))
+        when(vitalsRepo.findByPatientIdOrderByRecordedAtDesc(patientId)).thenReturn(List.of());
+        when(cdsEngine.evaluateOrderSafety(any()))
                 .thenReturn(List.of());
 
         Map<String, Object> blockedResp = emr.placeOrderWithLoadedPatientContext(
@@ -680,7 +680,7 @@ class AuditRemediationRegressionTest {
         policy.setValidFrom(LocalDate.now().minusDays(1));
         policy.setValidUntil(LocalDate.now().plusDays(30));
         policy.setActive(true);
-        when(cbhiRepo.findByPolicyNumber("POL-100")).thenReturn(Optional.of(policy));
+        when(cbhiRepo.findByPolicyNumberAndActiveTrue("POL-100")).thenReturn(Optional.of(policy));
         assertThrows(IllegalStateException.class, () -> billing.issueOfflineEligibilityQr("POL-100"));
 
         // #12: Balanced charge posting + reversal
@@ -727,7 +727,7 @@ class AuditRemediationRegressionTest {
 
         MedicationBatchRepository batchRepo = mock(MedicationBatchRepository.class);
         PharmacyDispenseRepository dispenseRepo = mock(PharmacyDispenseRepository.class);
-        when(batchRepo.findFefoAvailable(eq(facId), eq("RX-ARTEM"), any(LocalDate.class))).thenReturn(List.of(batch));
+        when(batchRepo.findByFacilityIdAndDrugCodeAndQuarantinedFalseAndExpiryDateAfterOrderByExpiryDateAsc(eq(facId), eq("RX-ARTEM"), any(LocalDate.class))).thenReturn(List.of(batch));
         when(batchRepo.decrementStockAtomically(eq(batch.getId()), eq(facId), anyInt())).thenAnswer(inv -> {
             int qty = inv.getArgument(2);
             while (true) {
@@ -756,7 +756,7 @@ class AuditRemediationRegressionTest {
             FacilityContext.setFacilityId(facId);
             start.await();
             try {
-                pharmacy.dispenseFefo(facId, patientId, UUID.randomUUID(), "RX-ARTEM", "RX-ARTEM", 4, "PHARM-1", null);
+                pharmacy.dispenseFefo(facId, patientId, UUID.randomUUID(), "RX-ARTEM", "RX-ARTEM", 4, false, "PHARM-1", null);
                 return true;
             } catch (OptimisticLockingFailureException ex) {
                 return false;
@@ -768,7 +768,7 @@ class AuditRemediationRegressionTest {
             FacilityContext.setFacilityId(facId);
             start.await();
             try {
-                pharmacy.dispenseFefo(facId, patientId, UUID.randomUUID(), "RX-ARTEM", "RX-ARTEM", 4, "PHARM-2", null);
+                pharmacy.dispenseFefo(facId, patientId, UUID.randomUUID(), "RX-ARTEM", "RX-ARTEM", 4, false, "PHARM-2", null);
                 return true;
             } catch (OptimisticLockingFailureException ex) {
                 return false;

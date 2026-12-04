@@ -21,15 +21,15 @@
     <property name="bool_type" value="BIT" dbms="mssql"/>
     <property name="bool_type" value="TINYINT(1)" dbms="mysql"/>
 
-    <include file="classpath:db/changelog/core/000-persistence-master.xml"/>
-    <include file="classpath:db/changelog/security/001-security-audit.xml"/>
-    <include file="classpath:db/changelog/terminology/001-terminology-cdss.xml"/>
-    <include file="classpath:db/changelog/mpi/001-mpi.xml"/>
-    <include file="classpath:db/changelog/mpi/002-mpi-fhir-demographics.xml"/>
-    <include file="classpath:db/changelog/hie/001-hie-interop.xml"/>
-    <include file="classpath:db/changelog/hie/002-hie-ihe-docs.xml"/>
-    <include file="classpath:db/changelog/hie/003-hie-hl7-clinical-tables.xml"/>
-    <include file="classpath:db/changelog/hie/004-hie-mhd-metadata.xml"/>
-    <include file="classpath:db/changelog/integration_ops/001-integration-ops.xml"/>
-    <include file="classpath:db/changelog/api_product/001-api-product.xml"/>
+    <include file="db/changelog/core/000-persistence-master.xml"/>
+    <include file="db/changelog/security/001-security-audit.xml"/>
+    <include file="db/changelog/terminology/001-terminology-cdss.xml"/>
+    <include file="db/changelog/mpi/001-mpi.xml"/>
+    <include file="db/changelog/mpi/002-mpi-fhir-demographics.xml"/>
+    <include file="db/changelog/hie/001-hie-interop.xml"/>
+    <include file="db/changelog/hie/002-hie-ihe-docs.xml"/>
+    <include file="db/changelog/hie/003-hie-hl7-clinical-tables.xml"/>
+    <include file="db/changelog/hie/004-hie-mhd-metadata.xml"/>
+    <include file="db/changelog/integration_ops/001-integration-ops.xml"/>
+    <include file="db/changelog/api_product/001-api-product.xml"/>
 </databaseChangeLog>

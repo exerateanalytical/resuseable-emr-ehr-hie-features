@@ -11,7 +11,7 @@ package com.opeshealth.healthcore.quickstart.web;
 
 import com.opeshealth.healthcore.quickstart.service.BundleService;
 import com.opeshealth.healthcore.quickstart.service.BundleService.BundleExecutionResult;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.headers.Header;
 import io.swagger.v3.oas.annotations.media.Content;
@@ -82,7 +82,7 @@ public class BundleController {
             @RequestBody String fhirBundleJson) {
         UUID scopedFacility = facilityId != null
                 ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+                : (headerFacilityId != null ? headerFacilityId : FacilityContext.getFacilityId().orElse(null));
 
         BundleExecutionResult result = bundleService.processBundleWithSummary(scopedFacility, fhirBundleJson);
         ResponseEntity.BodyBuilder builder = ResponseEntity.ok()

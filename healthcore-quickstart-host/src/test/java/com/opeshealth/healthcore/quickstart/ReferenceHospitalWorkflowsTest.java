@@ -115,10 +115,10 @@ class ReferenceHospitalWorkflowsTest {
         Map<UUID, ScheduledAppointmentEntity> appts = new HashMap<>();
         when(calRepo.save(any())).thenAnswer(inv -> { ResourceCalendarEntity c = inv.getArgument(0); cals.put(c.getId(), c); return c; });
         when(calRepo.findByIdAndFacilityId(any(), eq(facilityId))).thenAnswer(inv -> Optional.ofNullable(cals.get(inv.getArgument(0))));
-        when(apptRepo.findOverlapping(any(), any(), any(), any())).thenReturn(List.of());
+        when(apptRepo.findOverlappingBookings(any(), any(), any(), any(), any())).thenReturn(List.of());
         when(apptRepo.save(any())).thenAnswer(inv -> { ScheduledAppointmentEntity a = inv.getArgument(0); appts.put(a.getId(), a); return a; });
         when(apptRepo.findByIdAndFacilityId(any(), eq(facilityId))).thenAnswer(inv -> Optional.ofNullable(appts.get(inv.getArgument(0))));
-        when(apptRepo.countByFacilityIdAndDepartmentCodeAndScheduledStartBetween(eq(facilityId), anyString(), any(), any())).thenReturn(0L);
+        when(apptRepo.findMaxQueueTokenForDepartmentSince(eq(facilityId), anyString(), any())).thenReturn(0);
 
         SchedulingService scheduling = new SchedulingService(calRepo, typeRepo, apptRepo, waitRepo, auditService);
         ResourceCalendarEntity cal = scheduling.createCalendar(facilityId, new CreateCalendarRequest(
@@ -161,7 +161,6 @@ class ReferenceHospitalWorkflowsTest {
         when(acctRepo.findByFacilityIdAndPatientId(facilityId, patient.getId()))
                 .thenAnswer(inv -> accounts.values().stream().filter(a -> a.getPatientId().equals(patient.getId())).findFirst());
         when(acctRepo.save(any())).thenAnswer(inv -> { PatientAccountEntity a = inv.getArgument(0); accounts.put(a.getId(), a); return a; });
-        when(ledgerRepo.findByAccountIdAndReferenceCode(any(), anyString())).thenReturn(List.of());
         when(ledgerRepo.save(any())).thenAnswer(inv -> { LedgerEntryEntity e = inv.getArgument(0); postedEntries.add(e); return e; });
         when(ledgerRepo.findByAccountIdOrderByPostedAtAsc(any())).thenReturn(postedEntries);
 
@@ -172,7 +171,7 @@ class ReferenceHospitalWorkflowsTest {
 
         billing.postCharge(facilityId, patient.getId(), 15000L, "XAF", "INV-OPD-101", "OPD visit + Amoxicillin");
         UhcBillingService.AccountReconciliationReport report = billing.generateAccountReconciliationReport(facilityId, patient.getId());
-        assertTrue(report.balanced());
+        assertTrue(report.doubleEntryBalanced());
         assertEquals(15000L, report.accountBalanceMinor());
     }
 
@@ -303,7 +302,7 @@ class ReferenceHospitalWorkflowsTest {
         when(uSpecRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
         when(uResRepo.save(any())).thenAnswer(inv -> { ClinicalResultEntity r = inv.getArgument(0); resStore.put(r.getId(), r); return r; });
         when(uResRepo.findByIdAndFacilityId(any(), eq(facilityId))).thenAnswer(inv -> Optional.ofNullable(resStore.get(inv.getArgument(0))));
-        when(uReflexRepo.findByFacilityIdAndTriggerResultCodeAndTriggerAbnormalFlagAndActiveTrue(any(), any(), any())).thenReturn(List.of());
+        when(uReflexRepo.findByFacilityIdAndTriggerResultCodeAndTriggerFlagAndActiveTrue(any(), any(), any())).thenReturn(List.of());
 
         UnifiedOrdersResultsService orders = new UnifiedOrdersResultsService(
                 mock(OrderSetRepository.class), uOrderRepo, uSpecRepo, uResRepo, uReflexRepo, auditService);

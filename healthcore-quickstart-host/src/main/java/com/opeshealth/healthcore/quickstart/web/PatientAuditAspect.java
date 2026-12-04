@@ -550,7 +550,7 @@ public class PatientAuditAspect {
     }
 
     private static String resolveCorrelationId(HttpServletRequest req) {
-        String mdc = MDC.get(CorrelationAndPhiGuard.MDC_CORRELATION_ID);
+        String mdc = MDC.get(CorrelationAndPhiGuard.MDC_KEY);
         if (mdc != null && !mdc.isBlank()) {
             return mdc;
         }

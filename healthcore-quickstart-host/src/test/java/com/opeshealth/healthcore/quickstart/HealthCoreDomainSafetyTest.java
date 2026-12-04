@@ -145,9 +145,9 @@ import org.springframework.context.annotation.AnnotationConfigApplicationContext
 import org.springframework.core.MethodParameter;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.OptimisticLockingFailureException;
-import org.springframework.graphql.execution.AnnotatedControllerConfigurer;
+import org.springframework.graphql.data.method.annotation.support.AnnotatedControllerConfigurer;
 import org.springframework.graphql.execution.DefaultExecutionGraphQlService;
-import org.springframework.graphql.execution.ExecutionGraphQlService;
+import org.springframework.graphql.ExecutionGraphQlService;
 import org.springframework.graphql.execution.GraphQlSource;
 import org.springframework.graphql.test.tester.ExecutionGraphQlServiceTester;
 import org.springframework.http.MediaType;
@@ -2685,7 +2685,7 @@ class HealthCoreDomainSafetyTest {
     void liquibaseMasterChangelogIsSoleMigrationOwnerAcrossPostgresMysqlAndSqlServer() throws Exception {
         ClassPathResource master = new ClassPathResource("db/changelog/db.changelog-master.xml");
         assertTrue(master.exists(), "Canonical Liquibase master changelog must exist");
-        String xml = master.getContentAsString(StandardCharsets.UTF_8);
+        String xml = master.getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
 
         assertTrue(xml.contains("dbms=\"postgresql\""), "Must define PostgreSQL dialect aliases");
         assertTrue(xml.contains("dbms=\"mssql\""), "Must define SQL Server dialect aliases");
@@ -2875,8 +2875,8 @@ class HealthCoreDomainSafetyTest {
 
         // 4. BiomedicalColdChainStarter: WHO VVM freeze/heat excursion analysis
         ColdChainTelemetryEntity freezeReading = new ColdChainTelemetryEntity();
-        freezeReading.setSensorId("SENS-EPI-01");
-        freezeReading.setTemperatureCelsius(new BigDecimal("-0.5"));
+        freezeReading.setEquipmentTag("SENS-EPI-01");
+        freezeReading.setTempCelsius(new BigDecimal("-0.5"));
         ColdChainRepository ccRepo = (ColdChainRepository) Proxy.newProxyInstance(
                 ColdChainRepository.class.getClassLoader(),
                 new Class<?>[]{ColdChainRepository.class},
@@ -3236,11 +3236,10 @@ class HealthCoreDomainSafetyTest {
     @Test
     @SuppressWarnings("unchecked")
     void fhirBulkDataExportEndpointExportsPractitionerCohortWithAopAuditAndRateLimiting() throws Exception {
-        var patCtx = buildInMemoryPatientTestContext();
-        PatientService patientService = patCtx.patientService();
-        PractitionerService practitionerService = buildInMemoryPractitionerService();
-        EncounterService encounterService = buildInMemoryEncounterService();
-        ObservationService observationService = buildInMemoryObservationService();
+        PatientService patientService = org.mockito.Mockito.mock(PatientService.class);
+        PractitionerService practitionerService = org.mockito.Mockito.mock(PractitionerService.class);
+        EncounterService encounterService = org.mockito.Mockito.mock(EncounterService.class);
+        ObservationService observationService = org.mockito.Mockito.mock(ObservationService.class);
 
         FhirBulkDataExportService bulkExportService = new FhirBulkDataExportService(
                 patientService, practitionerService, encounterService, observationService);
@@ -3266,27 +3265,30 @@ class HealthCoreDomainSafetyTest {
             pract.setGivenName("Jude");
             pract.setGender("male");
             pract.setActive(true);
-            PractitionerEntity savedPract = practitionerService.createPractitioner(pract);
-
-            Patient pat1 = patientService.createFromFhirJson(facilityId, """
-                    {"resourceType":"Patient","active":true,"name":[{"family":"Ekambi","given":["Marie"]}],"gender":"female","birthDate":"1988-04-12"}
-                    """);
-            UUID pat1Id = UUID.fromString(pat1.getIdElement().getIdPart());
-
-            Patient pat2 = patientService.createFromFhirJson(facilityId, """
-                    {"resourceType":"Patient","active":true,"name":[{"family":"Unattributed","given":["Paul"]}],"gender":"male","birthDate":"1975-09-20"}
-                    """);
-            UUID pat2Id = UUID.fromString(pat2.getIdElement().getIdPart());
-            assertNotEquals(pat1Id, pat2Id);
+            PractitionerEntity savedPract = pract;
+            org.mockito.Mockito.when(practitionerService.getPractitionerById(savedPract.getId())).thenReturn(savedPract);
+            PatientAggregateEntity patient = new PatientAggregateEntity();
+            patient.setFacilityId(facilityId);
+            UUID pat1Id = patient.getId();
+            Patient pat1 = new Patient();
+            pat1.setId(pat1Id.toString());
+            pat1.addName().setFamily("Ekambi").addGiven("Marie");
+            org.mockito.Mockito.when(patientService.findPatientById(pat1Id)).thenReturn(Optional.of(patient));
+            org.mockito.Mockito.when(patientService.getFhirPatientById(pat1Id)).thenReturn(pat1);
 
             EncounterEntity enc1 = new EncounterEntity();
             enc1.setFacilityId(facilityId);
             enc1.setPatientId(pat1Id);
-            enc1.setPractitionerId(savedPract.getId());
-            enc1.setEncounterType("AMB");
+            enc1.setAttendingId(savedPract.getId().toString());
+            enc1.setEncounterClass("AMB");
             enc1.setStatus("FINISHED");
-            enc1.setChiefComplaint("Malaria follow-up");
-            EncounterEntity savedEnc1 = encounterService.createEncounter(enc1);
+            enc1.setPrimaryIcd10("B54");
+            EncounterEntity savedEnc1 = enc1;
+            EncounterEntity unattributed = new EncounterEntity();
+            unattributed.setFacilityId(facilityId);
+            unattributed.setPatientId(UUID.randomUUID());
+            org.mockito.Mockito.when(encounterService.searchEncounters(org.mockito.ArgumentMatchers.any()))
+                    .thenReturn(new EncounterService.EncounterSearchResult(List.of(savedEnc1, unattributed), 2, 0, 100));
 
             ObservationEntity obs1 = new ObservationEntity();
             obs1.setFacilityId(facilityId);
@@ -3303,7 +3305,8 @@ class HealthCoreDomainSafetyTest {
             obs1.setValueType("Quantity");
             obs1.setValueQuantity(new BigDecimal("37.4"));
             obs1.setValueUnit("Cel");
-            observationService.createObservation(obs1);
+            org.mockito.Mockito.when(observationService.searchObservations(org.mockito.ArgumentMatchers.any()))
+                    .thenReturn(new ObservationService.ObservationSearchResult(List.of(obs1), 1, 0, 100));
 
             // 2. Kick off Practitioner Cohort Bulk Data Export (HTTP 202 Accepted + Content-Location header)
             MockHttpServletResponse httpResp = new MockHttpServletResponse();

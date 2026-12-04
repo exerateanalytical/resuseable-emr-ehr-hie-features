@@ -11,7 +11,7 @@ package com.opeshealth.healthcore.quickstart.web;
 
 import com.opeshealth.healthcore.quickstart.service.PractitionerService;
 import com.opeshealth.healthcore.quickstart.service.PractitionerService.PractitionerSearchCriteria;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import com.opeshealth.healthcore.service.PatientService.StringSearchFilter;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -89,7 +89,7 @@ public class PractitionerController {
             @Parameter(description = "Zero-based result offset") @RequestParam(name = "_offset", defaultValue = "0") int offset) {
         UUID scopedFacility = facilityId != null
                 ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+                : (headerFacilityId != null ? headerFacilityId : FacilityContext.getFacilityId().orElse(null));
 
         PractitionerSearchCriteria criteria = new PractitionerSearchCriteria(
                 id,
@@ -162,7 +162,7 @@ public class PractitionerController {
             @RequestBody String fhirPractitionerJson) {
         UUID scopedFacility = facilityId != null
                 ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+                : (headerFacilityId != null ? headerFacilityId : FacilityContext.getFacilityId().orElse(null));
         Practitioner created = practitionerService.createFromFhirJson(scopedFacility, fhirPractitionerJson);
         String version = created.hasMeta() && created.getMeta().hasVersionId()
                 ? created.getMeta().getVersionId()

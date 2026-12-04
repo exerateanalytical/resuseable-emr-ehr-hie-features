@@ -19,6 +19,10 @@ public final class FhirHumanNameFormatter {
         return name == null ? "" : parts(name.getPrefix());
     }
 
+    public static String suffixes(HumanName name) {
+        return name == null ? "" : parts(name.getSuffix());
+    }
+
     public static String display(HumanName name) {
         if (name == null) return "";
         if (name.hasText() && name.getText() != null && !name.getText().isBlank()) {

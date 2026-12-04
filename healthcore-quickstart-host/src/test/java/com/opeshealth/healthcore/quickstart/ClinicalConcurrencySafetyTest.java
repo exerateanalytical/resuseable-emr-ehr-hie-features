@@ -45,7 +45,7 @@ class ClinicalConcurrencySafetyTest {
         cal.setMaxConcurrentBookings(1);
         cal.setActive(true);
         when(calRepo.findByIdAndFacilityId(cal.getId(), facId)).thenReturn(Optional.of(cal));
-        when(apptRepo.findOverlappingActive(eq(facId), eq(cal.getId()), any(), any()))
+        when(apptRepo.findOverlappingBookings(eq(facId), eq(cal.getId()), any(), any(), any()))
                 .thenAnswer(i -> List.copyOf(booked));
         when(apptRepo.save(any())).thenAnswer(i -> {
             ScheduledAppointmentEntity e = i.getArgument(0);

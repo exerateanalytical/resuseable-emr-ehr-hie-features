@@ -13,7 +13,7 @@ import com.opeshealth.healthcore.quickstart.service.CdsHooksService;
 import com.opeshealth.healthcore.quickstart.service.CdsHooksService.CdsHookResponse;
 import com.opeshealth.healthcore.quickstart.service.ObservationService;
 import com.opeshealth.healthcore.quickstart.service.ObservationService.ObservationSearchCriteria;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.headers.Header;
@@ -105,7 +105,7 @@ public class ObservationController {
             @Parameter(description = "Zero-based result offset") @RequestParam(name = "_offset", defaultValue = "0") int offset) {
         UUID scopedFacility = facilityId != null
                 ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+                : (headerFacilityId != null ? headerFacilityId : FacilityContext.getFacilityId().orElse(null));
         String resolvedPatient = patient != null && !patient.isBlank() ? patient : subject;
 
         ObservationSearchCriteria criteria = new ObservationSearchCriteria(
@@ -183,7 +183,7 @@ public class ObservationController {
             @RequestBody String fhirObservationJson) {
         UUID scopedFacility = facilityId != null
                 ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+                : (headerFacilityId != null ? headerFacilityId : FacilityContext.getFacilityId().orElse(null));
         Observation created = observationService.createFromFhirJson(scopedFacility, fhirObservationJson);
         String version = created.hasMeta() && created.getMeta().hasVersionId()
                 ? created.getMeta().getVersionId()
@@ -233,7 +233,7 @@ public class ObservationController {
                 .contentType(FHIR_JSON)
                 .eTag("W/\"" + version + "\"");
         if (cdsHooksService != null) {
-            CdsHookResponse cds = cdsHooksService.triggerObservationInteraction(updated, FacilityTenantInterceptor.currentFacility());
+            CdsHookResponse cds = cdsHooksService.triggerObservationInteraction(updated, FacilityContext.getFacilityId().orElse(null));
             if (!cds.cards().isEmpty()) {
                 builder.header("X-CDS-Hooks-Alert-Count", Integer.toString(cds.cards().size()));
                 builder.header("X-CDS-Hooks-Max-Indicator", cds.highestIndicator());

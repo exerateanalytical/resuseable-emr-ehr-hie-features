@@ -28,7 +28,7 @@ import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientAggregateEntity;
 import com.opeshealth.healthcore.mpi.service.MpiCommandService;
 import com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientRepository;
 import com.opeshealth.healthcore.mpi.service.MpiCommandService.RegisterPatientCommand;
-import com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.BloodUnitEntity;
+import com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.BloodComponentUnitEntity;
 import com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.SurgicalScheduleEntity;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.BloodUnitRepository;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.SurgicalScheduleRepository;
@@ -367,11 +367,11 @@ public class DemoHospitalDataSeeder implements ApplicationRunner {
                 radiologyService.scheduleImagingExam(new ScheduleExamRequest(
                         p4.getId(), enc2.getId(), "CT", "71260", "CT Chest with Contrast",
                         "THORAX", "Rule out pulmonary embolism in hypertensive inpatient",
-                        "CT_AE_01", "dr.ngono", true, Instant.now().plus(Duration.ofMinutes(30))));
+                        "CT_AE_01", "dr.ngono", true, null));
                 radiologyService.scheduleImagingExam(new ScheduleExamRequest(
                         p1.getId(), enc1.getId(), "CR", "71046", "Chest X-Ray PA & Lateral",
                         "CHEST", "Persistent fever workup",
-                        "CR_AE_01", "dr.ekane", false, Instant.now().plus(Duration.ofHours(1))));
+                        "CR_AE_01", "dr.ekane", false, null));
             }
 
             // 10. Emergency Department Triage & NEWS2 Escalation Board
@@ -385,7 +385,7 @@ public class DemoHospitalDataSeeder implements ApplicationRunner {
 
             // 11. Blood Bank Inventory & Operating Theater Schedule
             if (bloodUnitRepo != null) {
-                BloodUnitEntity unit1 = new BloodUnitEntity();
+                BloodComponentUnitEntity unit1 = new BloodComponentUnitEntity();
                 unit1.setFacilityId(facilityId);
                 unit1.setIsbtUnitCode("W000026001001");
                 unit1.setComponentType("PRBC");
@@ -394,7 +394,7 @@ public class DemoHospitalDataSeeder implements ApplicationRunner {
                 unit1.setStatus("AVAILABLE");
                 bloodUnitRepo.save(unit1);
 
-                BloodUnitEntity unit2 = new BloodUnitEntity();
+                BloodComponentUnitEntity unit2 = new BloodComponentUnitEntity();
                 unit2.setFacilityId(facilityId);
                 unit2.setIsbtUnitCode("W000026001002");
                 unit2.setComponentType("FFP");
@@ -431,7 +431,9 @@ public class DemoHospitalDataSeeder implements ApplicationRunner {
                 var failedMsg = integrationOpsService.enqueueOutbound(new EnqueueMessageRequest(
                         labHl7.getId(), "DLA-HL7-ORM-001", "ORM^O01",
                         "MSH|^~\\&|HIS|DLA|LIS|REF|202611200800||ORM^O01|ORM001|P|2.5.1\r", 1), "dev-seed");
-                integrationOpsService.recordDeliveryFailure(failedMsg.getId(), "Initial MLLP timeout during simulated night cutover");
+                integrationOpsService.recordDeliveryFailure(failedMsg.getId(),
+                        new IntegrationOpsService.RecordFailureRequest(null, "TIMEOUT",
+                                "Initial MLLP timeout during simulated night cutover"), "demo-seeder");
             }
 
             // 13. Revenue Tariffs, Clinical Coding & Insurance Claims

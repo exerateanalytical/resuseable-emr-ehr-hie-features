@@ -21,11 +21,11 @@
     <property name="bool_type" value="BIT" dbms="mssql"/>
     <property name="bool_type" value="TINYINT(1)" dbms="mysql"/>
 
-    <include file="classpath:db/changelog/core/000-persistence-master.xml"/>
-    <include file="classpath:db/changelog/security/001-security-audit.xml"/>
-    <include file="classpath:db/changelog/life_sciences_lims/001-life-sciences-lims.xml"/>
-    <include file="classpath:db/changelog/biobanking/001-biobanking.xml"/>
-    <include file="classpath:db/changelog/genomics_research/001-genomics-research.xml"/>
-    <include file="classpath:db/changelog/clinical_research/001-clinical-research.xml"/>
-    <include file="classpath:db/changelog/clinical_research/002-clinical-research-ip.xml"/>
+    <include file="db/changelog/core/000-persistence-master.xml"/>
+    <include file="db/changelog/security/001-security-audit.xml"/>
+    <include file="db/changelog/life_sciences_lims/001-life-sciences-lims.xml"/>
+    <include file="db/changelog/biobanking/001-biobanking.xml"/>
+    <include file="db/changelog/genomics_research/001-genomics-research.xml"/>
+    <include file="db/changelog/clinical_research/001-clinical-research.xml"/>
+    <include file="db/changelog/clinical_research/002-clinical-research-ip.xml"/>
 </databaseChangeLog>

@@ -262,7 +262,7 @@ public class ExtendedHospitalWorkstationController {
             var obs = emergencyNursingService.recordNews2Observation(new News2RecordingRequest(
                     patientId, null, respiratoryRate, spo2Percent, supplementalO2,
                     systolicBp, heartRate, temperatureC, consciousnessAcvpu, "rn.ward"));
-            return "Recorded NEWS2=" + obs.getNews2TotalScore() + " (" + obs.getClinicalRiskBand() + ").";
+            return "Recorded NEWS2=" + obs.getTotalScore() + " (" + obs.getRiskBand() + ").";
         });
     }
 
@@ -604,7 +604,7 @@ public class ExtendedHospitalWorkstationController {
             var m = analyticsService.recordQualityMeasure(new RecordQualityMeasureRequest(
                     measureCode, measureTitle, reportingPeriod, numeratorCount, denominatorCount,
                     exclusionCount, "hc_emr_encounters+hc_orders", "ui.quality"));
-            return "Recorded quality measure " + m.getMeasureCode() + " (" + m.getPerformanceRatePct() + "%).";
+            return "Recorded quality measure " + m.getMeasureCode() + " (" + m.getComplianceRatePct() + "%).";
         });
     }
 
@@ -619,7 +619,7 @@ public class ExtendedHospitalWorkstationController {
             var exp = analyticsService.requestCohortExport(new RequestCohortExportCommand(
                     cohortName, "{\"scope\":\"facility\"}", exportPurpose, true,
                     minimumCellSuppression, matchedPatientCount, "ui.researcher"));
-            return "Submitted de-identified cohort export request (" + exp.getExportStatus() + ").";
+            return "Submitted de-identified cohort export request (" + exp.getApprovalStatus() + ").";
         });
     }
 
@@ -627,7 +627,7 @@ public class ExtendedHospitalWorkstationController {
     public String approveCohortExport(@PathVariable UUID id, RedirectAttributes redirect) {
         return handlePost("/ui/analytics", redirect, facId -> {
             var exp = analyticsService.approveCohortExport(id, "ui.dpo");
-            return "Approved cohort export '" + exp.getCohortName() + "' (" + exp.getExportStatus() + ").";
+            return "Approved cohort export '" + exp.getCohortName() + "' (" + exp.getApprovalStatus() + ").";
         });
     }
 

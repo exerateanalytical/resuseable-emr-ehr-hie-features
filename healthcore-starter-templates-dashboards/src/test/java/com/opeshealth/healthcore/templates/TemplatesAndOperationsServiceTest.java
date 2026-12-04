@@ -3,9 +3,15 @@ package com.opeshealth.healthcore.templates;
 import com.opeshealth.healthcore.templates.domain.TemplatesAndOnboardingEntities.*;
 import com.opeshealth.healthcore.templates.service.TemplatesAndOperationsService;
 import com.opeshealth.healthcore.templates.service.TemplatesAndOperationsService.*;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowCallbackHandler;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.sql.ResultSet;
 
 import java.util.*;
 
@@ -36,6 +42,34 @@ class TemplatesAndOperationsServiceTest {
         service = new TemplatesAndOperationsService(
                 facilityRepo, templateRepo, responseRepo, backupRepo, edgeDrRepo,
                 mock(JdbcTemplate.class), List.of());
+    }
+
+    @Test
+    void patientExportBindsFacilityBeforeStreamingAndEscapesCsv() throws Exception {
+        UUID facilityId = UUID.randomUUID();
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        ResultSet row = mock(ResultSet.class);
+        when(row.getString("family_name")).thenReturn("Synthetic, \"Patient\"");
+        when(row.getString("given_name")).thenReturn("=formula");
+        doAnswer(call -> {
+            call.getArgument(1, RowCallbackHandler.class).processRow(row);
+            return null;
+        }).when(jdbc).query(contains("WHERE facility_id = ?"), any(RowCallbackHandler.class), eq(facilityId));
+        var controller = new TemplatesAndOpsController(service, templateRepo, responseRepo, jdbc);
+
+        assertThrows(IllegalStateException.class, controller::exportPatientsCsv);
+        FacilityContext.setFacilityId(facilityId);
+        org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody stream;
+        try {
+            stream = controller.exportPatientsCsv().getBody();
+        } finally {
+            FacilityContext.clear();
+        }
+        var bytes = new ByteArrayOutputStream();
+        assertNotNull(stream);
+        stream.writeTo(bytes);
+        assertTrue(bytes.toString(StandardCharsets.UTF_8).contains("\"Synthetic, \"\"Patient\"\"\",\"'=formula\""));
+        verify(jdbc).query(contains("WHERE facility_id = ?"), any(RowCallbackHandler.class), eq(facilityId));
     }
 
     @Test

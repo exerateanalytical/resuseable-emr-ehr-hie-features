@@ -62,7 +62,7 @@ public class PatientService {
     private static final FhirContext FHIR_R4 = FhirContext.forR4();
     private static final String MRN_SYSTEM = "urn:opes:mrn";
     private static final String NATIONAL_ID_SYSTEM = "urn:opes:national-id";
-    private static final UUID DEFAULT_FACILITY_ID = new UUID(0L, 1L);
+    public static final UUID DEFAULT_FACILITY_ID = new UUID(0L, 1L);
     private static final LocalDate MIN_BIRTH_DATE = LocalDate.of(1880, 1, 1);
     private static final Pattern EMAIL_PATTERN = Pattern.compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$");
     private static final Set<String> VALID_FHIR_GENDERS = Set.of("male", "female", "other", "unknown");

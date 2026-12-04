@@ -107,6 +107,7 @@ public final class PharmacyLisEntities {
         @Column(name = "facility_id", nullable = false) private UUID facilityId;
         @Column(name = "patient_id", nullable = false) private UUID patientId;
         @Column(name = "lab_order_id") private UUID labOrderId;
+        @Column(name = "loinc_panel_code", length = 64) private String loincPanelCode;
         @Column(name = "accession_barcode", nullable = false, length = 64) private String accessionBarcode;
         @Column(name = "specimen_type", nullable = false, length = 48) private String specimenType; // BLOOD_EDTA, URINE, SPUTUM, SWAB
         @Column(name = "status", nullable = false, length = 24) private String status = "COLLECTED"; // COLLECTED, RECEIVED, REJECTED, ANALYZED
@@ -120,6 +121,8 @@ public final class PharmacyLisEntities {
         public void setPatientId(UUID patientId) { this.patientId = patientId; }
         public UUID getLabOrderId() { return labOrderId; }
         public void setLabOrderId(UUID labOrderId) { this.labOrderId = labOrderId; }
+        public String getLoincPanelCode() { return loincPanelCode; }
+        public void setLoincPanelCode(String loincPanelCode) { this.loincPanelCode = loincPanelCode; }
         public String getAccessionBarcode() { return accessionBarcode; }
         public void setAccessionBarcode(String accessionBarcode) { this.accessionBarcode = accessionBarcode; }
         public String getSpecimenType() { return specimenType; }
