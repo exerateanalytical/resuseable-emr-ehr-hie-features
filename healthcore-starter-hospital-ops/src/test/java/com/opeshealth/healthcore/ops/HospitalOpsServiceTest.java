@@ -4,6 +4,9 @@ import com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.*;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.*;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.AfterEach;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.junit.jupiter.api.Test;
 
 import java.util.*;
@@ -20,9 +23,15 @@ class HospitalOpsServiceTest {
     private SurgicalScheduleRepository surgeryRepo;
     private AnesthesiaPacuRepository pacuRepo;
     private HospitalOpsService service;
+    private UUID facility;
+
+    @AfterEach
+    void clearScope() { FacilityContext.clear(); }
 
     @BeforeEach
     void setUp() {
+        facility = UUID.randomUUID();
+        FacilityContext.setFacilityId(facility);
         donorRepo = mock(BloodDonorRepository.class);
         unitRepo = mock(BloodUnitRepository.class);
         reactionRepo = mock(TransfusionReactionRepository.class);
@@ -63,13 +72,48 @@ class HospitalOpsServiceTest {
         assertEquals("ISSUED", issued.getStatus());
 
         SurgicalScheduleEntity sched = new SurgicalScheduleEntity();
+        sched.setFacilityId(facility);
         sched.setWhoChecklistCompleted(false);
-        when(surgeryRepo.findById(sched.getId())).thenReturn(Optional.of(sched));
+        when(surgeryRepo.findByIdAndFacilityId(sched.getId(), facility)).thenReturn(Optional.of(sched));
         assertThrows(IllegalStateException.class, () -> service.completeSurgeryWithWhoGate(sched.getId(), "UDI-001"));
 
         verify(surgeryRepo, never()).save(any());
         sched.setWhoChecklistCompleted(true);
         SurgicalScheduleEntity done = service.completeSurgeryWithWhoGate(sched.getId(), "UDI-001");
         assertEquals("COMPLETED", done.getStatus());
+    }
+
+    @Test
+    void legacySurgicalCompletionRejectsMissingFacilityBeforeLookup() {
+        FacilityContext.clear();
+        assertThrows(AccessDeniedException.class,
+                () -> service.completeSurgeryWithWhoGate(UUID.randomUUID(), "UDI-TEST"));
+        verify(surgeryRepo, never()).findById(any());
+        verify(surgeryRepo, never()).findByIdAndFacilityId(any(), any());
+        verify(surgeryRepo, never()).save(any());
+    }
+
+    @Test
+    void legacySurgicalCompletionRejectsForeignScheduleWithoutUnscopedLookup() {
+        UUID id = UUID.randomUUID();
+        when(surgeryRepo.findByIdAndFacilityId(id, facility)).thenReturn(Optional.empty());
+        assertThrows(NoSuchElementException.class,
+                () -> service.completeSurgeryWithWhoGate(id, "UDI-TEST"));
+        verify(surgeryRepo).findByIdAndFacilityId(id, facility);
+        verify(surgeryRepo, never()).findById(any());
+        verify(surgeryRepo, never()).save(any());
+    }
+
+    @Test
+    void legacySurgicalCompletionRejectsUnexpectedRepositoryScopeMismatch() {
+        SurgicalScheduleEntity foreign = new SurgicalScheduleEntity();
+        foreign.setFacilityId(UUID.randomUUID());
+        foreign.setWhoChecklistCompleted(true);
+        when(surgeryRepo.findByIdAndFacilityId(foreign.getId(), facility)).thenReturn(Optional.of(foreign));
+        assertThrows(AccessDeniedException.class,
+                () -> service.completeSurgeryWithWhoGate(foreign.getId(), "UDI-TEST"));
+        assertEquals("SCHEDULED", foreign.getStatus());
+        assertNull(foreign.getImplantUdi());
+        verify(surgeryRepo, never()).save(any());
     }
 }
