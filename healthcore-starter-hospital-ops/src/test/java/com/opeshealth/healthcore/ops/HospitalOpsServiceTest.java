@@ -146,4 +146,24 @@ class HospitalOpsServiceTest {
                 () -> controller.releaseMortuary(forged.getId(), "Synthetic recipient"));
         verifyNoInteractions(crvsRepo);
     }
+
+    @Test
+    void legacyRawSurgicalSchedulingCannotForgeChecklistOrCrossFacility() {
+        SurgeryOtController controller = new SurgeryOtController(service, surgeryRepo);
+        SurgicalScheduleEntity forged = new SurgicalScheduleEntity();
+        forged.setFacilityId(facility);
+        forged.setPatientId(UUID.randomUUID());
+        forged.setWhoChecklistCompleted(true);
+        forged.setStatus("COMPLETED");
+        forged.setImplantUdi("SYNTHETIC-UDI");
+        assertThrows(AccessDeniedException.class, () -> controller.scheduleSurgery(forged));
+        forged.setFacilityId(UUID.randomUUID());
+        assertThrows(AccessDeniedException.class, () -> controller.scheduleSurgery(forged));
+        SurgicalScheduleEntity ordinary = new SurgicalScheduleEntity();
+        ordinary.setFacilityId(facility);
+        assertThrows(AccessDeniedException.class, () -> controller.scheduleSurgery(ordinary));
+        FacilityContext.clear();
+        assertThrows(AccessDeniedException.class, () -> controller.scheduleSurgery(ordinary));
+        verifyNoInteractions(surgeryRepo);
+    }
 }
