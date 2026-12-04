@@ -198,8 +198,14 @@ public class RadiologyRisService {
 
         String status = "FINAL";
         if (req.supersedesReportId() != null) {
-            reportRepo.findByIdAndFacilityId(req.supersedesReportId(), facilityId)
+            RadiologyReportEntity prior = reportRepo.findByIdAndFacilityId(req.supersedesReportId(), facilityId)
                     .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Prior report to amend not found"));
+            if (!Objects.equals(prior.getWorklistItemId(), item.getId())
+                    || !Objects.equals(prior.getPatientId(), item.getPatientId())
+                    || !Objects.equals(prior.getStudyInstanceUid(), item.getStudyInstanceUid())) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT,
+                        "An amendment must reference a report for the same patient, study, and worklist item.");
+            }
             status = "AMENDED";
         }
 

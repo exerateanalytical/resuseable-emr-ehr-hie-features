@@ -261,7 +261,7 @@ public class UnifiedOrdersResultsService {
         if (order.getStatus() == OrderStatus.CANCELLED) {
             throw new IllegalStateException("Cannot enter a result for a cancelled order.");
         }
-        AbnormalFlag flag = req.abnormalFlag() != null ? req.abnormalFlag() : AbnormalFlag.NORMAL;
+        AbnormalFlag flag = req.abnormalFlag() != null ? req.abnormalFlag() : AbnormalFlag.UNKNOWN;
         ClinicalResultEntity result = new ClinicalResultEntity();
         result.setFacilityId(facilityId);
         result.setOrderId(order.getId());

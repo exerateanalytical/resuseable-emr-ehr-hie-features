@@ -62,7 +62,8 @@ public final class OrdersResultsEntities {
         LOW,
         HIGH,
         CRITICAL_LOW,
-        CRITICAL_HIGH
+        CRITICAL_HIGH,
+        UNKNOWN
     }
 
     @Entity
@@ -303,7 +304,7 @@ public final class OrdersResultsEntities {
 
         @Enumerated(EnumType.STRING)
         @Column(name = "abnormal_flag", nullable = false, length = 24)
-        private AbnormalFlag abnormalFlag = AbnormalFlag.NORMAL;
+        private AbnormalFlag abnormalFlag = AbnormalFlag.UNKNOWN;
 
         @Enumerated(EnumType.STRING)
         @Column(name = "status", nullable = false, length = 24)
