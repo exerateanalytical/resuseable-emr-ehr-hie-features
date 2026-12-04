@@ -56,10 +56,14 @@ object ClinicalMobileSafetyRules {
         expectedDose: String,
         scannedWristband: String,
         scannedDrugBarcode: String,
-        doseToAdminister: String
+        doseToAdminister: String,
+        expectedRoute: String? = null,
+        routeToAdminister: String? = null,
+        administrationWindow: LongRange? = null,
+        assessedAtEpochMillis: Long? = null
     ): MobileFiveRightsCheckResult {
         val wb = scannedWristband.trim()
-        if (wb != expectedPatientId && wb != "WB:$expectedPatientId") {
+        if (expectedPatientId.isBlank() || (wb != expectedPatientId && wb != "WB:$expectedPatientId")) {
             return MobileFiveRightsCheckResult(false, "Right Patient FAILED: Wristband does not match selected patient.")
         }
         val expectedCode = expectedDrugCode.trim().uppercase()
@@ -68,14 +72,21 @@ object ClinicalMobileSafetyRules {
             drug == expectedCode ||
                 drug == "RX:$expectedCode" ||
                 drug == "NDC:$expectedCode" ||
-                drug == "GTIN:$expectedCode" ||
-                drug.endsWith(":$expectedCode")
+                drug == "GTIN:$expectedCode"
             )
         if (!drugOk) {
             return MobileFiveRightsCheckResult(false, "Right Medication FAILED: Scanned drug barcode does not match active order.")
         }
         if (doseToAdminister.isBlank() || !doseToAdminister.trim().equals(expectedDose.trim(), ignoreCase = true)) {
             return MobileFiveRightsCheckResult(false, "Right Dose FAILED: Entered dose does not match ordered dose ($expectedDose).")
+        }
+        if (expectedRoute.isNullOrBlank() || routeToAdminister.isNullOrBlank()
+            || !routeToAdminister.trim().equals(expectedRoute.trim(), ignoreCase = true)) {
+            return MobileFiveRightsCheckResult(false, "Right Route FAILED: Confirm the route specified on the active order.")
+        }
+        if (administrationWindow == null || assessedAtEpochMillis == null
+            || assessedAtEpochMillis !in administrationWindow) {
+            return MobileFiveRightsCheckResult(false, "Right Time FAILED: The dose must be in its authorized administration window.")
         }
         return MobileFiveRightsCheckResult(true, null)
     }
@@ -171,23 +182,37 @@ fun VitalsNews2CaptureScreen(
 @Composable
 fun EmarBarcodeVerificationScreen(
     patient: PatientQueueItem?,
-    activeOrderDrugCode: String = "RX-AMOX-500",
-    activeOrderDose: String = "500 mg PO",
+    activeOrderDrugCode: String = "",
+    activeOrderDose: String = "",
+    activeOrderRoute: String? = null,
+    administrationWindow: LongRange? = null,
+    readClock: () -> Long? = { null },
     onRequestBarcodeScan: ((String) -> Unit) -> Unit = {},
     onConfirmAdministeredOffline: (patientId: String, drugCode: String, dose: String) -> Unit
 ) {
-    var wristband by remember(patient?.id) { mutableStateOf("") }
-    var drugBarcode by remember { mutableStateOf("") }
-    var doseText by remember { mutableStateOf(activeOrderDose) }
+    if (activeOrderDrugCode.isBlank() || activeOrderDose.isBlank()
+        || activeOrderRoute.isNullOrBlank() || administrationWindow == null) {
+        Text("An authorized medication order with a dose, route, and administration window is required.")
+        return
+    }
 
-    val check = ClinicalMobileSafetyRules.evaluateFiveRightsBarcode(
-        expectedPatientId = patient?.id ?: "",
+    var wristband by remember(patient?.id, activeOrderDrugCode, administrationWindow) { mutableStateOf("") }
+    var drugBarcode by remember(patient?.id, activeOrderDrugCode, administrationWindow) { mutableStateOf("") }
+    var doseText by remember(patient?.id, activeOrderDose, administrationWindow) { mutableStateOf("") }
+    var routeText by remember(patient?.id, activeOrderRoute, administrationWindow) { mutableStateOf("") }
+    fun currentVerification() = ClinicalMobileSafetyRules.evaluateFiveRightsBarcode(
+        expectedPatientId = patient?.id.orEmpty(),
         expectedDrugCode = activeOrderDrugCode,
         expectedDose = activeOrderDose,
         scannedWristband = wristband,
         scannedDrugBarcode = drugBarcode,
-        doseToAdminister = doseText
+        doseToAdminister = doseText,
+        expectedRoute = activeOrderRoute,
+        routeToAdminister = routeText,
+        administrationWindow = administrationWindow,
+        assessedAtEpochMillis = readClock()
     )
+    val check = currentVerification()
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text("5-Rights Barcode eMAR", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -216,7 +241,14 @@ fun EmarBarcodeVerificationScreen(
         OutlinedTextField(
             value = doseText,
             onValueChange = { doseText = it },
-            label = { Text("Dose & Route") },
+            label = { Text("Dose") },
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        OutlinedTextField(
+            value = routeText,
+            onValueChange = { routeText = it },
+            label = { Text("Route") },
             modifier = Modifier.fillMaxWidth()
         )
 
@@ -225,7 +257,7 @@ fun EmarBarcodeVerificationScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = if (check.allowed) "5-Rights Verified — Safe to Administer"
+                text = if (check.allowed) "Patient, medication, dose, route, and time verified"
                 else check.failureReason ?: "Verification incomplete",
                 modifier = Modifier.padding(12.dp),
                 color = if (check.allowed) Color(0xFF166534) else Color(0xFF991B1B),
@@ -235,7 +267,11 @@ fun EmarBarcodeVerificationScreen(
 
         Button(
             enabled = check.allowed && patient != null,
-            onClick = { patient?.let { onConfirmAdministeredOffline(it.id, activeOrderDrugCode, doseText) } },
+            onClick = {
+                if (patient != null && currentVerification().allowed) {
+                    onConfirmAdministeredOffline(patient.id, activeOrderDrugCode, doseText)
+                }
+            },
             modifier = Modifier.fillMaxWidth().height(50.dp)
         ) {
             Text("Record Medication Administration Offline")
