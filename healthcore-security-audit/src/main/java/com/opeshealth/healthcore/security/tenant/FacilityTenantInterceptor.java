@@ -22,12 +22,11 @@ import java.io.IOException;
 import java.util.UUID;
 
 /**
- * Extracts the active facility tenant UUID from the verified JWT {@code facility_id}
- * claim (or authorized {@code X-Facility-Id} header for super-admins / multi-site HIE)
- * and guarantees cleanup in a {@code finally} block on Virtual Threads.
+ * The facility claim must originate in an authenticated JWT. A request header is
+ * only a matching assertion, never a grant. Delegated facility selection requires
+ * a separately verified membership authorizer and is intentionally not enabled here.
  */
 public class FacilityTenantInterceptor extends OncePerRequestFilter {
-
     public static final String HEADER_FACILITY_ID = "X-Facility-Id";
 
     @Override
@@ -35,11 +34,16 @@ public class FacilityTenantInterceptor extends OncePerRequestFilter {
             HttpServletRequest request,
             HttpServletResponse response,
             FilterChain filterChain) throws ServletException, IOException {
+        FacilityContext.clear();
         try {
-            UUID resolved = resolveFacilityId(request);
-            if (resolved != null) {
-                FacilityContext.setFacilityId(resolved);
+            UUID resolved;
+            try {
+                resolved = resolveFacilityId(request);
+            } catch (IllegalArgumentException ex) {
+                response.sendError(HttpServletResponse.SC_FORBIDDEN, "Invalid or unauthorised facility scope");
+                return;
             }
+            if (resolved != null) FacilityContext.setFacilityId(resolved);
             filterChain.doFilter(request, response);
         } finally {
             FacilityContext.clear();
@@ -47,17 +51,26 @@ public class FacilityTenantInterceptor extends OncePerRequestFilter {
     }
 
     private UUID resolveFacilityId(HttpServletRequest request) {
+        UUID facility = null;
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
-        if (auth != null && auth.getPrincipal() instanceof Jwt jwt) {
-            String claim = jwt.getClaimAsString("facility_id");
-            if (claim != null && !claim.isBlank()) {
-                return UUID.fromString(claim);
+        if (auth != null && auth.isAuthenticated() && auth.getPrincipal() instanceof Jwt jwt) {
+            Object claim = jwt.getClaims().get("facility_id");
+            if (claim != null) {
+                if (!(claim instanceof String value)) throw new IllegalArgumentException("Invalid facility claim");
+                facility = parseUuid(value);
             }
         }
         String header = request.getHeader(HEADER_FACILITY_ID);
-        if (header != null && !header.isBlank()) {
-            return UUID.fromString(header.trim());
+        if (header != null && (facility == null || !facility.equals(parseUuid(header)))) {
+            throw new IllegalArgumentException("Header is not authorised");
         }
-        return null;
+        return facility;
+    }
+
+    private static UUID parseUuid(String value) {
+        if (value == null || !value.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")) {
+            throw new IllegalArgumentException("Invalid facility UUID");
+        }
+        return UUID.fromString(value);
     }
 }
