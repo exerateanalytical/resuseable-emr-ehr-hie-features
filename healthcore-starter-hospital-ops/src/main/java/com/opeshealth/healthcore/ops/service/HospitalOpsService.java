@@ -141,11 +141,16 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
         return saved;
     }
 
-    /** Gates Operating Theater incision on completed WHO Surgical Safety Checklist. */
+    /** Gates legacy surgical completion on the recorded checklist within the active facility. */
     @Transactional
     public SurgicalScheduleEntity completeSurgeryWithWhoGate(UUID surgeryId, String implantUdi) {
-        SurgicalScheduleEntity op = surgeryRepo.findById(surgeryId)
+        UUID facilityId = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId()
+                .orElseThrow(() -> new org.springframework.security.access.AccessDeniedException("Active facility required"));
+        SurgicalScheduleEntity op = surgeryRepo.findByIdAndFacilityId(surgeryId, facilityId)
                 .orElseThrow(() -> new NoSuchElementException("Surgical schedule not found"));
+        if (!facilityId.equals(op.getFacilityId())) {
+            throw new org.springframework.security.access.AccessDeniedException("Surgical schedule outside active facility");
+        }
         if (!op.isWhoChecklistCompleted()) {
             throw new IllegalStateException("WHO Surgical Safety Checklist (Sign-In/Time-Out/Sign-Out) must be completed");
         }
