@@ -24,6 +24,7 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
@@ -54,13 +55,14 @@ public class WorkflowOrchestrationService {
     }
 
     public interface WorkflowInstanceRepository extends JpaRepository<WorkflowInstanceEntity, UUID> {
+        Optional<WorkflowInstanceEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
         List<WorkflowInstanceEntity> findByFacilityIdAndStatusOrderBySlaDeadlineAtAsc(UUID facilityId, String status);
         List<WorkflowInstanceEntity> findByFacilityIdAndSubjectPatientIdOrderByStartedAtDesc(UUID facilityId, UUID patientId);
         List<WorkflowInstanceEntity> findByStatusAndCompletedAtIsNullAndSlaDeadlineAtBefore(String status, Instant cutoff);
     }
 
     public interface WorkflowStepLogRepository extends JpaRepository<WorkflowStepLogEntity, UUID> {
-        List<WorkflowStepLogEntity> findByInstanceIdOrderByTransitionedAtAsc(UUID instanceId);
+        List<WorkflowStepLogEntity> findByFacilityIdAndInstanceIdOrderByTransitionedAtAsc(UUID facilityId, UUID instanceId);
     }
 
     private final WorkflowDefinitionRepository definitionRepo;
@@ -212,8 +214,7 @@ public class WorkflowOrchestrationService {
             String actorRole,
             String notes,
             Map<String, Object> metadata) {
-        WorkflowInstanceEntity inst = instanceRepo.findById(instanceId)
-                .orElseThrow(() -> new NoSuchElementException("Workflow instance not found: " + instanceId));
+        WorkflowInstanceEntity inst = requireScopedInstance(instanceId);
 
         if ("COMPLETED".equals(inst.getStatus()) || "CANCELLED".equals(inst.getStatus())) {
             throw new IllegalStateException("Workflow instance is already finalized with status " + inst.getStatus());
@@ -288,7 +289,29 @@ public class WorkflowOrchestrationService {
     }
 
     public List<WorkflowStepLogEntity> getAuditTimeline(UUID instanceId) {
-        return stepLogRepo.findByInstanceIdOrderByTransitionedAtAsc(instanceId);
+        WorkflowInstanceEntity inst = requireScopedInstance(instanceId);
+        List<WorkflowStepLogEntity> logs = stepLogRepo
+                .findByFacilityIdAndInstanceIdOrderByTransitionedAtAsc(inst.getFacilityId(), inst.getId());
+        for (WorkflowStepLogEntity log : logs) {
+            if (log == null || !inst.getFacilityId().equals(log.getFacilityId())
+                    || !inst.getId().equals(log.getInstanceId())) {
+                throw new AccessDeniedException("Workflow timeline unavailable in active facility");
+            }
+        }
+        return logs;
+    }
+
+    private WorkflowInstanceEntity requireScopedInstance(UUID instanceId) {
+        UUID facilityId = FacilityContext.requireFacilityId();
+        if (instanceId == null || facilityId == null) {
+            throw new AccessDeniedException("Workflow instance unavailable in active facility");
+        }
+        WorkflowInstanceEntity inst = instanceRepo.findByIdAndFacilityId(instanceId, facilityId)
+                .orElseThrow(() -> new AccessDeniedException("Workflow instance unavailable in active facility"));
+        if (!facilityId.equals(inst.getFacilityId()) || !instanceId.equals(inst.getId())) {
+            throw new AccessDeniedException("Workflow instance unavailable in active facility");
+        }
+        return inst;
     }
 
     public List<WorkflowInstanceEntity> listActiveByFacility(UUID facilityId) {

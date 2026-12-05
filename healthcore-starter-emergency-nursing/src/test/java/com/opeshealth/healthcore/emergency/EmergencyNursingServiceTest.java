@@ -18,6 +18,10 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import java.util.List;
 
 import java.util.Optional;
 import java.util.UUID;
@@ -46,11 +50,14 @@ class EmergencyNursingServiceTest {
         service = new EmergencyNursingService(edRepo, assignRepo, news2Repo, dischargeRepo, auditService);
         facilityId = UUID.randomUUID();
         FacilityContext.setFacilityId(facilityId);
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("synthetic-authenticated-subject", null, List.of()));
     }
 
     @AfterEach
     void tearDown() {
         FacilityContext.clear();
+        SecurityContextHolder.clearContext();
     }
 
     @Test
@@ -98,5 +105,55 @@ class EmergencyNursingServiceTest {
         DischargeReadinessEntity complete = service.updateDischargeReadiness(new DischargeReadinessRequest(
                 patientId, encounterId, true, true, true, true, true, "rn-ward-2"));
         assertTrue(complete.isReadyForDischarge());
+        verify(auditService).recordEvent(facilityId.toString(), "synthetic-authenticated-subject", null,
+                "DISCHARGE_READINESS_UPDATED", "EmergencyNursing", encounterId.toString(), patientId,
+                "PENDING_COMMIT", "ready=true", "internal");
+    }
+
+    @Test
+    void deniesUnauthenticatedMutationBeforeRepositoryAccess() {
+        SecurityContextHolder.clearContext();
+        assertThrows(AccessDeniedException.class, () ->
+                service.recordEdDisposition(UUID.randomUUID(), new EdDispositionRequest("ADMITTED", "synthetic-clinician")));
+        verifyNoInteractions(edRepo, assignRepo, news2Repo, dischargeRepo, auditService);
+    }
+
+    @Test
+    void rejectsForeignAndMismatchedVisitsBeforeMutation() {
+        EmergencyVisitEntity visit = new EmergencyVisitEntity();
+        visit.setFacilityId(UUID.randomUUID());
+        visit.setPatientId(UUID.randomUUID());
+        when(edRepo.findByIdAndFacilityId(visit.getId(), facilityId)).thenReturn(Optional.of(visit));
+        assertThrows(AccessDeniedException.class, () ->
+                service.recordEdDisposition(visit.getId(), new EdDispositionRequest("ADMITTED", "synthetic-clinician")));
+        visit.setFacilityId(facilityId);
+        UUID differentId = UUID.randomUUID();
+        when(edRepo.findByIdAndFacilityId(differentId, facilityId)).thenReturn(Optional.of(visit));
+        assertThrows(AccessDeniedException.class, () ->
+                service.recordEdDisposition(differentId, new EdDispositionRequest("ADMITTED", "synthetic-clinician")));
+        assertEquals("TRIAGED", visit.getVisitStatus());
+        assertNull(visit.getDispositionAt());
+        verify(edRepo, never()).save(any());
+        verifyNoInteractions(auditService);
+    }
+
+    @Test
+    void rejectsDischargeReadinessForDifferentPatientOrFacility() {
+        UUID patient = UUID.randomUUID();
+        UUID encounter = UUID.randomUUID();
+        DischargeReadinessEntity existing = new DischargeReadinessEntity();
+        existing.setFacilityId(facilityId);
+        existing.setEncounterId(encounter);
+        existing.setPatientId(UUID.randomUUID());
+        when(dischargeRepo.findByFacilityIdAndEncounterId(facilityId, encounter)).thenReturn(Optional.of(existing));
+        DischargeReadinessRequest req = new DischargeReadinessRequest(
+                patient, encounter, true, true, true, true, true, "synthetic-nurse");
+        assertThrows(AccessDeniedException.class, () -> service.updateDischargeReadiness(req));
+        existing.setPatientId(patient);
+        existing.setFacilityId(UUID.randomUUID());
+        assertThrows(AccessDeniedException.class, () -> service.updateDischargeReadiness(req));
+        assertFalse(existing.isReadyForDischarge());
+        verify(dischargeRepo, never()).save(any());
+        verifyNoInteractions(auditService);
     }
 }

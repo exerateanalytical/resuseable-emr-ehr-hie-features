@@ -6,6 +6,8 @@
 package com.opeshealth.healthcore.workflow.journey;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.module.SimpleModule;
+import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
@@ -133,7 +135,10 @@ public class PatientJourneyOrchestratorService {
     private final OutboxRelayService.OutboxRepository outboxRepo;
     private final WorkflowBillingClearancePolicySpi billingPolicy;
     private final List<NotificationProviderAdapterSpi> notificationAdapters;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    // The canonical event timestamp is an ISO-8601 UTC string, not an epoch number.
+    // Register only the required Instant serializer; preserve fail-closed handling of unsupported payloads.
+    private final ObjectMapper objectMapper = new ObjectMapper().registerModule(
+            new SimpleModule().addSerializer(Instant.class, ToStringSerializer.instance));
 
     public PatientJourneyOrchestratorService(
             WorkflowOrchestrationService workflowService,

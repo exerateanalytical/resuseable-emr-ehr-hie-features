@@ -18,6 +18,9 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
@@ -118,9 +121,19 @@ public class EmergencyNursingService {
                 .orElseThrow(() -> new AccessDeniedException("Missing authenticated facility context."));
     }
 
+    private String requireAuditActor() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken
+                || auth.getName() == null || auth.getName().isBlank() || auth.getName().length() > 120) {
+            throw new AccessDeniedException("Authenticated audit actor required for emergency nursing mutation.");
+        }
+        return auth.getName();
+    }
+
     @Transactional
     public EmergencyVisitEntity registerEdTriage(EdArrivalTriageRequest req) {
         UUID facilityId = requireFacilityId();
+        String auditActor = requireAuditActor();
         if (req == null || req.patientId() == null || req.chiefComplaint() == null || req.chiefComplaint().isBlank()) {
             throw new IllegalArgumentException("patientId and chiefComplaint are required for ED triage.");
         }
@@ -144,7 +157,7 @@ public class EmergencyNursingService {
         visit.setVisitStatus(req.esiLevel() <= 2 ? "RESUSCITATION_PRIORITY" : "TRIAGED");
 
         EmergencyVisitEntity saved = edVisitRepo.save(visit);
-        audit(facilityId, req.patientId(), req.triageNurseId(), "ED_TRIAGE_REGISTERED",
+        audit(facilityId, req.patientId(), auditActor, "ED_TRIAGE_REGISTERED",
                 saved.getId().toString(), "esi=" + req.esiLevel() + " status=" + saved.getVisitStatus());
         return saved;
     }
@@ -152,8 +165,15 @@ public class EmergencyNursingService {
     @Transactional
     public EmergencyVisitEntity recordEdDisposition(UUID visitId, EdDispositionRequest req) {
         UUID facilityId = requireFacilityId();
+        String auditActor = requireAuditActor();
+        if (visitId == null || req == null) {
+            throw new IllegalArgumentException("Visit identifier and disposition are required.");
+        }
         EmergencyVisitEntity visit = edVisitRepo.findByIdAndFacilityId(visitId, facilityId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "ED visit not found"));
+        if (!visitId.equals(visit.getId()) || !facilityId.equals(visit.getFacilityId()) || visit.getPatientId() == null) {
+            throw new AccessDeniedException("Unexpected ED visit identity or ownership.");
+        }
         String disp = req.disposition() == null ? "" : req.disposition().trim().toUpperCase(Locale.ROOT);
         if (!Set.of("ADMITTED", "DISCHARGED", "TRANSFERRED", "LWBS", "EXPIRED").contains(disp)) {
             throw new IllegalArgumentException("Invalid ED disposition: " + req.disposition());
@@ -163,7 +183,7 @@ public class EmergencyNursingService {
         visit.setVisitStatus("DISPOSITIONED");
         visit.setDispositionAt(Instant.now());
         EmergencyVisitEntity saved = edVisitRepo.save(visit);
-        audit(facilityId, saved.getPatientId(), req.attendingClinicianId(), "ED_DISPOSITION_" + disp,
+        audit(facilityId, saved.getPatientId(), auditActor, "ED_DISPOSITION_" + disp,
                 saved.getId().toString(), "esi=" + saved.getEsiLevel());
         return saved;
     }
@@ -177,6 +197,7 @@ public class EmergencyNursingService {
     @Transactional
     public NursingAssignmentEntity assignNurseToPatient(NurseAssignmentRequest req) {
         UUID facilityId = requireFacilityId();
+        String auditActor = requireAuditActor();
         if (req == null || req.patientId() == null || req.nurseId() == null || req.nurseId().isBlank()
                 || req.wardCode() == null || req.wardCode().isBlank() || req.bedCode() == null || req.bedCode().isBlank()) {
             throw new IllegalArgumentException("wardCode, bedCode, patientId, and nurseId are required.");
@@ -197,7 +218,7 @@ public class EmergencyNursingService {
         entity.setShiftCode(req.shiftCode() != null && !req.shiftCode().isBlank() ? req.shiftCode().trim() : "DAY");
         entity.setActiveFlag(true);
         NursingAssignmentEntity saved = assignmentRepo.save(entity);
-        audit(facilityId, req.patientId(), req.nurseId(), "NURSING_ASSIGNMENT_CREATED",
+        audit(facilityId, req.patientId(), auditActor, "NURSING_ASSIGNMENT_CREATED",
                 saved.getId().toString(), "ward=" + saved.getWardCode() + " bed=" + saved.getBedCode());
         return saved;
     }
@@ -209,6 +230,7 @@ public class EmergencyNursingService {
     @Transactional
     public News2ObservationEntity recordNews2Observation(News2RecordingRequest req) {
         UUID facilityId = requireFacilityId();
+        String auditActor = requireAuditActor();
         if (req == null || req.patientId() == null || req.recordedBy() == null || req.recordedBy().isBlank()) {
             throw new IllegalArgumentException("patientId and recordedBy are required for NEWS2 recording.");
         }
@@ -261,7 +283,7 @@ public class EmergencyNursingService {
         entity.setRecordedBy(req.recordedBy().trim());
 
         News2ObservationEntity saved = news2Repo.save(entity);
-        audit(facilityId, req.patientId(), req.recordedBy(),
+        audit(facilityId, req.patientId(), auditActor,
                 escalate ? "NEWS2_ESCALATION_TRIGGERED" : "NEWS2_RECORDED",
                 saved.getId().toString(), "score=" + total + " riskBand=" + riskBand);
         return saved;
@@ -270,12 +292,20 @@ public class EmergencyNursingService {
     @Transactional
     public DischargeReadinessEntity updateDischargeReadiness(DischargeReadinessRequest req) {
         UUID facilityId = requireFacilityId();
+        String auditActor = requireAuditActor();
         if (req == null || req.patientId() == null || req.encounterId() == null
                 || req.updatedBy() == null || req.updatedBy().isBlank()) {
             throw new IllegalArgumentException("patientId, encounterId, and updatedBy are required.");
         }
         DischargeReadinessEntity entity = dischargeRepo.findByFacilityIdAndEncounterId(facilityId, req.encounterId())
-                .orElseGet(DischargeReadinessEntity::new);
+                .map(existing -> {
+                    if (!facilityId.equals(existing.getFacilityId())
+                            || !req.encounterId().equals(existing.getEncounterId())
+                            || !req.patientId().equals(existing.getPatientId())) {
+                        throw new AccessDeniedException("Unexpected discharge readiness ownership.");
+                    }
+                    return existing;
+                }).orElseGet(DischargeReadinessEntity::new);
         entity.setFacilityId(facilityId);
         entity.setPatientId(req.patientId());
         entity.setEncounterId(req.encounterId());
@@ -294,7 +324,7 @@ public class EmergencyNursingService {
         entity.setUpdatedAt(Instant.now());
 
         DischargeReadinessEntity saved = dischargeRepo.save(entity);
-        audit(facilityId, req.patientId(), req.updatedBy(), "DISCHARGE_READINESS_UPDATED",
+        audit(facilityId, req.patientId(), auditActor, "DISCHARGE_READINESS_UPDATED",
                 req.encounterId().toString(), "ready=" + ready);
         return saved;
     }
@@ -342,8 +372,9 @@ public class EmergencyNursingService {
 
     private void audit(UUID facilityId, UUID patientId, String actor, String action, String resourceId, String detail) {
         if (auditService != null) {
-            auditService.record(facilityId, patientId, actor != null ? actor : "NURSING_SYSTEM", action,
-                    "EmergencyNursing", resourceId, "SUCCESS", detail);
+            // Audit persists independently; the clinical transaction may still roll back.
+            auditService.recordEvent(facilityId.toString(), actor, null, action,
+                    "EmergencyNursing", resourceId, patientId, "PENDING_COMMIT", detail, "internal");
         }
     }
 

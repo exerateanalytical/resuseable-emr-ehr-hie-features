@@ -109,6 +109,27 @@ public final class HieEntities {
         @Lob @Column(name = "content_url_or_base64", nullable = false) private String contentUrlOrBase64;
         @Column(name = "indexed_at", nullable = false) private Instant indexedAt = Instant.now();
 
+        // Nullable for legacy records: never backfill unsupported provenance or integrity claims.
+        @Column(name = "mhd_class_code", length = 128) private String mhdClassCode;
+        @Column(name = "mhd_format_code", length = 256) private String mhdFormatCode;
+        @Column(name = "mhd_repository_unique_id", length = 256) private String mhdRepositoryUniqueId;
+        @Column(name = "mhd_sha256_hash", length = 64) private String sha256Hash;
+
+        public void recordMhdMetadata(String classCode, String formatCode, String repositoryUniqueId, String digest) {
+            this.mhdClassCode = classCode;
+            this.mhdFormatCode = formatCode;
+            this.mhdRepositoryUniqueId = repositoryUniqueId;
+            this.sha256Hash = digest;
+        }
+        @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+        public String getMhdClassCode() { return mhdClassCode; }
+        @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+        public String getMhdFormatCode() { return mhdFormatCode; }
+        @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+        public String getMhdRepositoryUniqueId() { return mhdRepositoryUniqueId; }
+        @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.READ_ONLY)
+        public String getSha256Hash() { return sha256Hash; }
+
         public UUID getId() { return id; }
         public UUID getFacilityId() { return facilityId; }
         public void setFacilityId(UUID facilityId) { this.facilityId = facilityId; }

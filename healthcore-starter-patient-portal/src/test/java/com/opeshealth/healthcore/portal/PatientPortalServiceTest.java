@@ -52,7 +52,8 @@ class PatientPortalServiceTest {
         UUID patientId = UUID.randomUUID();
         PatientPortalAccountEntity acct = service.enrollAccount(facId, new EnrollPortalAccountRequest(
                 patientId, "sub-patient-1", "en", "p@example.org", "+237600000001"));
-        when(accountRepo.findByFacilityIdAndPatientId(facId, patientId)).thenReturn(Optional.of(acct));
+        when(accountRepo.findByFacilityIdAndIdentitySubjectAndActiveTrue(facId, "sub-patient-1"))
+                .thenReturn(Optional.of(acct));
         when(proxyRepo.findByFacilityIdAndPatientIdAndProxySubjectAndRevokedFalse(eq(facId), eq(patientId), any()))
                 .thenReturn(List.of());
 
@@ -61,10 +62,14 @@ class PatientPortalServiceTest {
 
         // Only FINAL / AMENDED results returned; PRELIMINARY hidden
         ClinicalResultEntity prelim = new ClinicalResultEntity();
+        prelim.setFacilityId(facId);
+        prelim.setPatientId(patientId);
         prelim.setStatus(ResultStatus.PRELIMINARY);
         prelim.setResultCode("2823-3");
         prelim.setResultDisplay("Potassium");
         ClinicalResultEntity fin = new ClinicalResultEntity();
+        fin.setFacilityId(facId);
+        fin.setPatientId(patientId);
         fin.setStatus(ResultStatus.FINAL);
         fin.setResultCode("2345-7");
         fin.setResultDisplay("Glucose");
@@ -79,7 +84,102 @@ class PatientPortalServiceTest {
         // Scoped proxy grant succeeds for patient
         PatientProxyGrantEntity grant = service.grantProxyAccess(facId, "sub-patient-1", false,
                 new GrantProxyRequest(patientId, "sub-parent", "MOTHER",
-                        Set.of(PortalScope.VIEW_RESULTS), Instant.now().plus(30, ChronoUnit.DAYS)));
+                        Set.of(PortalScope.RESULTS), Instant.now().plus(30, ChronoUnit.DAYS)));
         assertFalse(grant.isRevoked());
+        assertEquals("RESULTS", grant.getAllowedScopesCsv());
+        when(proxyRepo.findByFacilityIdAndPatientIdAndProxySubjectAndRevokedFalse(facId, patientId, "sub-parent"))
+                .thenReturn(List.of(grant));
+        assertEquals("PROXY", service.assertPortalAccess(facId, "sub-parent", patientId, PortalScope.RESULTS));
+        assertThrows(AccessDeniedException.class,
+                () -> service.assertPortalAccess(facId, "sub-parent", patientId, PortalScope.CONSENT));
+    }
+
+    @Test
+    void rejectsMismatchedOrInactiveSelfAccount() {
+        UUID facility = UUID.randomUUID();
+        UUID patient = UUID.randomUUID();
+        PatientPortalAccountEntity row = new PatientPortalAccountEntity();
+        row.setPatientId(patient);
+        row.setIdentitySubject("subject");
+        row.setFacilityId(UUID.randomUUID());
+        when(accountRepo.findByFacilityIdAndIdentitySubjectAndActiveTrue(facility, "subject"))
+                .thenReturn(Optional.of(row));
+        assertThrows(AccessDeniedException.class,
+                () -> service.getReleasedResults(facility, "subject", patient));
+        row.setFacilityId(facility);
+        row.setIdentitySubject("other");
+        assertThrows(AccessDeniedException.class,
+                () -> service.getReleasedResults(facility, "subject", patient));
+        row.setIdentitySubject("subject");
+        row.setActive(false);
+        assertThrows(AccessDeniedException.class,
+                () -> service.getReleasedResults(facility, "subject", patient));
+        verifyNoInteractions(ordersResultsService);
+        verifyNoInteractions(proxyRepo);
+    }
+
+    @Test
+    void rejectsForeignRevokedExpiredAndMalformedProxyGrants() {
+        UUID facility = UUID.randomUUID();
+        UUID patient = UUID.randomUUID();
+        PatientProxyGrantEntity grant = new PatientProxyGrantEntity();
+        grant.setFacilityId(facility);
+        grant.setPatientId(patient);
+        grant.setProxySubject("proxy");
+        grant.setAllowedScopesCsv("RESULTS");
+        grant.setExpiresAt(Instant.now().plus(1, ChronoUnit.DAYS));
+        when(proxyRepo.findByFacilityIdAndPatientIdAndProxySubjectAndRevokedFalse(facility, patient, "proxy"))
+                .thenReturn(List.of(grant));
+        assertEquals("PROXY", service.assertPortalAccess(facility, "proxy", patient, PortalScope.RESULTS));
+        grant.setFacilityId(UUID.randomUUID());
+        assertThrows(AccessDeniedException.class,
+                () -> service.getReleasedResults(facility, "proxy", patient));
+        grant.setFacilityId(facility);
+        grant.setPatientId(UUID.randomUUID());
+        assertThrows(AccessDeniedException.class,
+                () -> service.getReleasedResults(facility, "proxy", patient));
+        grant.setPatientId(patient);
+        grant.setProxySubject("other");
+        assertThrows(AccessDeniedException.class,
+                () -> service.getReleasedResults(facility, "proxy", patient));
+        grant.setProxySubject("proxy");
+        grant.setRevoked(true);
+        assertThrows(AccessDeniedException.class,
+                () -> service.getReleasedResults(facility, "proxy", patient));
+        grant.setRevoked(false);
+        grant.setExpiresAt(Instant.now().minus(1, ChronoUnit.DAYS));
+        assertThrows(AccessDeniedException.class,
+                () -> service.getReleasedResults(facility, "proxy", patient));
+        grant.setExpiresAt(null);
+        assertThrows(AccessDeniedException.class,
+                () -> service.getReleasedResults(facility, "proxy", patient));
+        verifyNoInteractions(ordersResultsService);
+    }
+
+    @Test
+    void rejectsCrossFacilityAndCrossPatientResultsEvenWhenCallerIsAuthorized() {
+        UUID facility = UUID.randomUUID();
+        UUID patient = UUID.randomUUID();
+        PatientPortalAccountEntity account = new PatientPortalAccountEntity();
+        account.setFacilityId(facility);
+        account.setPatientId(patient);
+        account.setIdentitySubject("subject");
+        when(accountRepo.findByFacilityIdAndIdentitySubjectAndActiveTrue(facility, "subject"))
+                .thenReturn(Optional.of(account));
+        ClinicalResultEntity result = new ClinicalResultEntity();
+        result.setStatus(ResultStatus.FINAL);
+        result.setFacilityId(UUID.randomUUID());
+        result.setPatientId(patient);
+        when(ordersResultsService.listPatientResults(facility, patient)).thenReturn(List.of(result));
+        assertThrows(AccessDeniedException.class,
+                () -> service.getReleasedResults(facility, "subject", patient));
+        result.setFacilityId(facility);
+        result.setPatientId(UUID.randomUUID());
+        assertThrows(AccessDeniedException.class,
+                () -> service.getReleasedResults(facility, "subject", patient));
+        result.setPatientId(patient);
+        result.setFacilityId(null);
+        assertThrows(AccessDeniedException.class,
+                () -> service.getReleasedResults(facility, "subject", patient));
     }
 }

@@ -26,4 +26,12 @@
             <column name="indexed_at" type="${ts_type}"><constraints nullable="false"/></column>
         </createTable>
     </changeSet>
+    <changeSet id="004-hie-mhd-local-publication-metadata" author="opes-healthcore">
+        <addColumn tableName="hc_ihe_documents">
+            <column name="mhd_class_code" type="VARCHAR(128)"/>
+            <column name="mhd_format_code" type="VARCHAR(256)"/>
+            <column name="mhd_repository_unique_id" type="VARCHAR(256)"/>
+            <column name="mhd_sha256_hash" type="VARCHAR(64)"/>
+        </addColumn>
+    </changeSet>
 </databaseChangeLog>

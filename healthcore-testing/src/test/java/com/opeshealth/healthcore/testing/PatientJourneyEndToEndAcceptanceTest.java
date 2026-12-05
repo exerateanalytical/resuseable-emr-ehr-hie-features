@@ -290,7 +290,7 @@ class PatientJourneyEndToEndAcceptanceTest {
 
     @Test
     @DisplayName("Test A — Returning outpatient reuses authoritative MPI patientId and opens distinct encounters")
-    void testA_returningOutpatientPreservesSingleIdentityAcrossVisits() {
+    void testA_returningOutpatientPreservesSingleIdentityAcrossVisits() throws Exception {
         UUID facId = UUID.randomUUID();
         UUID authoritativePatientId = UUID.randomUUID();
         UUID visit1EncounterId = UUID.randomUUID();
@@ -307,6 +307,21 @@ class PatientJourneyEndToEndAcceptanceTest {
         assertNotEquals(visit1EncounterId, visit2EncounterId, "Each visit creates a distinct encounterId");
         assertTrue(outboxStore.stream().anyMatch(e -> e.getEventType().equals(CanonicalWorkflowEventType.PatientRegistered.name())));
         assertTrue(outboxStore.stream().anyMatch(e -> e.getEventType().equals(CanonicalWorkflowEventType.PatientMatched.name())));
+
+        // Inspect the actual persisted canonical envelope, not just its event-type column.
+        TransactionalOutboxEntity registration = outboxStore.stream()
+                .filter(e -> e.getEventType().equals(CanonicalWorkflowEventType.PatientRegistered.name()))
+                .findFirst().orElseThrow();
+        var envelope = new ObjectMapper().readTree(registration.getPayloadJson());
+        assertTrue(envelope.path("occurredAt").isTextual(), "Canonical timestamp must be an ISO-8601 string");
+        Instant occurredAt = Instant.parse(envelope.path("occurredAt").asText());
+        assertEquals(occurredAt.toString(), envelope.path("occurredAt").asText());
+        assertEquals(facId.toString(), envelope.path("facilityId").asText());
+        assertEquals(authoritativePatientId.toString(), envelope.path("patientId").asText());
+        assertEquals(visit1EncounterId.toString(), envelope.path("encounterId").asText());
+        assertEquals("PatientRegistered", envelope.path("eventType").asText());
+        assertTrue(envelope.path("payload").path("returningPatient").isBoolean());
+        assertFalse(envelope.path("payload").path("returningPatient").asBoolean());
     }
 
     @Test

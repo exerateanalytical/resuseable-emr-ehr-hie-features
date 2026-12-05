@@ -248,11 +248,7 @@ public class SchedulingService {
         if (facilityId == null || req == null || req.calendarId() == null || req.patientId() == null || req.scheduledStart() == null) {
             throw new IllegalArgumentException("facilityId, calendarId, patientId, and scheduledStart are required.");
         }
-        ResourceCalendarEntity primaryCalendar = calendarRepo.findByIdAndFacilityId(req.calendarId(), facilityId)
-                .orElseThrow(() -> new AccessDeniedException("Calendar not found in active facility."));
-        if (!primaryCalendar.isActive()) {
-            throw new IllegalStateException("Selected calendar is inactive.");
-        }
+        ResourceCalendarEntity primaryCalendar = requireActiveCalendar(facilityId, req.calendarId());
 
         Instant end = resolveEnd(facilityId, req);
         if (!end.isAfter(req.scheduledStart())) {
@@ -262,8 +258,7 @@ public class SchedulingService {
         enforceCapacity(facilityId, primaryCalendar, req.scheduledStart(), end, null);
 
         if (req.roomCalendarId() != null) {
-            ResourceCalendarEntity roomCalendar = calendarRepo.findByIdAndFacilityId(req.roomCalendarId(), facilityId)
-                    .orElseThrow(() -> new AccessDeniedException("Room calendar not found in active facility."));
+            ResourceCalendarEntity roomCalendar = requireActiveCalendar(facilityId, req.roomCalendarId());
             enforceCapacity(facilityId, roomCalendar, req.scheduledStart(), end, null);
         }
 
@@ -324,12 +319,10 @@ public class SchedulingService {
         if (appt.getStatus() == AppointmentStatus.COMPLETED || appt.getStatus() == AppointmentStatus.CANCELLED) {
             throw new IllegalStateException("Cannot reschedule an appointment in status " + appt.getStatus());
         }
-        ResourceCalendarEntity primary = calendarRepo.findByIdAndFacilityId(appt.getCalendarId(), facilityId)
-                .orElseThrow(() -> new IllegalStateException("Calendar no longer exists."));
+        ResourceCalendarEntity primary = requireActiveCalendar(facilityId, appt.getCalendarId());
         enforceCapacity(facilityId, primary, req.newStart(), req.newEnd(), appt.getId());
         if (appt.getRoomCalendarId() != null) {
-            ResourceCalendarEntity room = calendarRepo.findByIdAndFacilityId(appt.getRoomCalendarId(), facilityId)
-                    .orElseThrow(() -> new IllegalStateException("Room calendar no longer exists."));
+            ResourceCalendarEntity room = requireActiveCalendar(facilityId, appt.getRoomCalendarId());
             enforceCapacity(facilityId, room, req.newStart(), req.newEnd(), appt.getId());
         }
         appt.setScheduledStart(req.newStart());
@@ -346,18 +339,29 @@ public class SchedulingService {
         if (appt.getStatus() == AppointmentStatus.COMPLETED) {
             throw new IllegalStateException("Completed appointments cannot be cancelled.");
         }
-        appt.setStatus(AppointmentStatus.CANCELLED);
-        appt.setCancellationReason(reason);
-        appt.setUpdatedAt(Instant.now());
-        ScheduledAppointmentEntity saved = appointmentRepo.save(appt);
-
         List<AppointmentWaitlistEntity> candidates = waitlistRepo
                 .findByFacilityIdAndCalendarIdAndStatusOrderByPriorityRankAscCreatedAtAsc(
                         facilityId, appt.getCalendarId(), WaitlistStatus.WAITING)
                 .stream()
+                .peek(w -> {
+                    if (w == null || !facilityId.equals(w.getFacilityId())
+                            || !Objects.equals(appt.getCalendarId(), w.getCalendarId())
+                            || w.getStatus() != WaitlistStatus.WAITING) {
+                        throw new AccessDeniedException("Waitlist entry does not match requested scope.");
+                    }
+                    if (w.getPreferredFrom() == null || w.getPreferredUntil() == null
+                            || !w.getPreferredUntil().isAfter(w.getPreferredFrom())) {
+                        throw new IllegalStateException("Invalid stored waitlist window.");
+                    }
+                })
                 .filter(w -> !appt.getScheduledStart().isBefore(w.getPreferredFrom())
                         && !appt.getScheduledStart().isAfter(w.getPreferredUntil()))
                 .toList();
+
+        appt.setStatus(AppointmentStatus.CANCELLED);
+        appt.setCancellationReason(reason);
+        appt.setUpdatedAt(Instant.now());
+        ScheduledAppointmentEntity saved = appointmentRepo.save(appt);
 
         if (auditService != null) {
             auditService.recordEvent(
@@ -382,8 +386,7 @@ public class SchedulingService {
                 || !req.preferredUntil().isAfter(req.preferredFrom())) {
             throw new IllegalArgumentException("Valid calendarId, patientId, and preferred time window are required.");
         }
-        calendarRepo.findByIdAndFacilityId(req.calendarId(), facilityId)
-                .orElseThrow(() -> new AccessDeniedException("Calendar not found in active facility."));
+        requireActiveCalendar(facilityId, req.calendarId());
         AppointmentWaitlistEntity entry = new AppointmentWaitlistEntity();
         entry.setFacilityId(facilityId);
         entry.setCalendarId(req.calendarId());
@@ -472,8 +475,30 @@ public class SchedulingService {
     }
 
     private ScheduledAppointmentEntity requireFacilityAppointment(UUID facilityId, UUID appointmentId) {
-        return appointmentRepo.findByIdAndFacilityId(appointmentId, facilityId)
+        if (facilityId == null || appointmentId == null) {
+            throw new AccessDeniedException("Facility and appointment identity are required.");
+        }
+        ScheduledAppointmentEntity appointment = appointmentRepo.findByIdAndFacilityId(appointmentId, facilityId)
                 .orElseThrow(() -> new AccessDeniedException("Appointment not found in active facility."));
+        if (!facilityId.equals(appointment.getFacilityId()) || !appointmentId.equals(appointment.getId())) {
+            throw new AccessDeniedException("Appointment does not match requested scope.");
+        }
+        return appointment;
+    }
+
+    private ResourceCalendarEntity requireActiveCalendar(UUID facilityId, UUID calendarId) {
+        if (facilityId == null || calendarId == null) {
+            throw new AccessDeniedException("Facility and calendar identity are required.");
+        }
+        ResourceCalendarEntity calendar = calendarRepo.findByIdAndFacilityId(calendarId, facilityId)
+                .orElseThrow(() -> new AccessDeniedException("Calendar not found in active facility."));
+        if (!facilityId.equals(calendar.getFacilityId()) || !calendarId.equals(calendar.getId())) {
+            throw new AccessDeniedException("Calendar does not match requested scope.");
+        }
+        if (!calendar.isActive()) {
+            throw new IllegalStateException("Selected calendar is inactive.");
+        }
+        return calendar;
     }
 
     private static boolean isBlank(String s) {

@@ -16,6 +16,8 @@ import com.opeshealth.healthcore.ops.service.HospitalOpsService;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.BiomedMaintenanceRepository;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.ColdChainRepository;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -31,10 +33,8 @@ import java.time.LocalDate;
 import java.util.*;
 
 /**
- * End-to-end Biomedical Engineering &amp; 2°C–8°C Cold-Chain Telemetry Governance module
- * implementing WHO Vaccine Vial Monitor (VVM) thermal stability analysis, freeze-damage
- * detection ($&lt; 0.5^\circ\text{C}$), and ISO 13485 biomedical preventive maintenance
- * (PM) &amp; calibration compliance tracking in PostgreSQL.
+ ** Biomedical equipment due-date reporting and recorded cold-chain telemetry review.
+ * Product-specific disposition and verified calibration require additional evidence.
  */
 @AutoConfiguration(after = HospitalOpsAutoConfiguration.class)
 public class BiomedicalColdChainStarter {
@@ -99,123 +99,85 @@ public class BiomedicalColdChainStarter {
 
         /**
          * Analyzes historical 2°C–8°C telemetry readings for a refrigerator/freezer sensor,
-         * classifies WHO Vaccine Vial Monitor (VVM Stage I–IV) status, and determines whether
-         * stored vaccines or reagents must be quarantined.
+         * flags missing readings or configured temperature excursions for review.
+         * Does not infer VVM stage or product release.
          */
         @Transactional(readOnly = true)
         public ColdChainStabilityReport analyzeSensorThermalStability(String sensorId) {
             if (sensorId == null || sensorId.isBlank()) {
                 throw new IllegalArgumentException("sensorId must not be empty");
             }
-            List<ColdChainTelemetryEntity> readings = coldChainRepository.findAll().stream()
-                    .filter(r -> sensorId.trim().equalsIgnoreCase(r.getSensorId()))
-                    .toList();
-
-            if (readings.isEmpty()) {
-                return new ColdChainStabilityReport(
-                        sensorId, 0, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO,
-                        0, 0, "VVM_STAGE_I_OPTIMAL", false,
-                        "No telemetry excursions recorded for sensor " + sensorId);
-            }
-
-            BigDecimal min = readings.get(0).getTemperatureCelsius();
-            BigDecimal max = min;
+            UUID facilityId = activeFacility();
+            // The persisted identifier is an equipment tag, not a separate sensor identifier.
+            List<ColdChainTelemetryEntity> readings = coldChainRepository
+                    .findByFacilityIdAndEquipmentTag(facilityId, sensorId.trim());
+            BigDecimal min = null;
+            BigDecimal max = null;
             BigDecimal sum = BigDecimal.ZERO;
             int heatExcursions = 0;
             int freezeExcursions = 0;
-
-            for (ColdChainTelemetryEntity r : readings) {
-                BigDecimal t = r.getTemperatureCelsius();
-                if (t == null) continue;
-                if (t.compareTo(min) < 0) min = t;
-                if (t.compareTo(max) > 0) max = t;
-                sum = sum.add(t);
-                if (t.compareTo(MAX_SAFE_TEMP) > 0) {
-                    heatExcursions++;
-                }
-                if (t.compareTo(FREEZE_DAMAGE_TEMP) < 0) {
-                    freezeExcursions++;
-                }
+            int lowExcursions = 0;
+            int valid = 0;
+            for (ColdChainTelemetryEntity reading : readings) {
+                BigDecimal temp = reading.getTempCelsius();
+                if (temp == null) continue;
+                valid++;
+                min = min == null ? temp : min.min(temp);
+                max = max == null ? temp : max.max(temp);
+                sum = sum.add(temp);
+                if (temp.compareTo(MAX_SAFE_TEMP) > 0) heatExcursions++;
+                if (temp.compareTo(MIN_SAFE_TEMP) < 0) lowExcursions++;
+                if (temp.compareTo(FREEZE_DAMAGE_TEMP) < 0) freezeExcursions++;
             }
-
-            BigDecimal mean = sum.divide(BigDecimal.valueOf(readings.size()), 2, RoundingMode.HALF_UP);
-            String vvmStage;
-            boolean quarantineRequired;
-            String directive;
-
-            if (freezeExcursions > 0) {
-                vvmStage = "FREEZE_COMPROMISED";
-                quarantineRequired = true;
-                directive = "CRITICAL FREEZE EXCURSION (< 0.5°C): Quarantine aluminium-adjuvanted vaccines (Penta, PCV, Td, HepB) and perform WHO Shake Test.";
-            } else if (heatExcursions >= 3 || max.compareTo(new BigDecimal("12.0")) > 0) {
-                vvmStage = "VVM_STAGE_III_IV_DISCARD";
-                quarantineRequired = true;
-                directive = "CRITICAL HEAT EXCURSION (max " + max + "°C): VVM discard point reached. Quarantine all biologics in unit " + sensorId + ".";
-            } else if (heatExcursions > 0) {
-                vvmStage = "VVM_STAGE_II_USE_FIRST";
-                quarantineRequired = false;
-                directive = "Minor thermal excursion detected (max " + max + "°C). Prioritize stored lots on FEFO/VVM Stage II basis.";
-            } else {
-                vvmStage = "VVM_STAGE_I_OPTIMAL";
-                quarantineRequired = false;
-                directive = "Cold-chain unit maintaining strict 2°C–8°C WHO thermal envelope.";
-            }
-
-            return new ColdChainStabilityReport(
-                    sensorId,
-                    readings.size(),
-                    min,
-                    max,
-                    mean,
-                    heatExcursions,
-                    freezeExcursions,
-                    vvmStage,
-                    quarantineRequired,
-                    directive
-            );
+            BigDecimal mean = valid == 0 ? null :
+                    sum.divide(BigDecimal.valueOf(valid), 2, RoundingMode.HALF_UP);
+            boolean incomplete = valid == 0 || valid != readings.size();
+            boolean excursion = heatExcursions > 0 || lowExcursions > 0;
+            boolean reviewRequired = incomplete || excursion;
+            String directive = incomplete
+                    ? "Missing or incomplete telemetry. Hold affected lots pending qualified review."
+                    : excursion
+                    ? "Recorded temperature outside configured 2–8°C range. Hold affected lots pending product-specific review."
+                    : "Recorded readings within configured 2–8°C range; coverage and product suitability are not established.";
+            // Temperature samples cannot establish a lot's observed VVM stage or disposition.
+            return new ColdChainStabilityReport(sensorId, valid, min, max, mean,
+                    heatExcursions, freezeExcursions, "VVM_NOT_ASSESSED", reviewRequired, directive);
         }
 
         /**
-         * Audits ISO 13485 biomedical preventive maintenance and calibration schedules
-         * across a healthcare facility.
+         * Reports calibration due dates for the active facility; verified calibration is not stored.
          */
         @Transactional(readOnly = true)
         @ClinicalAudit(action = "BIOMED_CALIBRATION_AUDIT", resourceType = "BiomedMaintenance")
         public BiomedicalComplianceSummary auditFacilityBiomedicalCompliance(UUID facilityId) {
-            List<BiomedMaintenanceEntity> assets = biomedMaintenanceRepository.findAll().stream()
-                    .filter(a -> facilityId == null || facilityId.equals(a.getFacilityId()))
-                    .toList();
-
-            LocalDate today = LocalDate.now();
-            int compliant = 0;
+            UUID active = activeFacility();
+            if (facilityId != null && !active.equals(facilityId)) {
+                throw new AccessDeniedException("Requested facility is outside active scope");
+            }
+            List<BiomedMaintenanceEntity> assets = biomedMaintenanceRepository.findByFacilityId(active);
+            LocalDate today = LocalDate.now(java.time.ZoneId.of("Africa/Douala"));
             List<String> overdueTags = new ArrayList<>();
-
             for (BiomedMaintenanceEntity asset : assets) {
-                boolean passed = asset.isCalibrationPassed();
-                boolean notOverdue = asset.getNextPmDue() == null || !asset.getNextPmDue().isBefore(today);
-                if (passed && notOverdue) {
-                    compliant++;
-                } else {
-                    overdueTags.add(asset.getAssetTag() + " (" + asset.getEquipmentName() + ")");
+                LocalDate due = asset.getCalibrationDueOn();
+                if (due != null && due.isBefore(today)) {
+                    overdueTags.add(asset.getEquipmentTag());
                 }
             }
+            // A due date or operational status is not proof of calibration success.
+            // Unverified assets = total - overdue - verified compliant (currently zero).
+            return new BiomedicalComplianceSummary(active, assets.size(), 0,
+                    overdueTags.size(), 0.0, List.copyOf(overdueTags));
+        }
 
-            int total = assets.size();
-            double pct = total == 0 ? 100.0 : Math.round((compliant * 10000.0) / total) / 100.0;
-            return new BiomedicalComplianceSummary(
-                    facilityId,
-                    total,
-                    compliant,
-                    total - compliant,
-                    pct,
-                    List.copyOf(overdueTags)
-            );
+        private static UUID activeFacility() {
+            return FacilityContext.getFacilityId().orElseThrow(
+                    () -> new AccessDeniedException("Active facility scope required"));
         }
     }
 
     @RestController
     @RequestMapping("/api/v1/biomedical-coldchain")
-    @Tag(name = "Biomedical PM & 2°C-8°C Cold-Chain Governance", description = "WHO VVM thermal excursion analysis and ISO 13485 biomedical equipment calibration compliance")
+    @Tag(name = "Biomedical PM & 2°C-8°C Cold-Chain Governance", description = "Recorded thermal excursions and calibration due-date evidence")
     public static class BiomedicalColdChainGovernanceController {
 
         private final BiomedicalColdChainGovernanceService governanceService;
@@ -226,14 +188,14 @@ public class BiomedicalColdChainStarter {
 
         @GetMapping("/excursion-analysis/{sensorId}")
         @PreAuthorize("hasAuthority('PERM_biomed:manage') or hasAuthority('PERM_pharmacy:inventory')")
-        @Operation(summary = "Analyze 2°C-8°C cold-chain telemetry and estimate WHO VVM stability stage")
+        @Operation(summary = "Review recorded 2°C-8°C telemetry without inferring VVM stage")
         public ColdChainStabilityReport analyzeSensor(@PathVariable String sensorId) {
             return governanceService.analyzeSensorThermalStability(sensorId);
         }
 
         @GetMapping("/maintenance-compliance")
         @PreAuthorize("hasAuthority('PERM_biomed:manage') or hasAuthority('PERM_facility:manage')")
-        @Operation(summary = "Audit ISO 13485 biomedical preventive maintenance and calibration compliance")
+        @Operation(summary = "Report facility calibration due dates and unverified compliance")
         public BiomedicalComplianceSummary getComplianceSummary(@RequestParam(required = false) UUID facilityId) {
             return governanceService.auditFacilityBiomedicalCompliance(facilityId);
         }

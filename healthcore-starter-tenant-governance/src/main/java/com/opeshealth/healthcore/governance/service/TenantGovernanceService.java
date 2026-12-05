@@ -247,6 +247,9 @@ public class TenantGovernanceService {
                     created.setFlagKey(normalizedKey);
                     return created;
                 });
+        if (!facilityId.equals(flag.getFacilityId()) || !normalizedKey.equals(flag.getFlagKey())) {
+            throw new AccessDeniedException("Feature flag does not match the requested facility and key.");
+        }
         flag.setEnabled(enabled);
         flag.setKillSwitch(killSwitch);
         flag.setUpdatedBy(actorId != null ? actorId : "SYSTEM");
@@ -269,15 +272,20 @@ public class TenantGovernanceService {
     }
 
     /**
-     * Evaluates a facility feature flag. An active {@code killSwitch} always forces {@code false}.
+     * Evaluates a facility feature flag. Invalid scope and mismatched records fail closed.
+     * An active {@code killSwitch} always forces {@code false}. The explicit default applies
+     * only to an absent flag with a non-null facility and non-blank key.
      */
     @Transactional(readOnly = true)
     public boolean isFeatureEnabled(UUID facilityId, String flagKey, boolean defaultValue) {
         if (facilityId == null || isBlank(flagKey)) {
-            return defaultValue;
+            return false;
         }
-        return featureFlagRepository.findByFacilityIdAndFlagKey(facilityId, flagKey.trim().toLowerCase(Locale.ROOT))
-                .map(flag -> !flag.isKillSwitch() && flag.isEnabled())
+        String normalizedKey = flagKey.trim().toLowerCase(Locale.ROOT);
+        return featureFlagRepository.findByFacilityIdAndFlagKey(facilityId, normalizedKey)
+                .map(flag -> facilityId.equals(flag.getFacilityId())
+                        && normalizedKey.equals(flag.getFlagKey())
+                        && !flag.isKillSwitch() && flag.isEnabled())
                 .orElse(defaultValue);
     }
 
