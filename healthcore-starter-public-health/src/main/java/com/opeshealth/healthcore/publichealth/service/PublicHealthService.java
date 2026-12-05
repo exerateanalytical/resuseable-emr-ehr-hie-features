@@ -39,8 +39,12 @@ public class PublicHealthService {
     public interface SurveillanceCaseRepository extends JpaRepository<SurveillanceCaseEntity, UUID> {
         long countByDistrictCodeAndDiseaseIcd10AndReportedAtAfter(String district, String icd10, Instant since);
         List<SurveillanceCaseEntity> findByDistrictCode(String district);
+        List<SurveillanceCaseEntity> findByFacilityIdAndDistrictCode(UUID facilityId, String districtCode);
+        Optional<SurveillanceCaseEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
     }
-    public interface ContactTracingRepository extends JpaRepository<ContactTracingLinkEntity, UUID> {}
+    public interface ContactTracingRepository extends JpaRepository<ContactTracingLinkEntity, UUID> {
+        List<ContactTracingLinkEntity> findByIndexCaseId(UUID indexCaseId);
+    }
     public interface CaseInvestigationRepository extends JpaRepository<CaseInvestigationFormEntity, UUID> {}
     public interface ChronicCascadeRepository extends JpaRepository<ChronicCascadeEntity, UUID> {
         List<ChronicCascadeEntity> findByPatientId(UUID patientId);
