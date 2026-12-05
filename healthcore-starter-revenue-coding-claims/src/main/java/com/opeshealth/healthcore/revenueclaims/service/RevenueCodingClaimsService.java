@@ -18,6 +18,9 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
@@ -141,6 +144,7 @@ public class RevenueCodingClaimsService {
     @Transactional
     public FacilityTariffEntity upsertTariff(UpsertTariffRequest req, String actor) {
         UUID facilityId = requireFacilityId();
+        requireActor();
         if (req == null || req.payerCode() == null || req.payerCode().isBlank()
                 || req.serviceCode() == null || req.serviceCode().isBlank()
                 || req.serviceName() == null || req.serviceName().isBlank()) {
@@ -188,11 +192,13 @@ public class RevenueCodingClaimsService {
     @Transactional
     public ClinicalCodingRecordEntity createCodingAssignment(CreateCodingRequest req) {
         UUID facilityId = requireFacilityId();
+        requireActor();
         if (req == null || req.patientId() == null || req.encounterId() == null
                 || req.primaryIcdCode() == null || req.primaryIcdCode().isBlank()
                 || req.coderId() == null || req.coderId().isBlank()) {
             throw new IllegalArgumentException("patientId, encounterId, primaryIcdCode, and coderId are required.");
         }
+        requireAssertedActor(req.coderId());
         String system = (req.codingSystem() == null || req.codingSystem().isBlank())
                 ? "ICD10" : req.codingSystem().trim().toUpperCase(Locale.ROOT);
         String primaryCode = req.primaryIcdCode().trim().toUpperCase(Locale.ROOT);
@@ -226,12 +232,16 @@ public class RevenueCodingClaimsService {
     @Transactional
     public ClinicalCodingRecordEntity approveClinicalCoding(UUID codingId, String reviewerId) {
         UUID facilityId = requireFacilityId();
+        requireActor();
         if (reviewerId == null || reviewerId.isBlank()) {
             throw new IllegalArgumentException("reviewerId is required for clinical coding sign-off.");
         }
-        ClinicalCodingRecordEntity rec = codingRepo.findByIdAndFacilityId(codingId, facilityId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Clinical coding record not found"));
-        if (rec.getCoderId().equalsIgnoreCase(reviewerId.trim())) {
+        requireAssertedActor(reviewerId);
+        ClinicalCodingRecordEntity rec = requireCoding(codingId, facilityId);
+        if (!"PENDING_CLINICAL_REVIEW".equals(rec.getReviewStatus()) || rec.getReviewedBy() != null || rec.getReviewedAt() != null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Coding record is not awaiting initial review.");
+        }
+        if (rec.getCoderId() == null || rec.getCoderId().equalsIgnoreCase(reviewerId.trim())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Separation of duties: clinical coding reviewer must differ from the original coder.");
         }
@@ -247,6 +257,7 @@ public class RevenueCodingClaimsService {
     @Transactional
     public InsuranceAuthorizationEntity verifyEligibilityAndRequestAuth(EligibilityAuthRequest req, String actor) {
         UUID facilityId = requireFacilityId();
+        requireActor();
         if (req == null || req.patientId() == null || req.payerCode() == null || req.payerCode().isBlank()
                 || req.memberPolicyNumber() == null || req.memberPolicyNumber().isBlank()
                 || req.serviceCode() == null || req.serviceCode().isBlank()) {
@@ -271,8 +282,8 @@ public class RevenueCodingClaimsService {
     @Transactional
     public InsuranceAuthorizationEntity decidePriorAuth(UUID authId, boolean approved, int approvedUnits, LocalDate validUntil, String actor) {
         UUID facilityId = requireFacilityId();
-        InsuranceAuthorizationEntity auth = authRepo.findByIdAndFacilityId(authId, facilityId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Insurance authorization record not found"));
+        requireActor();
+        InsuranceAuthorizationEntity auth = requireAuthorization(authId, facilityId);
         if (!auth.isEligibilityVerified() && approved) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Cannot approve prior authorization when eligibility is unverified.");
         }
@@ -294,6 +305,7 @@ public class RevenueCodingClaimsService {
     @Transactional
     public PayerClaimEntity submitPayerClaim(SubmitClaimRequest req, String actor) {
         UUID facilityId = requireFacilityId();
+        requireActor();
         if (req == null || req.claimControlNumber() == null || req.claimControlNumber().isBlank()
                 || req.codingRecordId() == null || req.payerCode() == null || req.payerCode().isBlank()) {
             throw new IllegalArgumentException("claimControlNumber, codingRecordId, and payerCode are required.");
@@ -302,26 +314,38 @@ public class RevenueCodingClaimsService {
             throw new IllegalArgumentException("billedAmountMinor must be greater than zero.");
         }
         String controlNum = req.claimControlNumber().trim().toUpperCase(Locale.ROOT);
-        Optional<PayerClaimEntity> existing = claimRepo.findByFacilityIdAndClaimControlNumber(facilityId, controlNum);
-        if (existing.isPresent()) {
-            return existing.get();
-        }
+        String payer = req.payerCode().trim().toUpperCase(Locale.ROOT);
+        String currency = req.currencyCode() != null && !req.currencyCode().isBlank()
+                ? req.currencyCode().trim().toUpperCase(Locale.ROOT) : "XAF";
         String format = (req.claimFormat() == null || req.claimFormat().isBlank())
                 ? "X12_837P" : req.claimFormat().trim().toUpperCase(Locale.ROOT);
         if (!ALLOWED_FORMATS.contains(format)) {
             throw new IllegalArgumentException("Unsupported claimFormat: " + format);
         }
 
-        ClinicalCodingRecordEntity coding = codingRepo.findByIdAndFacilityId(req.codingRecordId(), facilityId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Clinical coding record not found"));
+        Optional<PayerClaimEntity> existing = claimRepo.findByFacilityIdAndClaimControlNumber(facilityId, controlNum);
+        if (existing.isPresent()) {
+            PayerClaimEntity prior = existing.get();
+            requireClaimOwnership(prior, facilityId);
+            if (!controlNum.equals(prior.getClaimControlNumber()) || !req.codingRecordId().equals(prior.getCodingRecordId())
+                    || !Objects.equals(req.authorizationId(), prior.getAuthorizationId()) || !payer.equals(prior.getPayerCode())
+                    || !format.equals(prior.getClaimFormat()) || !currency.equals(prior.getCurrencyCode())
+                    || req.billedAmountMinor() != prior.getBilledAmountMinor()) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "Claim control number already used for different submission.");
+            }
+            return prior;
+        }
+        ClinicalCodingRecordEntity coding = requireCoding(req.codingRecordId(), facilityId);
         if (!"CLINICALLY_APPROVED".equals(coding.getReviewStatus()) && !"LOCKED".equals(coding.getReviewStatus())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Claim submission blocked: clinical coding must pass human review (CLINICALLY_APPROVED) before submission.");
         }
 
         if (req.authorizationId() != null) {
-            InsuranceAuthorizationEntity auth = authRepo.findByIdAndFacilityId(req.authorizationId(), facilityId)
-                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Prior authorization not found"));
+            InsuranceAuthorizationEntity auth = requireAuthorization(req.authorizationId(), facilityId);
+            if (!coding.getPatientId().equals(auth.getPatientId()) || !payer.equals(auth.getPayerCode())) {
+                throw new AccessDeniedException("Prior authorization patient or payer does not match claim.");
+            }
             if (!"APPROVED".equals(auth.getAuthStatus())) {
                 throw new ResponseStatusException(HttpStatus.CONFLICT,
                         "Claim submission blocked: referenced prior authorization is not APPROVED (status=" + auth.getAuthStatus() + ").");
@@ -341,12 +365,11 @@ public class RevenueCodingClaimsService {
         claim.setEncounterId(coding.getEncounterId());
         claim.setCodingRecordId(coding.getId());
         claim.setAuthorizationId(req.authorizationId());
-        claim.setPayerCode(req.payerCode().trim().toUpperCase(Locale.ROOT));
+        claim.setPayerCode(payer);
         claim.setClaimFormat(format);
         claim.setClaimStatus("SUBMITTED");
         claim.setBilledAmountMinor(req.billedAmountMinor());
-        claim.setCurrencyCode(req.currencyCode() != null && !req.currencyCode().isBlank()
-                ? req.currencyCode().trim().toUpperCase(Locale.ROOT) : "XAF");
+        claim.setCurrencyCode(currency);
 
         PayerClaimEntity saved = claimRepo.save(claim);
         audit(facilityId, saved.getPatientId(), actor, "REV_CLAIM_SUBMITTED",
@@ -357,18 +380,22 @@ public class RevenueCodingClaimsService {
     @Transactional
     public PayerClaimEntity postEraRemittance(UUID claimId, PostEraRemittanceRequest req, String actor) {
         UUID facilityId = requireFacilityId();
+        requireActor();
         if (req == null || req.eraTraceNumber() == null || req.eraTraceNumber().isBlank()) {
             throw new IllegalArgumentException("eraTraceNumber is required to post X12 835 / ERA remittance.");
         }
         if (req.allowedAmountMinor() < 0 || req.paidAmountMinor() < 0 || req.patientResponsibilityMinor() < 0) {
             throw new IllegalArgumentException("ERA monetary amounts must be non-negative.");
         }
-        if (req.paidAmountMinor() > req.allowedAmountMinor()) {
-            throw new IllegalArgumentException("paidAmountMinor cannot exceed allowedAmountMinor.");
+        if (req.paidAmountMinor() > req.allowedAmountMinor()
+                || req.patientResponsibilityMinor() > req.allowedAmountMinor() - req.paidAmountMinor()) {
+            throw new IllegalArgumentException("Paid amount plus patient responsibility cannot exceed allowed amount.");
         }
-        PayerClaimEntity claim = claimRepo.findByIdAndFacilityId(claimId, facilityId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Payer claim not found"));
+        PayerClaimEntity claim = requireClaim(claimId, facilityId);
 
+        if (claim.getRefundAmountMinor() < 0 || req.paidAmountMinor() < claim.getRefundAmountMinor()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Remittance cannot invalidate recorded refunds.");
+        }
         claim.setEraTraceNumber(req.eraTraceNumber().trim());
         claim.setAllowedAmountMinor(req.allowedAmountMinor());
         claim.setPaidAmountMinor(req.paidAmountMinor());
@@ -394,11 +421,11 @@ public class RevenueCodingClaimsService {
     @Transactional
     public PayerClaimEntity appealDeniedClaim(UUID claimId, String appealNote, String actor) {
         UUID facilityId = requireFacilityId();
+        requireActor();
         if (appealNote == null || appealNote.isBlank()) {
             throw new IllegalArgumentException("appealNote is required to appeal a denied claim.");
         }
-        PayerClaimEntity claim = claimRepo.findByIdAndFacilityId(claimId, facilityId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Payer claim not found"));
+        PayerClaimEntity claim = requireClaim(claimId, facilityId);
         if (!"DENIED".equals(claim.getClaimStatus()) && !"PARTIAL_PAID".equals(claim.getClaimStatus())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Only DENIED or PARTIAL_PAID claims can be appealed.");
         }
@@ -412,12 +439,13 @@ public class RevenueCodingClaimsService {
     @Transactional
     public PayerClaimEntity recordClaimRefund(UUID claimId, long refundMinor, String reason, String actor) {
         UUID facilityId = requireFacilityId();
+        requireActor();
         if (refundMinor <= 0 || reason == null || reason.isBlank()) {
             throw new IllegalArgumentException("Positive refundMinor and reason are required.");
         }
-        PayerClaimEntity claim = claimRepo.findByIdAndFacilityId(claimId, facilityId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Payer claim not found"));
-        if (claim.getRefundAmountMinor() + refundMinor > claim.getPaidAmountMinor()) {
+        PayerClaimEntity claim = requireClaim(claimId, facilityId);
+        if (claim.getRefundAmountMinor() < 0 || claim.getPaidAmountMinor() < claim.getRefundAmountMinor()
+                || refundMinor > claim.getPaidAmountMinor() - claim.getRefundAmountMinor()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Total refunds cannot exceed paidAmountMinor (" + claim.getPaidAmountMinor() + ").");
         }
@@ -465,9 +493,61 @@ public class RevenueCodingClaimsService {
 
     private void audit(UUID facilityId, UUID patientId, String actor, String action, String resourceId, String detail) {
         if (auditService != null) {
-            auditService.record(facilityId, patientId, actor != null && !actor.isBlank() ? actor : "REV_SYSTEM",
-                    action, "RevenueCodingClaims", resourceId, "SUCCESS", detail);
+            auditService.recordEvent(facilityId.toString(), requireActor(), null, action,
+                    "RevenueCodingClaims", resourceId, patientId, "PENDING_COMMIT", null, "internal");
         }
+    }
+
+    private String requireActor() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken
+                || auth.getName() == null || auth.getName().isBlank()) {
+            throw new AccessDeniedException("Authenticated revenue claims actor required.");
+        }
+        return auth.getName();
+    }
+
+    private void requireAssertedActor(String actor) {
+        if (!requireActor().equals(actor.trim())) {
+            throw new AccessDeniedException("Asserted coding actor does not match authenticated principal.");
+        }
+    }
+
+    private ClinicalCodingRecordEntity requireCoding(UUID id, UUID facilityId) {
+        if (id == null) throw new IllegalArgumentException("Coding record ID required.");
+        ClinicalCodingRecordEntity record = codingRepo.findByIdAndFacilityId(id, facilityId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Clinical coding record not found"));
+        if (!id.equals(record.getId()) || !facilityId.equals(record.getFacilityId())
+                || record.getPatientId() == null || record.getEncounterId() == null) {
+            throw new AccessDeniedException("Coding record ownership mismatch.");
+        }
+        return record;
+    }
+
+    private InsuranceAuthorizationEntity requireAuthorization(UUID id, UUID facilityId) {
+        if (id == null) throw new IllegalArgumentException("Authorization ID required.");
+        InsuranceAuthorizationEntity record = authRepo.findByIdAndFacilityId(id, facilityId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Insurance authorization record not found"));
+        if (!id.equals(record.getId()) || !facilityId.equals(record.getFacilityId()) || record.getPatientId() == null) {
+            throw new AccessDeniedException("Authorization ownership mismatch.");
+        }
+        return record;
+    }
+
+    private void requireClaimOwnership(PayerClaimEntity claim, UUID facilityId) {
+        if (!facilityId.equals(claim.getFacilityId()) || claim.getPatientId() == null
+                || claim.getEncounterId() == null || claim.getCodingRecordId() == null) {
+            throw new AccessDeniedException("Claim ownership mismatch.");
+        }
+    }
+
+    private PayerClaimEntity requireClaim(UUID id, UUID facilityId) {
+        if (id == null) throw new IllegalArgumentException("Claim ID required.");
+        PayerClaimEntity claim = claimRepo.findByIdAndFacilityId(id, facilityId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Payer claim not found"));
+        requireClaimOwnership(claim, facilityId);
+        if (!id.equals(claim.getId())) throw new AccessDeniedException("Claim identity mismatch.");
+        return claim;
     }
 
     @RestController
