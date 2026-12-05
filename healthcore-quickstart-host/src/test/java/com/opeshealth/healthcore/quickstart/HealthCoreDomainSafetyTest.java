@@ -3774,25 +3774,26 @@ class HealthCoreDomainSafetyTest {
         assertTrue(verifyResult.signatureValid());
         assertEquals("EdDSA", verifyResult.signingAlgorithm());
 
-        // Capability 8: Electronic Prior Authorization (Da Vinci PAS) & Coverage Eligibility
-        var eligibility = controller.verifyCoverageEligibility(
-                new com.opeshealth.healthcore.quickstart.service.PriorAuthAndEligibilityService.EligibilityCheckRequest(
-                        facilityId, patientId, "MRI", new BigDecimal("185000.00")
-                )).getBody();
-        assertNotNull(eligibility);
-        assertTrue(eligibility.benefitCovered());
-        assertTrue(eligibility.priorAuthorizationRequired());
-
-        var priorAuth = controller.submitPriorAuthorization(
-                new com.opeshealth.healthcore.quickstart.service.PriorAuthAndEligibilityService.PriorAuthSubmissionRequest(
-                        facilityId, patientId, "CPT-70553", "Brain MRI with and without contrast",
-                        "G43.909", "Refractory neurological deficit after 6 weeks of conservative therapy",
-                        true, new BigDecimal("185000.00"), "dr.nshome"
-                )).getBody();
-        assertNotNull(priorAuth);
-        assertEquals(
-                com.opeshealth.healthcore.quickstart.service.PriorAuthAndEligibilityService.PriorAuthDecision.APPROVED,
-                priorAuth.decision());
+        // Capability 8: No authoritative payer adapter is available in the reference host.
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var eligibilityFailure = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> controller.verifyCoverageEligibility(
+                            new com.opeshealth.healthcore.quickstart.service.PriorAuthAndEligibilityService.EligibilityCheckRequest(
+                                    facilityId, patientId, "MRI", new BigDecimal("185000.00"))));
+            assertEquals(503, eligibilityFailure.getStatusCode().value());
+            var priorAuthFailure = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> controller.submitPriorAuthorization(
+                            new com.opeshealth.healthcore.quickstart.service.PriorAuthAndEligibilityService.PriorAuthSubmissionRequest(
+                                    facilityId, patientId, "CPT-70553", "Brain MRI with and without contrast",
+                                    "G43.909", "Refractory neurological deficit after 6 weeks of conservative therapy",
+                                    true, new BigDecimal("185000.00"), "synthetic-clinician")));
+            assertEquals(503, priorAuthFailure.getStatusCode().value());
+            assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> controller.listPatientPriorAuthorizations(patientId)).getStatusCode().value());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
 
         // Capability 9: PROMs (PHQ-9 with Item 9 suicide risk alert)
         var phq9Result = controller.submitPromQuestionnaire(
