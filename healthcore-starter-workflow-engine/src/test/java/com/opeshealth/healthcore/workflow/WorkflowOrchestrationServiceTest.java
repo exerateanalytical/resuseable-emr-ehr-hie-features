@@ -10,6 +10,7 @@ import com.opeshealth.healthcore.workflow.spi.WorkflowSpi.WorkflowPriority;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.security.access.AccessDeniedException;
 
 import java.util.*;
 
@@ -48,7 +49,7 @@ class WorkflowOrchestrationServiceTest {
 
     @Test
     void seedsCatalogStartsWorkflowAndEnforcesValidStageTransitions() {
-        when(defRepo.findByFacilityIdAndWorkflowCode(eq(facilityId), any())).thenReturn(Optional.empty());
+        when(defRepo.findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(eq(facilityId), any())).thenReturn(Optional.empty());
         List<WorkflowDefinitionEntity> seeded = service.seedCatalogForFacility(facilityId);
         assertFalse(seeded.isEmpty());
 
@@ -56,19 +57,76 @@ class WorkflowOrchestrationServiceTest {
                 facilityId, "DISCHARGE_FLOW", WorkflowDomainCategory.EMR, "INITIATED",
                 Map.of("INITIATED", Set.of("MED_REC_DONE"), "MED_REC_DONE", Set.of("DISCHARGED")),
                 Set.of("DISCHARGED"), 60);
-        when(defRepo.findByFacilityIdAndWorkflowCode(facilityId, "DISCHARGE_FLOW")).thenReturn(Optional.of(def));
+        when(defRepo.findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(facilityId, "DISCHARGE_FLOW")).thenReturn(Optional.of(def));
 
         WorkflowInstanceEntity inst = service.startWorkflow(
                 facilityId, "DISCHARGE_FLOW", UUID.randomUUID(), "ENC-01",
                 WorkflowPriority.URGENT, Map.of(), "rn.1", "NURSE");
         assertEquals("INITIATED", inst.getCurrentStage());
 
-        when(instRepo.findById(inst.getId())).thenReturn(Optional.of(inst));
+        when(instRepo.findByIdAndFacilityId(inst.getId(), facilityId)).thenReturn(Optional.of(inst));
         assertThrows(IllegalStateException.class, () ->
                 service.transitionWorkflow(inst.getId(), "DISCHARGED", "rn.1", "NURSE", "Skip step", Map.of()));
 
         WorkflowInstanceEntity next = service.transitionWorkflow(
                 inst.getId(), "MED_REC_DONE", "pharm.1", "PHARMACIST", "Med rec complete", Map.of());
         assertEquals("MED_REC_DONE", next.getCurrentStage());
+    }
+
+    @Test
+    void missingFacilityRejectsTransitionAndTimelineBeforeRepositoryAccess() {
+        FacilityContext.clear();
+        UUID id = UUID.randomUUID();
+        assertThrows(RuntimeException.class, () -> service.transitionWorkflow(id,
+                "MED_REC_DONE", "rn.1", "NURSE", "", Map.of()));
+        assertThrows(RuntimeException.class, () -> service.getAuditTimeline(id));
+        verifyNoInteractions(instRepo, stepLogRepo, defRepo, outboxRepo);
+    }
+
+    @Test
+    void absentScopedInstanceCannotTransitionOrReadTimeline() {
+        UUID id = UUID.randomUUID();
+        when(instRepo.findByIdAndFacilityId(id, facilityId)).thenReturn(Optional.empty());
+        assertThrows(AccessDeniedException.class, () -> service.transitionWorkflow(id,
+                "MED_REC_DONE", "rn.1", "NURSE", "", Map.of()));
+        assertThrows(AccessDeniedException.class, () -> service.getAuditTimeline(id));
+        verify(instRepo, times(2)).findByIdAndFacilityId(id, facilityId);
+        verifyNoMoreInteractions(instRepo);
+        verifyNoInteractions(stepLogRepo, defRepo, outboxRepo);
+    }
+
+    @Test
+    void unexpectedForeignOrWrongInstanceRejectedBeforeHooksOrWrites() {
+        WorkflowInstanceEntity foreign = new WorkflowInstanceEntity();
+        foreign.setFacilityId(UUID.randomUUID());
+        when(instRepo.findByIdAndFacilityId(foreign.getId(), facilityId)).thenReturn(Optional.of(foreign));
+        assertThrows(AccessDeniedException.class, () -> service.transitionWorkflow(foreign.getId(),
+                "MED_REC_DONE", "rn.1", "NURSE", "", Map.of()));
+        assertThrows(AccessDeniedException.class, () -> service.getAuditTimeline(foreign.getId()));
+        foreign.setFacilityId(facilityId);
+        UUID otherId = UUID.randomUUID();
+        when(instRepo.findByIdAndFacilityId(otherId, facilityId)).thenReturn(Optional.of(foreign));
+        assertThrows(AccessDeniedException.class, () -> service.getAuditTimeline(otherId));
+        verify(instRepo, never()).save(any());
+        verifyNoInteractions(stepLogRepo, defRepo, outboxRepo);
+    }
+
+    @Test
+    void timelineReturnsOnlyMatchingFacilityAndInstanceLogs() {
+        WorkflowInstanceEntity inst = new WorkflowInstanceEntity();
+        inst.setFacilityId(facilityId);
+        when(instRepo.findByIdAndFacilityId(inst.getId(), facilityId)).thenReturn(Optional.of(inst));
+        WorkflowStepLogEntity log = new WorkflowStepLogEntity();
+        log.setFacilityId(facilityId);
+        log.setInstanceId(inst.getId());
+        when(stepLogRepo.findByFacilityIdAndInstanceIdOrderByTransitionedAtAsc(facilityId, inst.getId()))
+                .thenReturn(List.of(log));
+        assertEquals(List.of(log), service.getAuditTimeline(inst.getId()));
+        log.setFacilityId(UUID.randomUUID());
+        assertThrows(AccessDeniedException.class, () -> service.getAuditTimeline(inst.getId()));
+        log.setFacilityId(facilityId);
+        log.setInstanceId(UUID.randomUUID());
+        assertThrows(AccessDeniedException.class, () -> service.getAuditTimeline(inst.getId()));
+        verifyNoInteractions(defRepo, outboxRepo);
     }
 }
