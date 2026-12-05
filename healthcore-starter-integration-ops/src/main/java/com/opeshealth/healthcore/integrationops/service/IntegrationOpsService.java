@@ -20,6 +20,9 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
@@ -120,9 +123,19 @@ public class IntegrationOpsService {
                 .orElseThrow(() -> new AccessDeniedException("Missing authenticated facility context for Integration Operations."));
     }
 
+    private String requireActor() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken
+                || auth.getName() == null || auth.getName().isBlank()) {
+            throw new AccessDeniedException("Missing authenticated integration operator.");
+        }
+        return auth.getName();
+    }
+
     @Transactional
     public PartnerConformanceProfileEntity upsertPartnerProfile(UpsertPartnerRequest req, String actor) {
         UUID facilityId = requireFacilityId();
+        actor = requireActor();
         if (req == null || req.partnerCode() == null || req.partnerCode().isBlank()
                 || req.partnerName() == null || req.partnerName().isBlank()
                 || req.endpointUrl() == null || req.endpointUrl().isBlank()) {
@@ -168,6 +181,7 @@ public class IntegrationOpsService {
     @Transactional
     public PartnerConformanceProfileEntity updateCircuitState(UUID partnerId, String nextState, String actor) {
         UUID facilityId = requireFacilityId();
+        actor = requireActor();
         String normalized = nextState == null ? "" : nextState.trim().toUpperCase(Locale.ROOT);
         if (!Set.of("CLOSED", "OPEN", "HALF_OPEN").contains(normalized)) {
             throw new IllegalArgumentException("Invalid circuit breaker state: " + nextState);
@@ -197,6 +211,7 @@ public class IntegrationOpsService {
 
     private IntegrationMessageLedgerEntity recordMessage(String direction, EnqueueMessageRequest req, String actor) {
         UUID facilityId = requireFacilityId();
+        actor = requireActor();
         if (req == null || req.partnerId() == null
                 || req.idempotencyKey() == null || req.idempotencyKey().isBlank()
                 || req.messageType() == null || req.messageType().isBlank()
@@ -207,11 +222,26 @@ public class IntegrationOpsService {
         Optional<IntegrationMessageLedgerEntity> existing =
                 messageRepo.findByFacilityIdAndDirectionAndIdempotencyKey(facilityId, direction, idemKey);
         if (existing.isPresent()) {
-            return existing.get();
+            IntegrationMessageLedgerEntity prior = existing.get();
+            if (!facilityId.equals(prior.getFacilityId()) || !direction.equals(prior.getDirection())
+                    || !idemKey.equals(prior.getIdempotencyKey())) {
+                throw new AccessDeniedException("Message scope mismatch.");
+            }
+            if (!req.partnerId().equals(prior.getPartnerId())
+                    || !req.messageType().trim().equals(prior.getMessageType())
+                    || !sha256Hex(req.payloadBody()).equals(prior.getPayloadSha256())
+                    || !req.payloadBody().equals(prior.getPayloadBody())
+                    || (req.maxAttempts() != null ? Math.max(1, Math.min(10, req.maxAttempts())) : 5) != prior.getMaxAttempts()) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "Idempotency key reused for a different message.");
+            }
+            return prior;
         }
 
         PartnerConformanceProfileEntity partner = partnerRepo.findByIdAndFacilityId(req.partnerId(), facilityId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Partner profile not found"));
+        if (!req.partnerId().equals(partner.getId()) || !facilityId.equals(partner.getFacilityId())) {
+            throw new AccessDeniedException("Partner scope mismatch.");
+        }
         if (!partner.isActive()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "Partner profile is inactive: " + partner.getPartnerCode());
         }
@@ -255,8 +285,8 @@ public class IntegrationOpsService {
     @Transactional
     public IntegrationMessageLedgerEntity markDelivered(UUID messageId, int httpStatus, String actor) {
         UUID facilityId = requireFacilityId();
-        IntegrationMessageLedgerEntity msg = messageRepo.findByIdAndFacilityId(messageId, facilityId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Integration message not found"));
+        actor = requireActor();
+        IntegrationMessageLedgerEntity msg = scopedMessage(messageId, facilityId);
         msg.setAttemptCount(msg.getAttemptCount() + 1);
         msg.setDeliveryStatus("DELIVERED");
         msg.setLastHttpStatus(httpStatus);
@@ -281,8 +311,8 @@ public class IntegrationOpsService {
     @Transactional
     public IntegrationMessageLedgerEntity recordDeliveryFailure(UUID messageId, RecordFailureRequest req, String actor) {
         UUID facilityId = requireFacilityId();
-        IntegrationMessageLedgerEntity msg = messageRepo.findByIdAndFacilityId(messageId, facilityId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Integration message not found"));
+        actor = requireActor();
+        IntegrationMessageLedgerEntity msg = scopedMessage(messageId, facilityId);
         int attempts = msg.getAttemptCount() + 1;
         msg.setAttemptCount(attempts);
         msg.setLastHttpStatus(req != null ? req.httpStatus() : null);
@@ -313,6 +343,18 @@ public class IntegrationOpsService {
         return saved;
     }
 
+    private IntegrationMessageLedgerEntity scopedMessage(UUID messageId, UUID facilityId) {
+        if (messageId == null) {
+            throw new IllegalArgumentException("Message identifier required.");
+        }
+        IntegrationMessageLedgerEntity msg = messageRepo.findByIdAndFacilityId(messageId, facilityId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Integration message not found"));
+        if (!messageId.equals(msg.getId()) || !facilityId.equals(msg.getFacilityId())) {
+            throw new AccessDeniedException("Message scope mismatch.");
+        }
+        return msg;
+    }
+
     @Transactional
     public IntegrationMessageLedgerEntity replayMessage(UUID messageId, ReplayRequest req) {
         UUID facilityId = requireFacilityId();
@@ -320,8 +362,11 @@ public class IntegrationOpsService {
                 || req.justification() == null || req.justification().isBlank()) {
             throw new IllegalArgumentException("replayedBy and justification are mandatory for message replay.");
         }
-        IntegrationMessageLedgerEntity msg = messageRepo.findByIdAndFacilityId(messageId, facilityId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Integration message not found"));
+        String actor = requireActor();
+        if (!actor.equals(req.replayedBy().trim())) {
+            throw new AccessDeniedException("Replay actor mismatch.");
+        }
+        IntegrationMessageLedgerEntity msg = scopedMessage(messageId, facilityId);
         String prev = msg.getDeliveryStatus();
         if (!Set.of("DEAD_LETTERED", "RETRYING").contains(prev)) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
@@ -337,22 +382,34 @@ public class IntegrationOpsService {
         IntegrationReplayAuditEntity replay = new IntegrationReplayAuditEntity();
         replay.setFacilityId(facilityId);
         replay.setMessageId(saved.getId());
-        replay.setReplayedBy(req.replayedBy().trim());
+        replay.setReplayedBy(actor);
         replay.setJustification(req.justification().trim());
         replay.setPreviousStatus(prev);
         replay.setOutcomeStatus("REPLAYED");
         replayRepo.save(replay);
 
-        audit(facilityId, req.replayedBy(), "INTOPS_DLQ_REPLAY", saved.getIdempotencyKey(),
-                "prev=" + prev + " reason=" + req.justification().trim());
+        audit(facilityId, actor, "INTOPS_DLQ_REPLAY", saved.getId().toString(),
+                "prev=" + prev);
         return saved;
     }
 
     @Transactional
     public int batchReplayPartnerDeadLetters(UUID partnerId, ReplayRequest req) {
         UUID facilityId = requireFacilityId();
+        String actor = requireActor();
+        if (partnerId == null || req == null || req.replayedBy() == null
+                || !actor.equals(req.replayedBy().trim())
+                || req.justification() == null || req.justification().isBlank()) {
+            throw new AccessDeniedException("Invalid batch replay scope or actor.");
+        }
         List<IntegrationMessageLedgerEntity> dlq = messageRepo
                 .findByFacilityIdAndPartnerIdAndDeliveryStatusOrderByCreatedAtAsc(facilityId, partnerId, "DEAD_LETTERED");
+        for (IntegrationMessageLedgerEntity item : dlq) {
+            if (!facilityId.equals(item.getFacilityId()) || !partnerId.equals(item.getPartnerId())
+                    || !"DEAD_LETTERED".equals(item.getDeliveryStatus())) {
+                throw new AccessDeniedException("Batch replay scope mismatch.");
+            }
+        }
         for (IntegrationMessageLedgerEntity item : dlq) {
             replayMessage(item.getId(), req);
         }
@@ -408,8 +465,8 @@ public class IntegrationOpsService {
 
     private void audit(UUID facilityId, String actor, String action, String resourceId, String detail) {
         if (auditService != null) {
-            auditService.record(facilityId, null, actor != null && !actor.isBlank() ? actor : "INTOPS_SYSTEM",
-                    action, "IntegrationOps", resourceId, "SUCCESS", detail);
+            auditService.recordEvent(facilityId.toString(), actor, null, action,
+                    "IntegrationOps", resourceId, null, "PENDING_COMMIT", detail, "internal");
         }
     }
 
