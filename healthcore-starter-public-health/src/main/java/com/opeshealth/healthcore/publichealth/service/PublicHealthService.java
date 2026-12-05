@@ -28,7 +28,9 @@ import java.util.*;
 
 public class PublicHealthService {
 
-    public interface ChwHouseholdRepository extends JpaRepository<ChwHouseholdEntity, UUID> {}
+    public interface ChwHouseholdRepository extends JpaRepository<ChwHouseholdEntity, UUID> {
+        Optional<ChwHouseholdEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+    }
     public interface ChwVisitRepository extends JpaRepository<ChwVisitEntity, UUID> {}
     public interface HomeCarePlanRepository extends JpaRepository<HomeCarePlanEntity, UUID> {}
     public interface ImmunizationRepository extends JpaRepository<ImmunizationRecordEntity, UUID> {}
