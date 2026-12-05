@@ -4466,19 +4466,27 @@ class HealthCoreDomainSafetyTest {
         assertEquals("APPEAL_SUBMITTED", appealed.status());
 
         // 11. Integration DLQ & Webhook/MLLP Replay Management
-        var dlqController = new com.opeshealth.healthcore.quickstart.web.IntegrationDlqReplayController(
-                new com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService(auditLogging));
-        var dlqEntry = dlqController.recordDeadLetter(
-                new com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService.RecordDeadLetterRequest(
-                        facilityId,
-                        com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService.IntegrationChannelType.FHIR_SUBSCRIPTION_WEBHOOK,
-                        "https://regional-hie.local/webhook", "Observation", "obs-99", "corr-1", "{}", 503, "Downstream 503")).getBody();
-        assertNotNull(dlqEntry);
-        var bulkReplay = dlqController.replayBulk(
-                com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService.IntegrationChannelType.FHIR_SUBSCRIPTION_WEBHOOK,
-                "ops.admin").getBody();
-        assertNotNull(bulkReplay);
-        assertEquals(1, bulkReplay.succeededCount());
+        var dlqService = new com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService(auditLogging);
+        var dlqController = new com.opeshealth.healthcore.quickstart.web.IntegrationDlqReplayController(dlqService);
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var dlqEntry = dlqController.recordDeadLetter(
+                    new com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService.RecordDeadLetterRequest(
+                            facilityId,
+                            com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService.IntegrationChannelType.FHIR_SUBSCRIPTION_WEBHOOK,
+                            "https://regional-hie.local/webhook", "Observation", "obs-99", "corr-1", "{}", 503, "Downstream 503")).getBody();
+            assertNotNull(dlqEntry);
+            var unavailable = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> dlqController.replayBulk(
+                            com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService.IntegrationChannelType.FHIR_SUBSCRIPTION_WEBHOOK,
+                            "ops.admin"));
+            assertEquals(503, unavailable.getStatusCode().value());
+            assertEquals(dlqEntry, dlqService.getDeadLetter(dlqEntry.dlqId()));
+            assertEquals("DEAD_LETTER_OPEN", dlqService.getDeadLetter(dlqEntry.dlqId()).status());
+            assertEquals(0, dlqService.getDeadLetter(dlqEntry.dlqId()).replayAttempts());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
 
         // 12. Multi-Tenant SaaS Onboarding & Feature-Flag Governance
         var tenantController = new com.opeshealth.healthcore.quickstart.web.TenantGovernanceController(
