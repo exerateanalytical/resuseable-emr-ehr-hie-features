@@ -194,7 +194,7 @@ public class CarePlanPathwayService {
     }
 
     /**
-     * Marks a CarePlan milestone task completed and checks if associated clinical goals are achieved.
+     * Records the completed milestone. Clinical goals retain their independently assessed outcomes.
      */
     @ClinicalAudit(action = "FHIR_CAREPLAN_TASK_COMPLETE", resourceType = "Task")
     public LongitudinalCarePlan completeCarePlanTask(UUID carePlanId, UUID taskId, String clinicianId) {
@@ -215,14 +215,6 @@ public class CarePlanPathwayService {
         }
         if (!matched) {
             throw new NoSuchElementException("CarePlan Task not found: " + taskId);
-        }
-        boolean allDone = state.tasks.stream().allMatch(t -> "completed".equalsIgnoreCase(t.status()));
-        if (allDone) {
-            for (int i = 0; i < state.goals.size(); i++) {
-                CarePlanGoal g = state.goals.get(i);
-                state.goals.set(i, new CarePlanGoal(
-                        g.goalId(), g.description(), g.loincCode(), g.targetMeasureText(), "achieved", g.targetDate()));
-            }
         }
         return toSnapshot(state);
     }
