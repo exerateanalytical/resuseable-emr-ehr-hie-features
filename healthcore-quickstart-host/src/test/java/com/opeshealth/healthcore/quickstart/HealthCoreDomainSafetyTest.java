@@ -4370,31 +4370,39 @@ class HealthCoreDomainSafetyTest {
         UUID patientId = UUID.randomUUID();
 
         // 1. SMART Health Links (shlink:/) — AES-256-GCM encryption, passcode manifest, decryption & revocation
-        var shlController = new com.opeshealth.healthcore.quickstart.web.SmartHealthLinkController(
-                new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService(auditLogging));
-        var shlCreated = shlController.createSmartHealthLink(
-                "https://healthcore.opeshealthsystems.com",
-                new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.CreateSmartHealthLinkRequest(
-                        facilityId, patientId, "Emergency Travel IPS", "994411", true, 48, 5,
-                        List.of(new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.ShlFileInput(
-                                "application/fhir+json", "ips.json", "{\"resourceType\":\"Bundle\",\"type\":\"document\"}"))
-                )).getBody();
-        assertNotNull(shlCreated);
-        assertTrue(shlCreated.shlinkUri().startsWith("shlink:/"));
-        assertThrows(SecurityException.class, () -> shlController.resolveManifest(
-                shlCreated.shlId(), "https://healthcore.opeshealthsystems.com",
-                new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.ShlManifestRequest("BorderClinic", "WRONG", 0)));
-        var shlManifest = shlController.resolveManifest(
-                shlCreated.shlId(), "https://healthcore.opeshealthsystems.com",
-                new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.ShlManifestRequest("BorderClinic", "994411", 0)).getBody();
-        assertNotNull(shlManifest);
-        assertEquals(1, shlManifest.files().size());
-        var decryptedShl = shlController.decryptFile(
-                shlCreated.shlId(), shlManifest.files().getFirst().fileId(), shlCreated.symmetricKeyBase64Url()).getBody();
-        assertNotNull(decryptedShl);
-        assertTrue(decryptedShl.digestVerified());
-        assertTrue(decryptedShl.plainContent().contains("\"Bundle\""));
-        shlController.revokeSmartHealthLink(shlCreated.shlId(), "Trip ended", "https://healthcore.opeshealthsystems.com");
+        var priorShlFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var shlController = new com.opeshealth.healthcore.quickstart.web.SmartHealthLinkController(
+                    new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService(auditLogging));
+            var shlCreated = shlController.createSmartHealthLink(
+                    "https://healthcore.opeshealthsystems.com",
+                    new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.CreateSmartHealthLinkRequest(
+                            facilityId, patientId, "Emergency Travel IPS", "994411", true, 48, 5,
+                            List.of(new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.ShlFileInput(
+                                    "application/fhir+json", "ips.json", "{\"resourceType\":\"Bundle\",\"type\":\"document\"}"))
+                    )).getBody();
+            assertNotNull(shlCreated);
+            assertTrue(shlCreated.shlinkUri().startsWith("shlink:/"));
+            assertThrows(SecurityException.class, () -> shlController.resolveManifest(
+                    shlCreated.shlId(), "https://healthcore.opeshealthsystems.com",
+                    new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.ShlManifestRequest("BorderClinic", "WRONG", 0)));
+            var shlManifest = shlController.resolveManifest(
+                    shlCreated.shlId(), "https://healthcore.opeshealthsystems.com",
+                    new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.ShlManifestRequest("BorderClinic", "994411", 0)).getBody();
+            assertNotNull(shlManifest);
+            assertEquals(1, shlManifest.files().size());
+            var decryptedShl = shlController.decryptFile(
+                    shlCreated.shlId(), shlManifest.files().getFirst().fileId(), shlCreated.symmetricKeyBase64Url()).getBody();
+            assertNotNull(decryptedShl);
+            assertTrue(decryptedShl.digestVerified());
+            assertTrue(decryptedShl.plainContent().contains("\"Bundle\""));
+            shlController.revokeSmartHealthLink(shlCreated.shlId(), "Trip ended", "https://healthcore.opeshealthsystems.com");
+        } finally {
+            priorShlFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
 
         // 2. FHIR Chart Portability (Patient/$everything & Compartment Search)
         var portabilityController = new com.opeshealth.healthcore.quickstart.web.FhirChartPortabilityController(
