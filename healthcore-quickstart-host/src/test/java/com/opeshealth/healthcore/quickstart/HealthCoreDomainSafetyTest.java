@@ -4439,25 +4439,30 @@ class HealthCoreDomainSafetyTest {
         assertEquals(2, omopExport.conditionOccurrenceTable().size());
 
         // 9. Resumable Chunked Encrypted Offline Media Sync
-        var mediaController = new com.opeshealth.healthcore.quickstart.web.OfflineMediaSyncController(
-                new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService(auditLogging));
-        byte[] chunk0 = "encrypted-wound-part-1-".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        byte[] chunk1 = "encrypted-wound-part-2".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        var initMedia = mediaController.initiateUpload(
-                new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService.InitMediaUploadRequest(
-                        facilityId, patientId, "kmp-android-01", "wound.jpg.enc", "image/jpeg", "WOUND_PHOTO",
-                        2, chunk0.length + chunk1.length, null, true)).getBody();
-        assertNotNull(initMedia);
-        mediaController.uploadChunk(initMedia.uploadId(),
-                new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService.MediaChunkUploadRequest(
-                        0, java.util.Base64.getEncoder().encodeToString(chunk0), null));
-        mediaController.uploadChunk(initMedia.uploadId(),
-                new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService.MediaChunkUploadRequest(
-                        1, java.util.Base64.getEncoder().encodeToString(chunk1), null));
-        var completedMedia = mediaController.completeUpload(initMedia.uploadId()).getBody();
-        assertNotNull(completedMedia);
-        assertEquals("COMPLETED_VERIFIED", completedMedia.status());
-        assertNotNull(completedMedia.fhirDocumentReferenceId());
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var mediaController = new com.opeshealth.healthcore.quickstart.web.OfflineMediaSyncController(
+                    new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService(auditLogging));
+            byte[] chunk0 = "encrypted-wound-part-1-".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] chunk1 = "encrypted-wound-part-2".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            var initMedia = mediaController.initiateUpload(
+                    new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService.InitMediaUploadRequest(
+                            facilityId, patientId, "kmp-android-01", "wound.jpg.enc", "image/jpeg", "WOUND_PHOTO",
+                            2, chunk0.length + chunk1.length, null, true)).getBody();
+            assertNotNull(initMedia);
+            mediaController.uploadChunk(initMedia.uploadId(),
+                    new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService.MediaChunkUploadRequest(
+                            0, java.util.Base64.getEncoder().encodeToString(chunk0), null));
+            mediaController.uploadChunk(initMedia.uploadId(),
+                    new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService.MediaChunkUploadRequest(
+                            1, java.util.Base64.getEncoder().encodeToString(chunk1), null));
+            var completedMedia = mediaController.completeUpload(initMedia.uploadId()).getBody();
+            assertNotNull(completedMedia);
+            assertEquals("COMPLETED_VERIFIED", completedMedia.status());
+            assertNotNull(completedMedia.fhirDocumentReferenceId());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
 
         // 10. Payer Clearinghouse: reject unverified submission, remittance and appeal evidence.
         var clearinghouseController = new com.opeshealth.healthcore.quickstart.web.PayerClearinghouseController(

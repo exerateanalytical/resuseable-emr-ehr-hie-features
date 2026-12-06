@@ -11,7 +11,8 @@ package com.opeshealth.healthcore.quickstart.service;
 
 import com.opeshealth.healthcore.quickstart.service.FhirAuditLoggingService.FhirAccessAuditCommand;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -130,7 +131,7 @@ public class OfflineMediaSyncService {
             throw new IllegalArgumentException("InitMediaUploadRequest with patientId and totalChunks > 0 is required");
         }
         UUID uploadId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         MediaUploadState state = new MediaUploadState(
                 uploadId,
                 facilityId,
@@ -224,11 +225,21 @@ public class OfflineMediaSyncService {
     }
 
     private MediaUploadState requireSession(UUID uploadId) {
+        UUID facility = requireFacility(null);
         MediaUploadState state = sessionsById.get(uploadId);
-        if (state == null) {
+        if (state == null || !facility.equals(state.facilityId)) {
             throw new NoSuchElementException("Media upload session not found: " + uploadId);
         }
         return state;
+    }
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId().orElseThrow(() ->
+                new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
+        return active;
     }
 
     private static List<Integer> missingChunks(MediaUploadState state) {
