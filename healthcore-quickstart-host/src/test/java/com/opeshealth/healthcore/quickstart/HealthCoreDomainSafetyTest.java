@@ -4451,30 +4451,36 @@ class HealthCoreDomainSafetyTest {
         assertEquals("COMPLETED_VERIFIED", completedMedia.status());
         assertNotNull(completedMedia.fhirDocumentReferenceId());
 
-        // 10. Payer Clearinghouse, EDI X12 837/835 & Denial Appeals
+        // 10. Payer Clearinghouse: reject unverified submission, remittance and appeal evidence.
         var clearinghouseController = new com.opeshealth.healthcore.quickstart.web.PayerClearinghouseController(
                 new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService(auditLogging));
-        var claim = clearinghouseController.submitClaim(
-                new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.ClaimSubmissionRequest(
-                        facilityId, patientId, "PAYER-CNPS", "MEM-8821", "837P", "NPI-123456",
-                        java.time.LocalDate.now(), List.of("I10"),
-                        List.of(new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.ClaimServiceLine(
-                                "99214", "Cardiology Follow-up", 1, 25000L)),
-                        "XAF")).getBody();
-        assertNotNull(claim);
-        assertTrue(claim.scrubbingResult().passed());
-        assertTrue(claim.ediX12837Payload().contains("ST*837*"));
-        var denied = clearinghouseController.reconcileRemittance(
-                new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.Edi835RemittanceRequest(
-                        claim.claimId(), "TR-835-01", 0L, 25000L, "96", "N130", "DENIED")).getBody();
-        assertNotNull(denied);
-        assertTrue(denied.fhirExplanationOfBenefitJson().contains("\"ExplanationOfBenefit\""));
-        var appealed = clearinghouseController.appealClaim(
-                claim.claimId(),
-                new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.ClaimAppealRequest(
-                        "billing.lead", "Attached specialist referral and signed ECG clinical documentation.", List.of("DocumentReference/1"))).getBody();
-        assertNotNull(appealed);
-        assertEquals("APPEAL_SUBMITTED", appealed.status());
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var submissionUnavailable = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> clearinghouseController.submitClaim(
+                            new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.ClaimSubmissionRequest(
+                                    facilityId, patientId, "PAYER-SYNTHETIC", "MEM-SYNTHETIC", "837P", "LICENSE-SYNTHETIC",
+                                    java.time.LocalDate.now(), List.of("I10"),
+                                    List.of(new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.ClaimServiceLine(
+                                            "99214", "Synthetic follow-up", 1, 25000L)), "XAF")));
+            assertEquals(503, submissionUnavailable.getStatusCode().value());
+            UUID syntheticClaim = UUID.randomUUID();
+            var remittanceUnavailable = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> clearinghouseController.reconcileRemittance(
+                            new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.Edi835RemittanceRequest(
+                                    syntheticClaim, "TR-SYNTHETIC", 0L, 25000L, "96", "N130", "DENIED")));
+            assertEquals(503, remittanceUnavailable.getStatusCode().value());
+            var appealUnavailable = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> clearinghouseController.appealClaim(syntheticClaim,
+                            new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.ClaimAppealRequest(
+                                    "synthetic-actor", "Synthetic supporting documentation.", List.of("DocumentReference/1"))));
+            assertEquals(503, appealUnavailable.getStatusCode().value());
+            var historyUnavailable = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> clearinghouseController.listClaims(null));
+            assertEquals(503, historyUnavailable.getStatusCode().value());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
 
         // 11. Integration DLQ & Webhook/MLLP Replay Management
         var dlqService = new com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService(auditLogging);
