@@ -3759,6 +3759,17 @@ class HealthCoreDomainSafetyTest {
         }
 
         // Capability 7: International Patient Summary (Patient/{id}/$summary) with DS4P & JWS RS256/EdDSA verification
+        var emptyIps = controller.generatePatientIpsSummary(patientId, "dr.routine", null, null, "RS256").getBody();
+        assertNotNull(emptyIps);
+        var emptyBundle = (org.hl7.fhir.r4.model.Bundle) ca.uhn.fhir.context.FhirContext.forR4()
+                .newJsonParser().parseResource(emptyIps.fhirIpsDocumentBundleJson());
+        assertTrue(emptyBundle.getEntry().stream().noneMatch(e -> e.getResource() instanceof org.hl7.fhir.r4.model.Condition
+                || e.getResource() instanceof org.hl7.fhir.r4.model.AllergyIntolerance
+                || e.getResource() instanceof org.hl7.fhir.r4.model.MedicationStatement
+                || e.getResource() instanceof org.hl7.fhir.r4.model.Immunization));
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService(patientService)
+                        .generateSignedPatientSummary(patientId, "dr.routine", null, "RS256"));
         controller.seedPatientIpsData(new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService.IpsSeedClinicalSummaryRequest(
                 patientId,
                 List.of(
@@ -3791,6 +3802,21 @@ class HealthCoreDomainSafetyTest {
         assertNotNull(verifyResult);
         assertTrue(verifyResult.signatureValid());
         assertEquals("EdDSA", verifyResult.signingAlgorithm());
+        var tamperedIps = ipsService.verifySignedIpsBundle(unlockedIps.jwsCompactSignature() + "x");
+        assertFalse(tamperedIps.signatureValid());
+        assertNull(tamperedIps.patientId());
+        assertNull(tamperedIps.decodedIpsBundleJson());
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+        try {
+            assertThrows(java.util.NoSuchElementException.class,
+                    () -> ipsService.getSignedIpsBundle(unlockedIps.documentBundleId()));
+            var foreignIps = ipsService.verifySignedIpsBundle(unlockedIps.jwsCompactSignature());
+            assertFalse(foreignIps.signatureValid());
+            assertNull(foreignIps.patientId());
+            assertNull(foreignIps.decodedIpsBundleJson());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        }
 
         // Capability 8: No authoritative payer adapter is available in the reference host.
         com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
