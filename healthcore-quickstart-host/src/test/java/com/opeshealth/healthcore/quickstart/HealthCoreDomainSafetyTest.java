@@ -3596,6 +3596,8 @@ class HealthCoreDomainSafetyTest {
         );
 
         UUID facilityId = UUID.randomUUID();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
         Patient createdPatient = patientService.createFromFhirJson(facilityId, """
                 {
                   "resourceType": "Patient",
@@ -3840,6 +3842,9 @@ class HealthCoreDomainSafetyTest {
         assertNotNull(deliveredNotifications);
         assertTrue(deliveredNotifications.size() >= 2);
         assertTrue(deliveredNotifications.get(0).hmacSha256Signature().startsWith("sha256="));
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
     }
 
     @Test
@@ -4084,6 +4089,8 @@ class HealthCoreDomainSafetyTest {
         var consentController = new com.opeshealth.healthcore.quickstart.web.ConsentController(consentService);
 
         UUID facilityId = UUID.randomUUID();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
         UUID patientId = UUID.randomUUID();
 
         // 1. Register an HL7 FHIR R4 Consent directive from raw FHIR R4 Consent JSON restricting HIV, PSY, and ETH
@@ -4230,6 +4237,9 @@ class HealthCoreDomainSafetyTest {
         ).getBody();
         assertNotNull(revokedConsent);
         assertEquals("inactive", revokedConsent.status());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
     }
 
     @Test
