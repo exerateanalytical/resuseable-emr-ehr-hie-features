@@ -11,6 +11,7 @@ import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
 import com.opeshealth.healthcore.publichealth.domain.PublicHealthEntities.*;
 import com.opeshealth.healthcore.publichealth.service.PublicHealthService;
 import com.opeshealth.healthcore.publichealth.service.PublicHealthService.*;
+import com.opeshealth.healthcore.publichealth.service.ImmunizationForecastPolicy;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -114,20 +115,95 @@ class PublicHealthSurveillanceTest {
         assertTrue(saved.getReferralQrToken().startsWith("OPES-REF-"));
     }
 
-    @Test
-    void immunizationComputesNextDueDateForEarlySeriesDose() {
+    private ImmunizationRecordEntity historicalDose(String product) {
+        var dose = new ImmunizationRecordEntity();
+        dose.setFacilityId(UUID.randomUUID());
+        dose.setPatientId(UUID.randomUUID());
+        dose.setCvxCode(product);
+        dose.setBatchLot("TEST-LOT");
+        dose.setVaccineName("Synthetic product");
+        dose.setDoseNumber(1);
+        dose.setAdministeredAt(Instant.parse("2020-03-01T08:00:00Z"));
         when(immunizationRepo.save(any(ImmunizationRecordEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+        return dose;
+    }
 
-        ImmunizationRecordEntity rec = new ImmunizationRecordEntity();
-        rec.setFacilityId(UUID.randomUUID());
-        rec.setPatientId(UUID.randomUUID());
-        rec.setCvxCode("10");
-        rec.setVaccineName("IPV Polio");
-        rec.setDoseNumber(1);
+    private PublicHealthService withSchedule(ImmunizationForecastPolicy policy) {
+        return new PublicHealthService(householdRepo, visitRepo, homeCareRepo, immunizationRepo,
+                surveillanceRepo, contactRepo, cifRepo, cascadeRepo, outboxRepo, policy);
+    }
 
-        ImmunizationRecordEntity saved = service.recordImmunization(rec);
+    @Test
+    void missingScheduleKeepsHistoricalDoseForReview() {
+        var saved = service.recordImmunization(historicalDose("TEST-A"));
+        assertNull(saved.getNextDueDate());
+        assertEquals("REVIEW_REQUIRED", saved.getForecastStatus());
+        assertNull(saved.getForecastScheduleVersion());
+        assertEquals(Instant.parse("2020-03-01T08:00:00Z"), saved.getAdministeredAt());
+    }
 
-        assertEquals(LocalDate.now().plusWeeks(4), saved.getNextDueDate());
+    @Test
+    void anExplicitDateRetainsItsOrigin() {
+        var record = historicalDose("TEST-B");
+        record.setNextDueDate(LocalDate.of(2020, 5, 15));
+        var saved = service.recordImmunization(record);
+        assertEquals(record.getNextDueDate(), saved.getNextDueDate());
+        assertEquals("RECORDED_DATE", saved.getForecastStatus());
+        assertNull(saved.getForecastScheduleVersion());
+    }
+
+    @Test
+    void forecastUsesProductFacilityPatientAndActualAdministration() {
+        var first = historicalDose("TEST-A");
+        var second = historicalDose("TEST-B");
+        var engine = withSchedule(dose -> {
+            var original = "TEST-A".equals(dose.productCode()) ? first : second;
+            assertEquals(original.getPatientId(), dose.patientId());
+            assertEquals(original.getFacilityId(), dose.facilityId());
+            var date = LocalDate.ofInstant(dose.administeredAt(), java.time.ZoneOffset.UTC);
+            return new ImmunizationForecastPolicy.Forecast(ImmunizationForecastPolicy.Status.DUE,
+                    date.plusDays("TEST-A".equals(dose.productCode()) ? 9 : 16), "fixture-v2");
+        });
+        assertEquals(LocalDate.of(2020, 3, 10), engine.recordImmunization(first).getNextDueDate());
+        assertEquals(LocalDate.of(2020, 3, 17), engine.recordImmunization(second).getNextDueDate());
+        assertEquals("DUE", second.getForecastStatus());
+        assertEquals("fixture-v2", first.getForecastScheduleVersion());
+    }
+
+    @Test
+    void completedSeriesHasNoDueDate() {
+        var engine = withSchedule(dose -> new ImmunizationForecastPolicy.Forecast(
+                ImmunizationForecastPolicy.Status.SERIES_COMPLETE, null, "fixture-v2"));
+        var saved = engine.recordImmunization(historicalDose("TEST-C"));
+        assertEquals("SERIES_COMPLETE", saved.getForecastStatus());
+        assertNull(saved.getNextDueDate());
+    }
+
+    @Test
+    void anUnavailableScheduleStillRecordsTheDose() {
+        var engine = withSchedule(dose -> { throw new ImmunizationForecastPolicy.ScheduleUnavailableException("offline"); });
+        var saved = engine.recordImmunization(historicalDose("TEST-C"));
+        assertEquals("REVIEW_REQUIRED", saved.getForecastStatus());
+        verify(immunizationRepo).save(saved);
+    }
+
+    @Test
+    void missingProductCannotProduceAnAutomaticForecast() {
+        var engine = withSchedule(dose -> { throw new AssertionError("Missing product"); });
+        assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> engine.recordImmunization(historicalDose(" ")));
+        verify(immunizationRepo, never()).save(any());
+    }
+
+    @Test
+    void omittedAdministrationTimeCannotBecomeEntryTime() {
+        assertNull(new ImmunizationRecordEntity().getAdministeredAt());
+        var input = historicalDose("TEST-A");
+        input.setAdministeredAt(null);
+        var failure = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> service.recordImmunization(input));
+        assertEquals(400, failure.getStatusCode().value());
+        verify(immunizationRepo, never()).save(any());
     }
 
     @Test

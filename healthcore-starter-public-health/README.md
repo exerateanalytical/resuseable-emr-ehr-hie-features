@@ -94,3 +94,13 @@ Does not include live Ministry of Health DHIS2 production credentials or telecom
 ## 16. Known Limitations
 - Live Maven/JUnit/Testcontainers execution must be verified in JDK 25 + Docker CI.
 - Refer to `docs/KNOWN_LIMITATIONS_REGISTER.md` for full platform-level caveats and go-live gates.
+
+## Recording a dose and its forecast
+
+The administration endpoint requires the actual administeredAt timestamp, including for historical entries. Clients that previously omitted it must supply the observed time. Missing required administration facts are rejected before persistence. The create endpoint preserves existing records; a correction needs a separate governed workflow. A caller-supplied nextDueDate is labeled RECORDED_DATE. For an automatic forecast, the host supplies one facility-approved ImmunizationForecastPolicy bean. The provider receives the facility, patient, product code, dose number and administration instant; it is responsible for reconciling the patient history, programme rules, schedule version, eligibility and local timezone. Production schedules come from the adopting programme. The starter ships no clinical interval.
+
+A DUE decision has a due date and schedule version. SERIES_COMPLETE has a schedule version and no due date. REVIEW_REQUIRED preserves the administered dose when the available clinical history or rule is insufficient or approved content is unavailable. The care team should reconcile these records in its facility-scoped review queue. RECORDED_DATE classifies the source and by itself supplies no approval for a reminder. Verify the date against the current programme or an authorized clinical review before use. Never treat a null date as proof that the course is complete.
+
+Apply public_health/004-immunization-forecast.xml with the existing host migrations before upgrading the application. Prior rows are labeled LEGACY_UNVERIFIED, with their original dates retained. Reconcile them with the source record and current approved schedule before issuing reminders. Custom starter deployments must include this changelog in their own master.
+
+Run the synthetic regression and database migration check with Java 25 and Docker using `mvn -pl healthcore-starter-public-health -am -Dtest=PublicHealthSurveillanceTest,ImmunizationForecastPostgresIT -Dsurefire.failIfNoSpecifiedTests=false test`. For a disposable external PostgreSQL instance, set HEALTHCORE_TEST_POSTGRES_URL, HEALTHCORE_TEST_POSTGRES_USER and HEALTHCORE_TEST_POSTGRES_PASSWORD. The test creates and removes a uniquely named schema, applies the original and new migrations around a historical row, and reloads a new service-written dose in a separate Hibernate session.

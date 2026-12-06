@@ -16,6 +16,7 @@ import com.opeshealth.healthcore.publichealth.domain.PublicHealthEntities;
 import com.opeshealth.healthcore.publichealth.service.Dhis2PushClient;
 import com.opeshealth.healthcore.publichealth.service.Dhis2PushClient.*;
 import com.opeshealth.healthcore.publichealth.service.PublicHealthService;
+import com.opeshealth.healthcore.publichealth.service.ImmunizationForecastPolicy;
 import com.opeshealth.healthcore.publichealth.service.PublicHealthService.*;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -51,10 +52,12 @@ public class PublicHealthAutoConfiguration {
             ContactTracingRepository contactRepo,
             CaseInvestigationRepository cifRepo,
             ChronicCascadeRepository cascadeRepo,
-            OutboxRelayService.OutboxRepository outboxRepo) {
+            OutboxRelayService.OutboxRepository outboxRepo,
+            ObjectProvider<ImmunizationForecastPolicy> forecastPolicy) {
         return new PublicHealthService(
                 householdRepo, visitRepo, homeCareRepo, immunizationRepo, surveillanceRepo,
-                contactRepo, cifRepo, cascadeRepo, outboxRepo);
+                contactRepo, cifRepo, cascadeRepo, outboxRepo,
+                forecastPolicy.getIfAvailable(() -> dose -> ImmunizationForecastPolicy.Forecast.reviewRequired()));
     }
 
     @Bean

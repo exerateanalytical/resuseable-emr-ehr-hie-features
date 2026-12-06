@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<databaseChangeLog
+        xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+        xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+        xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog
+        https://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+    <changeSet id="004-immunization-forecast" author="opes-health">
+        <addColumn tableName="hc_immunization_records">
+            <column name="forecast_status" type="varchar(24)" defaultValue="LEGACY_UNVERIFIED">
+                <constraints nullable="false"/>
+            </column>
+            <column name="forecast_schedule_version" type="varchar(128)"/>
+        </addColumn>
+        <createIndex indexName="hc_imm_forecast_facility_status" tableName="hc_immunization_records">
+            <column name="facility_id"/>
+            <column name="forecast_status"/>
+        </createIndex>
+    </changeSet>
+</databaseChangeLog>
