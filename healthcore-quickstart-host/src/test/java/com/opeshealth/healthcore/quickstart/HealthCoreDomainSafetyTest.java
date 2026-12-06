@@ -3674,22 +3674,29 @@ class HealthCoreDomainSafetyTest {
         assertTrue(pgxAlert.blockAdministrationWithoutOverride());
 
         // Capability 3: Remote Patient Monitoring (RPM) & NEWS2 / MEWS / qSOFA
-        var wearable = controller.registerWearableDevice(
-                new com.opeshealth.healthcore.quickstart.service.RemotePatientMonitoringService.WearableDeviceRegistrationRequest(
-                        facilityId, patientId, "SN-OPES-PATCH-900", "SMART_PATCH", "Opes BioTelemetry", false
-                )).getBody();
-        assertNotNull(wearable);
-        var ews = controller.ingestRpmTelemetry(
-                new com.opeshealth.healthcore.quickstart.service.RemotePatientMonitoringService.RpmVitalTelemetryPacket(
-                        facilityId, patientId, null, wearable.deviceId(),
-                        26, 89, true, false, 86, 54, 134,
-                        com.opeshealth.healthcore.quickstart.service.RemotePatientMonitoringService.ConsciousnessAcvpu.CONFUSION,
-                        39.2
-                )).getBody();
-        assertNotNull(ews);
-        assertTrue(ews.news2TotalScore() >= 14);
-        assertEquals(3, ews.qsofaTotalScore());
-        assertTrue(ews.rapidResponseTeamTriggered());
+        var priorRpmFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            var wearable = controller.registerWearableDevice(
+                    new com.opeshealth.healthcore.quickstart.service.RemotePatientMonitoringService.WearableDeviceRegistrationRequest(
+                            facilityId, patientId, "SN-OPES-PATCH-900", "SMART_PATCH", "Opes BioTelemetry", false
+                    )).getBody();
+            assertNotNull(wearable);
+            var ews = controller.ingestRpmTelemetry(
+                    new com.opeshealth.healthcore.quickstart.service.RemotePatientMonitoringService.RpmVitalTelemetryPacket(
+                            facilityId, patientId, null, wearable.deviceId(),
+                            26, 89, true, false, 86, 54, 134,
+                            com.opeshealth.healthcore.quickstart.service.RemotePatientMonitoringService.ConsciousnessAcvpu.CONFUSION,
+                            39.2
+                    )).getBody();
+            assertNotNull(ews);
+            assertTrue(ews.news2TotalScore() >= 14);
+            assertEquals(3, ews.qsofaTotalScore());
+            assertTrue(ews.rapidResponseTeamTriggered());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            priorRpmFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
 
         // Capability 5: Closed-Loop BCMA 5-Rights & High-Alert LASA Dual-Nurse Verification
         var insulinOrder = controller.scheduleEmarOrder(
