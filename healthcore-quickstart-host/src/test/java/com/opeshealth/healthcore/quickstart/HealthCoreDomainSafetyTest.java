@@ -3721,28 +3721,35 @@ class HealthCoreDomainSafetyTest {
                 verifiedBcma.outcome());
 
         // Capability 6: Antimicrobial Stewardship (WHO AWaRe & Cumulative Antibiogram)
-        var blockedReserve = controller.evaluateAntibioticOrder(
-                new com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.AntibioticStewardshipOrderRequest(
-                        facilityId, patientId, "Colistin", "Gram-negative sepsis", 7, true, null, "dr.nshome"
-                )).getBody();
-        assertNotNull(blockedReserve);
-        assertEquals(
-                com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.WhoAwareCategory.RESERVE,
-                blockedReserve.awareCategory());
-        assertFalse(blockedReserve.approvedForDispensing());
+        var priorAmsFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            var blockedReserve = controller.evaluateAntibioticOrder(
+                    new com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.AntibioticStewardshipOrderRequest(
+                            facilityId, patientId, "Colistin", "Gram-negative sepsis", 7, true, null, "dr.nshome"
+                    )).getBody();
+            assertNotNull(blockedReserve);
+            assertEquals(
+                    com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.WhoAwareCategory.RESERVE,
+                    blockedReserve.awareCategory());
+            assertFalse(blockedReserve.approvedForDispensing());
 
-        var mrsaIsolate = controller.recordIsolateSusceptibility(
-                new com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.MicrobiologyIsolateRequest(
-                        facilityId, patientId, "Blood", "Staphylococcus aureus", "3092008",
-                        "Oxacillin", 8.0,
-                        com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.SusceptibilityInterpretation.R,
-                        true
-                )).getBody();
-        assertNotNull(mrsaIsolate);
-        assertEquals(
-                com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.MdroClassification.MRSA,
-                mrsaIsolate.mdroClassification());
-        assertEquals(1, controller.generateCumulativeAntibiogram(facilityId).getBody().totalIsolatesAnalyzed());
+            var mrsaIsolate = controller.recordIsolateSusceptibility(
+                    new com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.MicrobiologyIsolateRequest(
+                            facilityId, patientId, "Blood", "Staphylococcus aureus", "3092008",
+                            "Oxacillin", 8.0,
+                            com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.SusceptibilityInterpretation.R,
+                            true
+                    )).getBody();
+            assertNotNull(mrsaIsolate);
+            assertEquals(
+                    com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.MdroClassification.MRSA,
+                    mrsaIsolate.mdroClassification());
+            assertEquals(1, controller.generateCumulativeAntibiogram(facilityId).getBody().totalIsolatesAnalyzed());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            priorAmsFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
 
         // Capability 7: International Patient Summary (Patient/{id}/$summary) with DS4P & JWS RS256/EdDSA verification
         controller.seedPatientIpsData(new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService.IpsSeedClinicalSummaryRequest(

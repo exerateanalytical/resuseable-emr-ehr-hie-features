@@ -11,7 +11,8 @@ package com.opeshealth.healthcore.quickstart.service;
 
 import com.opeshealth.healthcore.quickstart.service.FhirSubscriptionTopicService.SubscriptionEventDispatchRequest;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -25,7 +26,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -200,7 +200,7 @@ public class AntimicrobialStewardshipService {
             throw new IllegalArgumentException("antibioticName is required");
         }
 
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         String abxName = request.antibioticName().trim();
         WhoAwareCategory category = classifyWhoAware(abxName);
 
@@ -264,10 +264,14 @@ public class AntimicrobialStewardshipService {
             throw new IllegalArgumentException("antibioticTested is required");
         }
 
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
-        SusceptibilityInterpretation interp = request.interpretation() != null
-                ? request.interpretation()
-                : SusceptibilityInterpretation.S;
+        UUID facilityId = requireFacility(request.facilityId());
+        if (request.interpretation() == null) {
+            throw new IllegalArgumentException("Explicit susceptibility interpretation is required");
+        }
+        if (!Double.isFinite(request.micUgPerMl()) || request.micUgPerMl() < 0) {
+            throw new IllegalArgumentException("MIC must be finite and non-negative");
+        }
+        SusceptibilityInterpretation interp = request.interpretation();
 
         MdroClassification mdro = detectMdro(
                 request.organismName().trim(),
@@ -344,11 +348,15 @@ public class AntimicrobialStewardshipService {
      * Generates a CLSI M39-compliant Cumulative Antibiogram matrix for the facility.
      */
     public CumulativeAntibiogramReport generateCumulativeAntibiogram(UUID facilityId) {
+        UUID activeFacility = requireFacility(facilityId);
         List<MicrobiologySusceptibilityRecord> scoped;
         synchronized (isolateRecords) {
             scoped = isolateRecords.stream()
-                    .filter(r -> facilityId == null || Objects.equals(facilityId, r.facilityId()))
+                    .filter(r -> activeFacility.equals(r.facilityId()))
                     .toList();
+        }
+        if (scoped.isEmpty()) {
+            throw new IllegalStateException("No susceptibility evidence available for active facility");
         }
 
         Map<String, List<MicrobiologySusceptibilityRecord>> grouped = new LinkedHashMap<>();
@@ -386,12 +394,21 @@ public class AntimicrobialStewardshipService {
                 .thenComparing(Comparator.comparingDouble(AntibiogramPathogenDrugCell::percentSusceptible).reversed()));
 
         return new CumulativeAntibiogramReport(
-                facilityId != null ? facilityId : PatientService.DEFAULT_FACILITY_ID,
+                activeFacility,
                 Instant.now(),
                 scoped.size(),
                 mdroCount,
                 List.copyOf(cells)
         );
+    }
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
+        return active;
     }
 
     public static WhoAwareCategory classifyWhoAware(String antibioticName) {
