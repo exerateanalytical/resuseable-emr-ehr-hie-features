@@ -4381,18 +4381,27 @@ class HealthCoreDomainSafetyTest {
         // 5. Omnichannel Patient Messaging & USSD Recall Engine
         var msgController = new com.opeshealth.healthcore.quickstart.web.PatientMessagingController(
                 new com.opeshealth.healthcore.quickstart.service.PatientMessagingService(auditLogging));
-        var msgSent = msgController.sendMessage(
-                new com.opeshealth.healthcore.quickstart.service.PatientMessagingService.SendPatientMessageRequest(
-                        facilityId, patientId,
-                        com.opeshealth.healthcore.quickstart.service.PatientMessagingService.MessagingChannel.WHATSAPP,
-                        com.opeshealth.healthcore.quickstart.service.PatientMessagingService.MessageTemplateCode.EPI_IMMUNIZATION_RECALL,
-                        "fr", "+237670112233", Map.of("vaccine", "Yellow Fever"), null, false)).getBody();
-        assertNotNull(msgSent);
-        assertTrue(msgSent.renderedBody().contains("PEV"));
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            assertThrows(IllegalStateException.class, () -> msgController.sendMessage(
+                    new com.opeshealth.healthcore.quickstart.service.PatientMessagingService.SendPatientMessageRequest(
+                            facilityId, patientId,
+                            com.opeshealth.healthcore.quickstart.service.PatientMessagingService.MessagingChannel.WHATSAPP,
+                            com.opeshealth.healthcore.quickstart.service.PatientMessagingService.MessageTemplateCode.EPI_IMMUNIZATION_RECALL,
+                            "fr", "+237670112233", Map.of("vaccine", "Yellow Fever"), null, false)));
+            assertThrows(IllegalStateException.class, () -> msgController.listPatientMessages(patientId));
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
         var ussdResp = msgController.handleUssdSession(
                 new com.opeshealth.healthcore.quickstart.service.PatientMessagingService.UssdSessionRequest("sess-1", "+237670112233", "")).getBody();
         assertNotNull(ussdResp);
         assertFalse(ussdResp.endSession());
+        var ussdUnavailable = msgController.handleUssdSession(
+                new com.opeshealth.healthcore.quickstart.service.PatientMessagingService.UssdSessionRequest("sess-1", "+237670112233", "3")).getBody();
+        assertNotNull(ussdUnavailable);
+        assertTrue(ussdUnavailable.endSession());
+        assertTrue(ussdUnavailable.menuText().contains("unavailable"));
 
         // 6. Longitudinal CarePlan, Goal & Care-Gap Closure Engine
         var carePlanController = new com.opeshealth.healthcore.quickstart.web.CarePlanPathwayController(

@@ -40,7 +40,7 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/v1/messaging")
 @Tag(name = "FHIR R4 Patient Messaging & Recall (SMS / WhatsApp / USSD)",
-        description = "Omnichannel FHIR Communication delivery, EN/FR clinical recall templates, opt-out consent controls, and feature-phone USSD sessions")
+        description = "Draft messaging preferences and generic USSD menus; verified dispatch, receipts and history are unavailable")
 public class PatientMessagingController {
 
     private final PatientMessagingService messagingService;
@@ -57,14 +57,14 @@ public class PatientMessagingController {
     }
 
     @PostMapping(value = "/send", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
-    @Operation(summary = "Send an omnichannel patient notification (SMS, WhatsApp, USSD, Push, Email) mapped to FHIR Communication")
+    @Operation(summary = "Request patient notification; unavailable until authenticated transport is configured")
     public ResponseEntity<FhirCommunicationRecord> sendMessage(
             @RequestBody SendPatientMessageRequest request) {
         return ResponseEntity.status(201).body(messagingService.sendPatientMessage(request));
     }
 
     @PostMapping(value = "/{communicationId}/delivery-receipt", produces = MediaType.APPLICATION_JSON_VALUE)
-    @Operation(summary = "Update delivery status receipt (DELIVERED, READ, FAILED) for a sent Communication")
+    @Operation(summary = "Request receipt processing; unavailable until authenticated provider evidence is configured")
     public ResponseEntity<FhirCommunicationRecord> updateDeliveryStatus(
             @PathVariable("communicationId") UUID communicationId,
             @RequestParam("status") String status) {
@@ -72,7 +72,7 @@ public class PatientMessagingController {
     }
 
     @GetMapping(value = "/patient/{patientId}", produces = MediaType.APPLICATION_JSON_VALUE)
-    @Operation(summary = "List patient FHIR Communication history")
+    @Operation(summary = "Request authoritative Communication history; durable store required")
     public ResponseEntity<List<FhirCommunicationRecord>> listPatientMessages(
             @PathVariable("patientId") UUID patientId) {
         return ResponseEntity.ok(messagingService.listPatientMessages(patientId));
