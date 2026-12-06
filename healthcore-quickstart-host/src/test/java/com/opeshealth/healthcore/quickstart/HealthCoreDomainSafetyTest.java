@@ -3839,11 +3839,12 @@ class HealthCoreDomainSafetyTest {
                 closedReferral.status());
         assertNotNull(closedReferral.closedAt());
 
-        // Confirm FHIR R5-Backport Subscription notifications were delivered with HMAC-SHA256 signatures
+        // Confirm signed preparation without claiming transport delivery
         var deliveredNotifications = controller.listSubscriptionDeliveries(null, patientId).getBody();
         assertNotNull(deliveredNotifications);
         assertTrue(deliveredNotifications.size() >= 2);
         assertTrue(deliveredNotifications.get(0).hmacSha256Signature().startsWith("sha256="));
+        assertTrue(deliveredNotifications.stream().allMatch(n -> "PREPARED_NOT_DELIVERED".equals(n.deliveryStatus()) && n.deliveredAt() == null));
         } finally {
             com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
         }
