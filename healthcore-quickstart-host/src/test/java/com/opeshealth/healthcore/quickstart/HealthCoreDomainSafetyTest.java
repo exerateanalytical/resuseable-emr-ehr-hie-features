@@ -4470,18 +4470,30 @@ class HealthCoreDomainSafetyTest {
         }
 
         // 8. Clinical Research, Dynamic eConsent & HIPAA Safe-Harbor OMOP CDM v5.4 Export
-        var researchController = new com.opeshealth.healthcore.quickstart.web.ClinicalResearchOmopController(
-                new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService(auditLogging));
-        researchController.signEConsent(
-                new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService.ResearchEConsentRequest(
-                        facilityId, patientId, "OPES-CARDIO-2026", true, true, null));
-        var omopExport = researchController.exportOmopCdm(
-                "OPES-CARDIO-2026",
-                List.of(new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService.CandidateResearchPatient(
-                        patientId, 94, "female", java.util.Set.of("I10", "E11.9"), 7.2, java.time.LocalDate.of(2026, 5, 10)))).getBody();
-        assertNotNull(omopExport);
-        assertEquals(1, omopExport.consentedSubjectsExported());
-        assertEquals(2, omopExport.conditionOccurrenceTable().size());
+        var previousResearchFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var researchController = new com.opeshealth.healthcore.quickstart.web.ClinicalResearchOmopController(
+                    new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService(auditLogging));
+            researchController.registerStudy(new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService.ResearchStudyProtocol(
+                    "OPES-CARDIO-2026", "Synthetic study", "SYNTHETIC-ONLY", 18, 100,
+                    java.util.Set.of("I10", "E11"), java.util.Set.of("C00", "C99"), true));
+            researchController.signEConsent(
+                    new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService.ResearchEConsentRequest(
+                            facilityId, patientId, "OPES-CARDIO-2026", true, true, "synthetic-signature-evidence"));
+            var omopExport = researchController.exportOmopCdm(
+                    "OPES-CARDIO-2026",
+                    List.of(new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService.CandidateResearchPatient(
+                            patientId, 94, "female", java.util.Set.of("I10", "E11.9"), 7.2, java.time.LocalDate.of(2026, 5, 10)))).getBody();
+            assertNotNull(omopExport);
+            assertEquals(1, omopExport.consentedSubjectsExported());
+            assertEquals(2, omopExport.conditionOccurrenceTable().size());
+            assertEquals("UNVERIFIED_PSEUDONYMIZED_PREVIEW", omopExport.deidentificationStandard());
+        } finally {
+            previousResearchFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
 
         // 9. Resumable Chunked Encrypted Offline Media Sync
         com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);

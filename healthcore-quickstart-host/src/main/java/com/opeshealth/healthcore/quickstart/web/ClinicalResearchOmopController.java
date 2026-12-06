@@ -34,14 +34,14 @@ import java.util.UUID;
 
 /**
  * REST Controller for Clinical Research Protocols, Dynamic Research eConsent,
- * Trial Eligibility Cohort Screening, and HIPAA Safe-Harbor OMOP CDM v5.4 Export.
+ * Trial Eligibility Cohort Screening, and unverified OMOP CDM v5.4 preview.
  *
  * @author Jude Nshome — Opes Health Systems (nshome@opesware.com)
  */
 @RestController
 @RequestMapping("/api/v1/research")
 @Tag(name = "Clinical Research, Dynamic eConsent & OMOP CDM v5.4 Export",
-        description = "Study protocol management, dynamic eConsent opt-in/withdrawal, cohort eligibility screening, and Safe-Harbor OMOP CDM v5.4 export")
+        description = "Study protocol management, dynamic eConsent opt-in/withdrawal, cohort eligibility screening, and unverified pseudonymized OMOP CDM v5.4 preview")
 public class ClinicalResearchOmopController {
 
     private final ClinicalResearchOmopService researchService;
@@ -87,7 +87,7 @@ public class ClinicalResearchOmopController {
     }
 
     @PostMapping(value = "/studies/{studyId}/omop-export", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
-    @Operation(summary = "Export HIPAA Safe-Harbor de-identified OMOP CDM v5.4 dataset for consented participants")
+    @Operation(summary = "Prepare unverified pseudonymized OMOP CDM v5.4 preview; not disclosure authorization")
     public ResponseEntity<OmopCdmExportBundle> exportOmopCdm(
             @PathVariable("studyId") String studyId,
             @RequestBody List<CandidateResearchPatient> candidates) {

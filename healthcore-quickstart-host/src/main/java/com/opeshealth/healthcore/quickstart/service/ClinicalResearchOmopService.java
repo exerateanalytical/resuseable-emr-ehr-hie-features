@@ -9,9 +9,9 @@
  */
 package com.opeshealth.healthcore.quickstart.service;
 
-import com.opeshealth.healthcore.quickstart.service.FhirAuditLoggingService.FhirAccessAuditCommand;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -31,7 +31,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Clinical Research Cohort Builder, Dynamic Research **eConsent**, and HIPAA Safe-Harbor
- * De-Identified **OMOP CDM v5.4** Export Service.
+ * **OMOP CDM v5.4** preview service (not validated de-identification).
  *
  * @author Jude Nshome — Opes Health Systems (nshome@opesware.com)
  */
@@ -114,23 +114,14 @@ public class ClinicalResearchOmopService {
             Instant generatedAt
     ) {}
 
-    private final FhirAuditLoggingService fhirAuditLoggingService;
-    private final Map<String, ResearchStudyProtocol> studiesById = new ConcurrentHashMap<>();
-    private final Map<String, ResearchEConsentRecord> consentsByStudyAndPatient = new ConcurrentHashMap<>();
+    private record StudyKey(UUID facilityId, String studyId) {}
+    private record ConsentKey(StudyKey study, UUID patientId) {}
+    private final Map<StudyKey, ResearchStudyProtocol> studiesById = new ConcurrentHashMap<>();
+    private final Map<ConsentKey, ResearchEConsentRecord> consentsByStudyAndPatient = new ConcurrentHashMap<>();
 
     @Autowired
     public ClinicalResearchOmopService(@Autowired(required = false) FhirAuditLoggingService fhirAuditLoggingService) {
-        this.fhirAuditLoggingService = fhirAuditLoggingService;
-        registerStudyProtocol(new ResearchStudyProtocol(
-                "OPES-CARDIO-2026",
-                "Sub-Saharan Hypertension & Diabetes Outcomes Registry",
-                "IRB-CM-2026-0412",
-                18,
-                85,
-                Set.of("I10", "E11"),
-                Set.of("C00", "C99"),
-                true
-        ));
+        // No pre-authorized study or ethics approval is seeded in the reference host.
     }
 
     public ClinicalResearchOmopService() {
@@ -141,12 +132,22 @@ public class ClinicalResearchOmopService {
         if (protocol == null || protocol.studyId() == null || protocol.studyId().isBlank()) {
             throw new IllegalArgumentException("ResearchStudyProtocol with studyId is required");
         }
-        studiesById.put(protocol.studyId().trim(), protocol);
-        return protocol;
+        UUID facility = requireFacility(null);
+        StudyKey key = new StudyKey(facility, protocol.studyId().trim());
+        ResearchStudyProtocol normalized = new ResearchStudyProtocol(key.studyId(), protocol.title(),
+                protocol.irbApprovalNumber(), protocol.minAgeYears(), protocol.maxAgeYears(),
+                Set.copyOf(protocol.requiredIcd10Prefixes()), Set.copyOf(protocol.excludedIcd10Prefixes()), protocol.active());
+        if (studiesById.putIfAbsent(key, normalized) != null) {
+            throw new IllegalStateException("Study protocol already registered; reviewed versioning required");
+        }
+        return normalized;
     }
 
     public List<ResearchStudyProtocol> listStudyProtocols() {
-        return studiesById.values().stream()
+        UUID facility = requireFacility(null);
+        return studiesById.entrySet().stream()
+                .filter(e -> facility.equals(e.getKey().facilityId()))
+                .map(Map.Entry::getValue)
                 .sorted(Comparator.comparing(ResearchStudyProtocol::studyId))
                 .toList();
     }
@@ -159,10 +160,12 @@ public class ClinicalResearchOmopService {
         if (request == null || request.patientId() == null || request.studyId() == null) {
             throw new IllegalArgumentException("ResearchEConsentRequest with patientId and studyId is required");
         }
-        if (!studiesById.containsKey(request.studyId().trim())) {
-            throw new NoSuchElementException("Research study protocol not found: " + request.studyId());
+        UUID facilityId = requireFacility(request.facilityId());
+        StudyKey studyKey = new StudyKey(facilityId, request.studyId().trim());
+        requireActiveStudy(studyKey);
+        if (request.electronicSignatureHash() == null || request.electronicSignatureHash().isBlank()) {
+            throw new IllegalArgumentException("Explicit signature evidence is required");
         }
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
         ResearchEConsentRecord record = new ResearchEConsentRecord(
                 UUID.randomUUID(),
                 facilityId,
@@ -171,11 +174,11 @@ public class ClinicalResearchOmopService {
                 "ACTIVE",
                 request.allowDeidentifiedOmopExport(),
                 request.allowTrialRecontact(),
-                request.electronicSignatureHash() != null ? request.electronicSignatureHash().trim() : sha256Hex(request.patientId() + ":" + request.studyId()),
+                request.electronicSignatureHash().trim(),
                 Instant.now(),
                 null
         );
-        consentsByStudyAndPatient.put(request.studyId().trim() + "|" + request.patientId(), record);
+        consentsByStudyAndPatient.put(new ConsentKey(studyKey, request.patientId()), record);
         return record;
     }
 
@@ -184,10 +187,13 @@ public class ClinicalResearchOmopService {
      */
     @ClinicalAudit(action = "RESEARCH_ECONSENT_WITHDRAW", resourceType = "Consent")
     public ResearchEConsentRecord withdrawResearchEConsent(String studyId, UUID patientId) {
-        String key = studyId.trim() + "|" + patientId;
-        ResearchEConsentRecord existing = consentsByStudyAndPatient.get(key);
+        ConsentKey key = new ConsentKey(new StudyKey(requireFacility(null), studyId.trim()), patientId);
+        return consentsByStudyAndPatient.compute(key, (ignored, existing) -> {
         if (existing == null) {
             throw new NoSuchElementException("Active eConsent not found for study=" + studyId + " patient=" + patientId);
+        }
+        if ("WITHDRAWN".equals(existing.status())) {
+            return existing;
         }
         ResearchEConsentRecord withdrawn = new ResearchEConsentRecord(
                 existing.eConsentId(),
@@ -201,18 +207,16 @@ public class ClinicalResearchOmopService {
                 existing.signedAt(),
                 Instant.now()
         );
-        consentsByStudyAndPatient.put(key, withdrawn);
         return withdrawn;
+        });
     }
 
     /**
      * Screens a candidate patient cohort against protocol inclusion/exclusion criteria and active eConsent.
      */
     public CohortScreeningResponse screenTrialEligibility(String studyId, List<CandidateResearchPatient> candidates) {
-        ResearchStudyProtocol study = studiesById.get(studyId != null ? studyId.trim() : "");
-        if (study == null) {
-            throw new NoSuchElementException("Research study protocol not found: " + studyId);
-        }
+        StudyKey studyKey = new StudyKey(requireFacility(null), studyId != null ? studyId.trim() : "");
+        ResearchStudyProtocol study = requireActiveStudy(studyKey);
         List<UUID> eligible = new ArrayList<>();
         Map<UUID, String> exclusions = new java.util.LinkedHashMap<>();
 
@@ -238,7 +242,7 @@ public class ClinicalResearchOmopService {
                 exclusions.put(candidate.patientId(), "Required inclusion ICD-10 diagnosis not met");
                 continue;
             }
-            ResearchEConsentRecord consent = consentsByStudyAndPatient.get(study.studyId() + "|" + candidate.patientId());
+            ResearchEConsentRecord consent = consentsByStudyAndPatient.get(new ConsentKey(studyKey, candidate.patientId()));
             if (consent == null || !"ACTIVE".equals(consent.status())) {
                 exclusions.put(candidate.patientId(), "No active study eConsent on file");
                 continue;
@@ -256,23 +260,20 @@ public class ClinicalResearchOmopService {
     }
 
     /**
-     * Generates a HIPAA Safe-Harbor (45 CFR § 164.514(b)(2)) de-identified **OMOP CDM v5.4** dataset
-     * for consented study participants (ages > 89 capped to 90, deterministic salted person_id pseudonym,
-     * deterministic per-subject date shifting).
+     * Prepares an unverified pseudonymized OMOP preview. This is not a determination of
+     * de-identification, consent authenticity, or authority to disclose.
      */
     @ClinicalAudit(action = "RESEARCH_OMOP_CDM_EXPORT", resourceType = "Group")
     public OmopCdmExportBundle exportDeidentifiedOmopCdmV54(String studyId, List<CandidateResearchPatient> candidates) {
-        ResearchStudyProtocol study = studiesById.get(studyId != null ? studyId.trim() : "");
-        if (study == null) {
-            throw new NoSuchElementException("Research study protocol not found: " + studyId);
-        }
+        StudyKey studyKey = new StudyKey(requireFacility(null), studyId != null ? studyId.trim() : "");
+        ResearchStudyProtocol study = requireActiveStudy(studyKey);
         List<OmopPersonRow> persons = new ArrayList<>();
         List<OmopConditionOccurrenceRow> conditions = new ArrayList<>();
         long condSeq = 1L;
         int currentYear = LocalDate.now().getYear();
 
         for (CandidateResearchPatient c : (candidates != null ? candidates : List.<CandidateResearchPatient>of())) {
-            ResearchEConsentRecord consent = consentsByStudyAndPatient.get(study.studyId() + "|" + c.patientId());
+            ResearchEConsentRecord consent = consentsByStudyAndPatient.get(new ConsentKey(studyKey, c.patientId()));
             if (consent == null || !"ACTIVE".equals(consent.status()) || !consent.allowDeidentifiedOmopExport()) {
                 continue;
             }
@@ -292,35 +293,35 @@ public class ClinicalResearchOmopService {
         }
 
         UUID exportId = UUID.randomUUID();
-        if (fhirAuditLoggingService != null) {
-            fhirAuditLoggingService.recordFhirAccess(new FhirAccessAuditCommand(
-                    PatientService.DEFAULT_FACILITY_ID.toString(),
-                    "RESEARCH_OMOP_EXPORTER",
-                    "ROLE_RESEARCHER",
-                    "RESEARCH_OMOP_CDM_EXPORT",
-                    "Group",
-                    exportId.toString(),
-                    null,
-                    "POST",
-                    "/api/v1/research/studies/" + study.studyId() + "/omop-export",
-                    "127.0.0.1",
-                    null,
-                    "SUCCESS",
-                    0L,
-                    "Exported Safe-Harbor OMOP CDM v5.4 dataset subjects=" + persons.size() + " conditions=" + conditions.size()
-            ));
-        }
+        // The preview is not verified de-identification or authorized disclosure evidence.
 
         return new OmopCdmExportBundle(
                 exportId,
                 study.studyId(),
                 "OMOP_CDM_5.4",
-                "HIPAA_SAFE_HARBOR_45_CFR_164_514_B_2",
+                "UNVERIFIED_PSEUDONYMIZED_PREVIEW",
                 persons.size(),
                 List.copyOf(persons),
                 List.copyOf(conditions),
                 Instant.now()
         );
+    }
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility differs from active facility");
+        }
+        return active;
+    }
+
+    private ResearchStudyProtocol requireActiveStudy(StudyKey key) {
+        ResearchStudyProtocol study = studiesById.get(key);
+        if (study == null || !study.active()) {
+            throw new NoSuchElementException("Active research study protocol not found");
+        }
+        return study;
     }
 
     private static String sha256Hex(String input) {
