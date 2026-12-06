@@ -3799,17 +3799,22 @@ class HealthCoreDomainSafetyTest {
             com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
         }
 
-        // Capability 9: PROMs (PHQ-9 with Item 9 suicide risk alert)
-        var phq9Result = controller.submitPromQuestionnaire(
-                new com.opeshealth.healthcore.quickstart.service.PromQuestionnaireEngineService.PromSubmissionRequest(
-                        facilityId, patientId, null,
-                        com.opeshealth.healthcore.quickstart.service.PromQuestionnaireEngineService.PromInstrumentCode.PHQ_9,
-                        Map.of("q1", 3, "q2", 3, "q3", 2, "q4", 2, "q5", 2, "q6", 2, "q7", 2, "q8", 1, "q9", 2)
-                )).getBody();
-        assertNotNull(phq9Result);
-        assertEquals(19, phq9Result.normalizedScore());
-        assertTrue(phq9Result.suicideOrSelfHarmRiskFlagged());
-        assertNotNull(phq9Result.derivedObservationId());
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            // Capability 9: PROMs (PHQ-9 with Item 9 suicide risk alert)
+            var phq9Result = controller.submitPromQuestionnaire(
+                    new com.opeshealth.healthcore.quickstart.service.PromQuestionnaireEngineService.PromSubmissionRequest(
+                            facilityId, patientId, null,
+                            com.opeshealth.healthcore.quickstart.service.PromQuestionnaireEngineService.PromInstrumentCode.PHQ_9,
+                            Map.of("q1", 3, "q2", 3, "q3", 2, "q4", 2, "q5", 2, "q6", 2, "q7", 2, "q8", 1, "q9", 2)
+                    )).getBody();
+            assertNotNull(phq9Result);
+            assertEquals(19, phq9Result.normalizedScore());
+            assertTrue(phq9Result.suicideOrSelfHarmRiskFlagged());
+            assertNotNull(phq9Result.derivedObservationId());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
 
         // Capability 10: SDoH Gravity Project Screening & Closed-Loop CHW Referral
         var sdohEval = controller.evaluateSdohScreening(
