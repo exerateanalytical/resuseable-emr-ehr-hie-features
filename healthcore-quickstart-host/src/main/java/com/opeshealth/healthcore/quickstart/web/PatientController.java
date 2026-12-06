@@ -11,7 +11,6 @@ package com.opeshealth.healthcore.quickstart.web;
 
 import com.opeshealth.healthcore.quickstart.service.CdsHooksService;
 import com.opeshealth.healthcore.quickstart.service.CdsHooksService.CdsHookResponse;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
 import com.opeshealth.healthcore.service.PatientService;
 import com.opeshealth.healthcore.service.PatientService.PatientSearchCriteria;
 import com.opeshealth.healthcore.service.PatientService.StringSearchFilter;
@@ -109,9 +108,7 @@ public class PatientController {
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @Parameter(description = "Page size (1..100)") @RequestParam(name = "_count", defaultValue = "20") int count,
             @Parameter(description = "Zero-based result offset") @RequestParam(name = "_offset", defaultValue = "0") int offset) {
-        UUID scopedFacility = facilityId != null
-                ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+        UUID scopedFacility = FhirRequestFacilityScope.require(facilityId, headerFacilityId);
 
         PatientSearchCriteria criteria = new PatientSearchCriteria(
                 id,
@@ -174,6 +171,7 @@ public class PatientController {
                     content = @Content(mediaType = "application/fhir+json", schema = @Schema(ref = "#/components/schemas/FhirOperationOutcome")))
     })
     public ResponseEntity<String> getPatientById(@PathVariable UUID id) {
+        UUID scopedFacility = FhirRequestFacilityScope.require(null, null);
         Patient fhirPatient = patientService.getFhirPatientById(id);
         String version = fhirPatient.hasMeta() && fhirPatient.getMeta().hasVersionId()
                 ? fhirPatient.getMeta().getVersionId()
@@ -182,7 +180,7 @@ public class PatientController {
                 .contentType(FHIR_JSON)
                 .eTag("W/\"" + version + "\"");
         if (cdsHooksService != null) {
-            CdsHookResponse cds = cdsHooksService.triggerPatientInteraction(fhirPatient, FacilityTenantInterceptor.currentFacility());
+            CdsHookResponse cds = cdsHooksService.triggerPatientInteraction(fhirPatient, scopedFacility);
             if (!cds.cards().isEmpty()) {
                 builder.header("X-CDS-Hooks-Alert-Count", Integer.toString(cds.cards().size()));
                 builder.header("X-CDS-Hooks-Max-Indicator", cds.highestIndicator());
@@ -219,9 +217,7 @@ public class PatientController {
             @RequestParam(required = false) UUID facilityId,
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @RequestBody String fhirPatientJson) {
-        UUID scopedFacility = facilityId != null
-                ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+        UUID scopedFacility = FhirRequestFacilityScope.require(facilityId, headerFacilityId);
         Patient created = patientService.createFromFhirJson(scopedFacility, fhirPatientJson);
         String version = created.hasMeta() && created.getMeta().hasVersionId()
                 ? created.getMeta().getVersionId()
