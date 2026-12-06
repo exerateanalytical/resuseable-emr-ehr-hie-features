@@ -4440,26 +4440,34 @@ class HealthCoreDomainSafetyTest {
         }
 
         // 7. Radiology DICOM MWL, MPPS & Closed-Loop Critical Findings Escalation
-        var radController = new com.opeshealth.healthcore.quickstart.web.RadiologyWorklistController(
-                new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService(auditLogging, subscriptions));
-        var mwlOrder = radController.scheduleOrder(
-                new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.ScheduleImagingOrderRequest(
-                        facilityId, patientId, "dr.ed",
-                        com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.ImagingModality.CT,
-                        "71260", "CT Chest Angiogram", "CHEST", "Rule out PE", "CT_SCANNER_1", true)).getBody();
-        assertNotNull(mwlOrder);
-        radController.updateMpps(mwlOrder.orderId(),
-                new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.MppsUpdateRequest(
-                        com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.MppsStatus.COMPLETED, "tech.1", 4, 320));
-        var radReport = radController.signReport(
-                new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.RadiologyReportSignOffRequest(
-                        mwlOrder.orderId(), "dr.rad", "Saddle embolus seen", "Acute saddle pulmonary embolism",
-                        true, "PULMONARY_EMBOLISM", false)).getBody();
-        assertNotNull(radReport);
-        assertEquals(1, radController.listUnacknowledgedCritical().getBody().size());
-        var ackReport = radController.acknowledgeCriticalFinding(radReport.reportId(), "dr.ed").getBody();
-        assertNotNull(ackReport);
-        assertEquals("ACKNOWLEDGED_CLOSED_LOOP", ackReport.acknowledgmentStatus());
+        var priorRadiologyFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var radController = new com.opeshealth.healthcore.quickstart.web.RadiologyWorklistController(
+                    new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService(auditLogging, subscriptions));
+            var mwlOrder = radController.scheduleOrder(
+                    new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.ScheduleImagingOrderRequest(
+                            facilityId, patientId, "dr.ed",
+                            com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.ImagingModality.CT,
+                            "71260", "CT Chest Angiogram", "CHEST", "Rule out PE", "CT_SCANNER_1", true)).getBody();
+            assertNotNull(mwlOrder);
+            radController.updateMpps(mwlOrder.orderId(),
+                    new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.MppsUpdateRequest(
+                            com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.MppsStatus.COMPLETED, "tech.1", 4, 320));
+            var radReport = radController.signReport(
+                    new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.RadiologyReportSignOffRequest(
+                            mwlOrder.orderId(), "dr.rad", "Saddle embolus seen", "Acute saddle pulmonary embolism",
+                            true, "PULMONARY_EMBOLISM", false)).getBody();
+            assertNotNull(radReport);
+            assertEquals(1, radController.listUnacknowledgedCritical().getBody().size());
+            var ackReport = radController.acknowledgeCriticalFinding(radReport.reportId(), "dr.ed").getBody();
+            assertNotNull(ackReport);
+            assertEquals("ACKNOWLEDGED_CLOSED_LOOP", ackReport.acknowledgmentStatus());
+        } finally {
+            priorRadiologyFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
 
         // 8. Clinical Research, Dynamic eConsent & HIPAA Safe-Harbor OMOP CDM v5.4 Export
         var researchController = new com.opeshealth.healthcore.quickstart.web.ClinicalResearchOmopController(

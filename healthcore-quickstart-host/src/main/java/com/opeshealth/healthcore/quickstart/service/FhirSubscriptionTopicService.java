@@ -52,6 +52,8 @@ public class FhirSubscriptionTopicService {
             "https://opeshealthsystems.com/fhir/SubscriptionTopic/encounter-admit";
     public static final String TOPIC_CRITICAL_OBSERVATION_ALERT =
             "https://opeshealthsystems.com/fhir/SubscriptionTopic/critical-observation-alert";
+    public static final String TOPIC_CRITICAL_RADIOLOGY_FINDING =
+            "https://opeshealthsystems.com/fhir/SubscriptionTopic/critical-radiology-finding";
     public static final String TOPIC_BREAK_THE_GLASS_INVOKED =
             "https://opeshealthsystems.com/fhir/SubscriptionTopic/break-the-glass-invoked";
     public static final String TOPIC_MDRO_OUTBREAK_DETECTED =
@@ -185,6 +187,15 @@ public class FhirSubscriptionTopicService {
                 "Observation",
                 "Fires when Remote Patient Monitoring calculates NEWS2 >= 5, single parameter score = 3, or qSOFA >= 2.",
                 List.of("facilityId", "patientId", "escalationTier")
+        ));
+        registerTopic(new SubscriptionTopicDefinition(
+                TOPIC_CRITICAL_RADIOLOGY_FINDING,
+                "critical-radiology-finding",
+                "Critical Radiology Finding",
+                "active",
+                "DiagnosticReport",
+                "Fires when a radiology report is signed with an explicit critical finding.",
+                List.of("facilityId", "patientId", "severity")
         ));
         registerTopic(new SubscriptionTopicDefinition(
                 TOPIC_BREAK_THE_GLASS_INVOKED,
