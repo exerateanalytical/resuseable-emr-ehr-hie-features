@@ -4348,25 +4348,30 @@ class HealthCoreDomainSafetyTest {
         assertEquals(64, xcaDoc.sha256Checksum().length());
 
         // 4. Clinical Quality Measures (eCQM / $evaluate-measure)
-        var cqmController = new com.opeshealth.healthcore.quickstart.web.ClinicalQualityMeasureController(
-                new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService(auditLogging));
-        var cqmEval = cqmController.evaluateMeasure(
-                "CMS122-HBA1C-CONTROL",
-                new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.EvaluateMeasureRequest(
-                        facilityId, java.time.LocalDate.of(2026, 1, 1), java.time.LocalDate.of(2026, 12, 31), "summary",
-                        List.of(
-                                new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.PatientMeasureEvidence(
-                                        UUID.randomUUID(), true, false, false, 6.3, null, "URBAN"),
-                                new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.PatientMeasureEvidence(
-                                        UUID.randomUUID(), true, false, false, 8.4, null, "URBAN"),
-                                new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.PatientMeasureEvidence(
-                                        UUID.randomUUID(), true, true, false, 9.2, null, "URBAN")
-                        ))).getBody();
-        assertNotNull(cqmEval);
-        assertEquals(2, cqmEval.denominatorCount());
-        assertEquals(1, cqmEval.numeratorCount());
-        assertEquals(50.0, cqmEval.performanceScorePercent());
-        assertTrue(cqmEval.fhirMeasureReportJson().contains("\"MeasureReport\""));
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var cqmController = new com.opeshealth.healthcore.quickstart.web.ClinicalQualityMeasureController(
+                    new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService(auditLogging));
+            var cqmEval = cqmController.evaluateMeasure(
+                    "CMS122-HBA1C-CONTROL",
+                    new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.EvaluateMeasureRequest(
+                            facilityId, java.time.LocalDate.of(2026, 1, 1), java.time.LocalDate.of(2026, 12, 31), "summary",
+                            List.of(
+                                    new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.PatientMeasureEvidence(
+                                            UUID.randomUUID(), true, false, false, 6.3, null, "URBAN"),
+                                    new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.PatientMeasureEvidence(
+                                            UUID.randomUUID(), true, false, false, 8.4, null, "URBAN"),
+                                    new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.PatientMeasureEvidence(
+                                            UUID.randomUUID(), true, true, false, 9.2, null, "URBAN")
+                            ))).getBody();
+            assertNotNull(cqmEval);
+            assertEquals(2, cqmEval.denominatorCount());
+            assertEquals(1, cqmEval.numeratorCount());
+            assertEquals(50.0, cqmEval.performanceScorePercent());
+            assertTrue(cqmEval.fhirMeasureReportJson().contains("\"MeasureReport\""));
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
 
         // 5. Omnichannel Patient Messaging & USSD Recall Engine
         var msgController = new com.opeshealth.healthcore.quickstart.web.PatientMessagingController(
