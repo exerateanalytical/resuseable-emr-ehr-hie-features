@@ -2398,6 +2398,7 @@ class HealthCoreDomainSafetyTest {
             ExecutionGraphQlServiceTester tester = ExecutionGraphQlServiceTester.create(graphQlService);
 
             UUID facId = UUID.randomUUID();
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
 
             // 1. GraphQL Mutations: create Practitioner, Patient, Encounter, Observation
             String pracId = tester.document("""
@@ -2613,6 +2614,7 @@ class HealthCoreDomainSafetyTest {
                             && "HIPAA_GRAPHQL_PATIENT".equals(r.action())
                             && patId.equals(String.valueOf(r.patientId()))));
         } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
             SecurityContextHolder.clearContext();
         }
     }

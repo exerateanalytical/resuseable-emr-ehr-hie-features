@@ -1,0 +1,85 @@
+package com.opeshealth.healthcore.quickstart.graphql;
+
+import com.opeshealth.healthcore.quickstart.graphql.FhirGraphQlTypes.*;
+import com.opeshealth.healthcore.quickstart.service.*;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import com.opeshealth.healthcore.service.PatientService;
+import org.junit.jupiter.api.*;
+import org.springframework.security.access.AccessDeniedException;
+
+import java.util.List;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+import static org.mockito.ArgumentMatchers.*;
+
+class FhirGraphQlFacilityScopeRegressionTest {
+    private static final UUID ACTIVE = new UUID(0, 101);
+    private static final UUID FOREIGN = new UUID(0, 102);
+    private final PatientService patients = mock(PatientService.class);
+    private final PractitionerService practitioners = mock(PractitionerService.class);
+    private final EncounterService encounters = mock(EncounterService.class);
+    private final ObservationService observations = mock(ObservationService.class);
+    private final CdsHooksService cds = mock(CdsHooksService.class);
+    private final FhirGraphQlController controller =
+            new FhirGraphQlController(patients, practitioners, encounters, observations, cds);
+
+    @BeforeEach void reset() { FacilityContext.clear(); }
+    @AfterEach void clear() { FacilityContext.clear(); }
+
+    private void rejectSearches(UUID requested) {
+        assertThrows(AccessDeniedException.class, () -> controller.patients(
+                new PatientFilterInput(null, requested, null, null, null, null, null, null, null, null, null, null, null), 0, 20));
+        assertThrows(AccessDeniedException.class, () -> controller.practitioners(
+                new PractitionerFilterInput(null, requested, null, null, null, null, null, null, null), 0, 20));
+        assertThrows(AccessDeniedException.class, () -> controller.encounters(
+                new EncounterFilterInput(null, requested, null, null, null, null, null, null, null, null), 0, 20));
+        assertThrows(AccessDeniedException.class, () -> controller.observations(
+                new ObservationFilterInput(null, requested, null, null, null, null, null, null, null, null, null, null), 0, 20));
+    }
+
+    private void rejectCreates(UUID requested) {
+        assertThrows(AccessDeniedException.class, () -> controller.createPatient(
+                new PatientCreateInput(requested, null, null, null, null, null, null, null, null, null, null, null)));
+        assertThrows(AccessDeniedException.class, () -> controller.createPractitioner(
+                new PractitionerCreateInput(requested, null, null, null, null, null, null, null, null, null, null, null, null, null)));
+        assertThrows(AccessDeniedException.class, () -> controller.createEncounter(
+                new EncounterCreateInput(requested, null, null, null, null, null, null, null, null, null)));
+        assertThrows(AccessDeniedException.class, () -> controller.createObservation(
+                new ObservationCreateInput(requested, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null)));
+    }
+
+    @Test void absentContextCannotBeSuppliedByCaller() {
+        rejectSearches(null);
+        rejectSearches(ACTIVE);
+        rejectCreates(null);
+        rejectCreates(ACTIVE);
+        assertThrows(AccessDeniedException.class, () -> controller.updateEncounter(ACTIVE,
+                new EncounterUpdateInput(null, null, null, null, null, null, null, null), null));
+        verifyNoInteractions(patients, practitioners, encounters, observations, cds);
+    }
+
+    @Test void foreignFacilityRejectedBeforeAnyServiceCall() {
+        FacilityContext.setFacilityId(ACTIVE);
+        rejectSearches(FOREIGN);
+        rejectCreates(FOREIGN);
+        verifyNoInteractions(patients, practitioners, encounters, observations, cds);
+    }
+
+    @Test void omittedFacilityUsesActiveScopeAcrossSearches() {
+        FacilityContext.setFacilityId(ACTIVE);
+        when(patients.searchPatients(any())).thenReturn(new PatientService.PatientSearchResult(List.of(), 0, 0, 20));
+        when(practitioners.searchPractitioners(any())).thenReturn(new PractitionerService.PractitionerSearchResult(List.of(), 0, 0, 20));
+        when(encounters.searchEncounters(any())).thenReturn(new EncounterService.EncounterSearchResult(List.of(), 0, 0, 20));
+        when(observations.searchObservations(any())).thenReturn(new ObservationService.ObservationSearchResult(List.of(), 0, 0, 20));
+        controller.patients(null, 0, 20);
+        controller.practitioners(null, 0, 20);
+        controller.encounters(null, 0, 20);
+        controller.observations(null, 0, 20);
+        verify(patients).searchPatients(argThat(c -> ACTIVE.equals(c.facilityId())));
+        verify(practitioners).searchPractitioners(argThat(c -> ACTIVE.equals(c.facilityId())));
+        verify(encounters).searchEncounters(argThat(c -> ACTIVE.equals(c.facilityId())));
+        verify(observations).searchObservations(argThat(c -> ACTIVE.equals(c.facilityId())));
+    }
+}
