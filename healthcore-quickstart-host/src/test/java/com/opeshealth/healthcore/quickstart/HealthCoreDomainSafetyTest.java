@@ -4420,15 +4420,23 @@ class HealthCoreDomainSafetyTest {
         // 6. Longitudinal CarePlan, Goal & Care-Gap Closure Engine
         var carePlanController = new com.opeshealth.healthcore.quickstart.web.CarePlanPathwayController(
                 new com.opeshealth.healthcore.quickstart.service.CarePlanPathwayService(auditLogging));
-        var carePlan = carePlanController.enrollPatient(
-                new com.opeshealth.healthcore.quickstart.service.CarePlanPathwayService.EnrollCarePlanRequest(
-                        facilityId, patientId,
-                        com.opeshealth.healthcore.quickstart.service.CarePlanPathwayService.ClinicalPathwayCode.DIABETES_T2,
-                        "dr.nshome", java.time.LocalDate.of(2026, 1, 1))).getBody();
-        assertNotNull(carePlan);
-        var gaps = carePlanController.evaluateCareGaps(patientId, "2026-06-01").getBody();
-        assertNotNull(gaps);
-        assertTrue(gaps.overdueCareGapsCount() >= 1);
+        var previousCarePlanFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var carePlan = carePlanController.enrollPatient(
+                    new com.opeshealth.healthcore.quickstart.service.CarePlanPathwayService.EnrollCarePlanRequest(
+                            facilityId, patientId,
+                            com.opeshealth.healthcore.quickstart.service.CarePlanPathwayService.ClinicalPathwayCode.DIABETES_T2,
+                            "dr.nshome", java.time.LocalDate.of(2026, 1, 1))).getBody();
+            assertNotNull(carePlan);
+            var gaps = carePlanController.evaluateCareGaps(patientId, "2026-06-01").getBody();
+            assertNotNull(gaps);
+            assertTrue(gaps.overdueCareGapsCount() >= 1);
+        } finally {
+            previousCarePlanFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
 
         // 7. Radiology DICOM MWL, MPPS & Closed-Loop Critical Findings Escalation
         var radController = new com.opeshealth.healthcore.quickstart.web.RadiologyWorklistController(
