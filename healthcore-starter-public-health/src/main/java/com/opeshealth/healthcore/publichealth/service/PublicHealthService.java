@@ -62,6 +62,8 @@ public class PublicHealthService {
     private final ChronicCascadeRepository cascadeRepo;
     private final OutboxRelayService.OutboxRepository outboxRepo;
 
+    private final ImmunizationForecastPolicy forecastPolicy;
+
     public PublicHealthService(
             ChwHouseholdRepository householdRepo,
             ChwVisitRepository visitRepo,
@@ -72,6 +74,22 @@ public class PublicHealthService {
             CaseInvestigationRepository cifRepo,
             ChronicCascadeRepository cascadeRepo,
             OutboxRelayService.OutboxRepository outboxRepo) {
+        this(householdRepo, visitRepo, homeCareRepo, immunizationRepo, surveillanceRepo, contactRepo,
+                cifRepo, cascadeRepo, outboxRepo, dose -> ImmunizationForecastPolicy.Forecast.reviewRequired());
+    }
+
+    public PublicHealthService(
+            ChwHouseholdRepository householdRepo,
+            ChwVisitRepository visitRepo,
+            HomeCarePlanRepository homeCareRepo,
+            ImmunizationRepository immunizationRepo,
+            SurveillanceCaseRepository surveillanceRepo,
+            ContactTracingRepository contactRepo,
+            CaseInvestigationRepository cifRepo,
+            ChronicCascadeRepository cascadeRepo,
+            OutboxRelayService.OutboxRepository outboxRepo,
+            ImmunizationForecastPolicy forecastPolicy) {
+        this.forecastPolicy = Objects.requireNonNull(forecastPolicy);
         this.householdRepo = householdRepo;
         this.visitRepo = visitRepo;
         this.homeCareRepo = homeCareRepo;
@@ -94,8 +112,30 @@ public class PublicHealthService {
 
     @Transactional
     public ImmunizationRecordEntity recordImmunization(ImmunizationRecordEntity rec) {
-        if (rec.getNextDueDate() == null && rec.getDoseNumber() < 3) {
-            rec.setNextDueDate(LocalDate.now().plusWeeks(4));
+        if (rec.isRecorded()) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.CONFLICT, "An existing administration requires a separate correction");
+        }
+        if (rec.getFacilityId() == null || rec.getPatientId() == null || rec.getAdministeredAt() == null
+                || rec.getDoseNumber() < 1 || rec.getCvxCode() == null || rec.getCvxCode().isBlank()
+                || rec.getVaccineName() == null || rec.getVaccineName().isBlank()
+                || rec.getBatchLot() == null || rec.getBatchLot().isBlank()) {
+            throw new org.springframework.web.server.ResponseStatusException(
+                    org.springframework.http.HttpStatus.BAD_REQUEST,
+                    "Facility, patient, actual administration time, product, positive dose number and lot are required");
+        }
+        if (rec.getNextDueDate() != null) {
+            rec.recordForecast("RECORDED_DATE", rec.getNextDueDate(), null);
+        } else {
+            var dose = new ImmunizationForecastPolicy.Dose(rec.getFacilityId(), rec.getPatientId(),
+                    rec.getCvxCode(), rec.getDoseNumber(), rec.getAdministeredAt());
+            ImmunizationForecastPolicy.Forecast decision;
+            try {
+                decision = Objects.requireNonNull(forecastPolicy.forecast(dose), "forecast decision required");
+            } catch (ImmunizationForecastPolicy.ScheduleUnavailableException unavailable) {
+                decision = ImmunizationForecastPolicy.Forecast.reviewRequired();
+            }
+            rec.recordForecast(decision.status().name(), decision.nextDueDate(), decision.scheduleVersion());
         }
         return immunizationRepo.save(rec);
     }

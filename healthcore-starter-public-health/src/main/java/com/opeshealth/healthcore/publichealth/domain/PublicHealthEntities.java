@@ -119,7 +119,7 @@ public final class PublicHealthEntities {
         @Column(name = "vaccine_name", nullable = false, length = 160) private String vaccineName;
         @Column(name = "dose_number", nullable = false) private int doseNumber;
         @Column(name = "batch_lot", nullable = false, length = 64) private String batchLot;
-        @Column(name = "administered_at", nullable = false) private Instant administeredAt = Instant.now();
+        @Column(name = "administered_at", nullable = false) private Instant administeredAt;
         @Column(name = "next_due_date") private LocalDate nextDueDate;
 
         public UUID getId() { return id; }
@@ -136,6 +136,23 @@ public final class PublicHealthEntities {
         public String getBatchLot() { return batchLot; }
         public void setBatchLot(String batchLot) { this.batchLot = batchLot; }
         public Instant getAdministeredAt() { return administeredAt; }
+        @Column(name = "forecast_status", nullable = false, length = 24)
+        private String forecastStatus = "REVIEW_REQUIRED";
+        @Column(name = "forecast_schedule_version", length = 128)
+        private String forecastScheduleVersion;
+
+        @Version @Column(name = "record_version", nullable = false)
+        private Long recordVersion;
+        public boolean isRecorded() { return recordVersion != null; }
+
+        public String getForecastStatus() { return forecastStatus; }
+        public String getForecastScheduleVersion() { return forecastScheduleVersion; }
+        public void recordForecast(String status, LocalDate date, String scheduleVersion) {
+            this.forecastStatus = status;
+            this.nextDueDate = date;
+            this.forecastScheduleVersion = scheduleVersion;
+        }
+        public void setAdministeredAt(Instant administeredAt) { this.administeredAt = administeredAt; }
         public LocalDate getNextDueDate() { return nextDueDate; }
         public void setNextDueDate(LocalDate nextDueDate) { this.nextDueDate = nextDueDate; }
     }
