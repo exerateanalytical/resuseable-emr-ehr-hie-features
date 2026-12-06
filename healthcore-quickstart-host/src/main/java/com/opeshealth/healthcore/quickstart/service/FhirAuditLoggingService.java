@@ -254,7 +254,7 @@ public class FhirAuditLoggingService {
                 ? auth.getName()
                 : "SYSTEM";
         String actorRole = resolveRoleFromAuth(auth);
-        String correlationId = MDC.get(CorrelationAndPhiGuard.MDC_CORRELATION_ID);
+        String correlationId = MDC.get(CorrelationAndPhiGuard.MDC_KEY);
         if (correlationId == null || correlationId.isBlank()) {
             correlationId = UUID.randomUUID().toString();
         }
@@ -296,7 +296,7 @@ public class FhirAuditLoggingService {
         String sourceIp = !isBlank(command.sourceIp()) ? command.sourceIp().trim() : "internal";
         String correlationId = !isBlank(command.correlationId())
                 ? command.correlationId().trim()
-                : Optional.ofNullable(MDC.get(CorrelationAndPhiGuard.MDC_CORRELATION_ID))
+                : Optional.ofNullable(MDC.get(CorrelationAndPhiGuard.MDC_KEY))
                         .filter(s -> !s.isBlank())
                         .orElseGet(() -> UUID.randomUUID().toString());
         String redactedReason = command.reason() != null ? PhiRedactionConverter.redact(command.reason()) : null;
