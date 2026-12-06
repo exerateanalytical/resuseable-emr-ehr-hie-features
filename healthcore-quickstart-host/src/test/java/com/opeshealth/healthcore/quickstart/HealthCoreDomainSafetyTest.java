@@ -3894,6 +3894,9 @@ class HealthCoreDomainSafetyTest {
         var controller = new com.opeshealth.healthcore.quickstart.web.CertificateController(certService);
 
         UUID facilityId = UUID.randomUUID();
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
         Patient createdPatient = patientService.createFromFhirJson(facilityId, """
                 {
                   "resourceType": "Patient",
@@ -3988,6 +3991,33 @@ class HealthCoreDomainSafetyTest {
         assertNotNull(jwks);
         assertEquals(2, ((List<?>) jwks.get("keys")).size());
 
+        // A tampered signature must not disclose patient data or stored metadata.
+        String token = rs256Cert.jwsCompactToken();
+        int signatureStart = token.lastIndexOf('.') + 1;
+        String tampered = token.substring(0, signatureStart)
+                + (token.charAt(signatureStart) == 'A' ? 'B' : 'A')
+                + token.substring(signatureStart + 1);
+        var invalid = certService.verifyCertificate(tampered);
+        assertFalse(invalid.valid());
+        assertNull(invalid.patientId());
+        assertNull(invalid.decodedPayloadJson());
+
+        // A different institution cannot retrieve, list, revoke, or verify the owner's certificate.
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+        assertThrows(java.util.NoSuchElementException.class, () -> certService.getCertificate(rs256Cert.certificateId()));
+        assertTrue(certService.listPatientCertificates(patientId).isEmpty());
+        assertThrows(java.util.NoSuchElementException.class, () -> certService.revokeCertificate(rs256Cert.certificateId(), "synthetic"));
+        var foreign = certService.verifyCertificate(token);
+        assertFalse(foreign.valid());
+        assertNull(foreign.patientId());
+        assertNull(foreign.decodedPayloadJson());
+        com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> certService.verifyCertificate(token));
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> certService.getCertificate(rs256Cert.certificateId()));
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+
         // 6. Revoke the RS256 certificate and confirm subsequent mobile verification rejects it as REVOKED
         controller.revokeCertificate(
                 rs256Cert.certificateId(),
@@ -4005,6 +4035,11 @@ class HealthCoreDomainSafetyTest {
         assertEquals(
                 com.opeshealth.healthcore.quickstart.service.DigitalHealthCertificateService.CertificateStatus.REVOKED,
                 verifyAfterRevoke.status());
+        } finally {
+            priorFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
     }
 
     @Test

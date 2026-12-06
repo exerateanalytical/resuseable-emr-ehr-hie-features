@@ -86,6 +86,10 @@ public class CertificateController {
         if (request == null) {
             throw new IllegalArgumentException("CertificateIssuanceRequest body is required");
         }
+        if (facilityHeader != null && request.facilityId() != null
+                && !facilityHeader.equals(request.facilityId())) {
+            throw new org.springframework.security.access.AccessDeniedException("Conflicting facility identifiers");
+        }
         CertificateIssuanceRequest effective = request.facilityId() != null || facilityHeader == null
                 ? request
                 : new CertificateIssuanceRequest(
