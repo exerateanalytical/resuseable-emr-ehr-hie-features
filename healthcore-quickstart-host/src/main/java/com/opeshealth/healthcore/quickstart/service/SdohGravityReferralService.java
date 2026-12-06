@@ -10,7 +10,8 @@
 package com.opeshealth.healthcore.quickstart.service;
 
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -202,7 +203,9 @@ public class SdohGravityReferralService {
     ) {}
 
     private final FhirAuditLoggingService fhirAuditLoggingService;
-    private final Map<UUID, List<SdohScreeningEvaluation>> screeningsByPatient = new ConcurrentHashMap<>();
+    private record PatientScope(UUID facilityId, UUID patientId) {}
+
+    private final Map<PatientScope, List<SdohScreeningEvaluation>> screeningsByPatient = new ConcurrentHashMap<>();
     private final Map<UUID, SdohCommunityReferral> referralsById = new ConcurrentHashMap<>();
 
     @Autowired
@@ -226,21 +229,24 @@ public class SdohGravityReferralService {
         }
 
         UUID screeningId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         SdohDomain domain = request.domain();
-        SdohRiskLevel risk = request.riskLevel() != null ? request.riskLevel() : SdohRiskLevel.MODERATE_RISK;
+        SdohRiskLevel risk = request.riskLevel();
+        if (risk == null) {
+            throw new IllegalArgumentException("Explicit screening risk level is required");
+        }
         boolean positive = risk != SdohRiskLevel.NO_RISK_IDENTIFIED;
 
         SdohCommunityReferral referral = null;
         if (positive && request.autoCreateClosedLoopReferral()) {
             UUID referralId = UUID.randomUUID();
             Instant now = Instant.now();
-            String org = (request.targetCommunityOrganization() != null && !request.targetCommunityOrganization().isBlank())
-                    ? request.targetCommunityOrganization().trim()
-                    : "Douala Community Health & Social Support Network";
-            String chw = (request.assignedChwWorkerId() != null && !request.assignedChwWorkerId().isBlank())
-                    ? request.assignedChwWorkerId().trim()
-                    : "CHW-LITTORAL-01";
+            if (request.targetCommunityOrganization() == null || request.targetCommunityOrganization().isBlank()
+                    || request.assignedChwWorkerId() == null || request.assignedChwWorkerId().isBlank()) {
+                throw new IllegalArgumentException("Explicit community organization and worker identifiers are required");
+            }
+            String org = request.targetCommunityOrganization().trim();
+            String chw = request.assignedChwWorkerId().trim();
 
             String fhirJson = buildFhirServiceRequestTaskJson(
                     referralId, request.patientId(), domain, risk, org, chw, ReferralLoopStatus.ISSUED);
@@ -281,9 +287,11 @@ public class SdohGravityReferralService {
                 Instant.now()
         );
 
-        screeningsByPatient
-                .computeIfAbsent(request.patientId(), k -> new ArrayList<>())
-                .add(evaluation);
+        screeningsByPatient.compute(new PatientScope(facilityId, request.patientId()), (key, previous) -> {
+            List<SdohScreeningEvaluation> next = new ArrayList<>(previous == null ? List.of() : previous);
+            next.add(evaluation);
+            return List.copyOf(next);
+        });
 
         if (fhirAuditLoggingService != null) {
             fhirAuditLoggingService.recordFhirAccess(new FhirAuditLoggingService.FhirAccessAuditCommand(
@@ -317,8 +325,9 @@ public class SdohGravityReferralService {
         if (referralId == null || update == null || update.nextStatus() == null) {
             throw new IllegalArgumentException("referralId and ReferralLoopStatus nextStatus are required");
         }
+        UUID facilityId = requireFacility(null);
         SdohCommunityReferral existing = referralsById.get(referralId);
-        if (existing == null) {
+        if (existing == null || !facilityId.equals(existing.facilityId())) {
             throw new NoSuchElementException("SDoH Community Referral not found: " + referralId);
         }
 
@@ -367,7 +376,9 @@ public class SdohGravityReferralService {
     }
 
     public List<SdohScreeningEvaluation> listPatientScreenings(UUID patientId) {
-        List<SdohScreeningEvaluation> list = screeningsByPatient.get(patientId);
+        UUID facilityId = requireFacility(null);
+        Objects.requireNonNull(patientId, "patientId is required");
+        List<SdohScreeningEvaluation> list = screeningsByPatient.get(new PatientScope(facilityId, patientId));
         if (list == null) {
             return List.of();
         }
@@ -377,10 +388,21 @@ public class SdohGravityReferralService {
     }
 
     public List<SdohCommunityReferral> listPatientReferrals(UUID patientId) {
+        UUID facilityId = requireFacility(null);
         return referralsById.values().stream()
+                .filter(r -> facilityId.equals(r.facilityId()))
                 .filter(r -> patientId == null || Objects.equals(patientId, r.patientId()))
                 .sorted(Comparator.comparing(SdohCommunityReferral::issuedAt).reversed())
                 .toList();
+    }
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
+        return active;
     }
 
     private static String buildFhirServiceRequestTaskJson(

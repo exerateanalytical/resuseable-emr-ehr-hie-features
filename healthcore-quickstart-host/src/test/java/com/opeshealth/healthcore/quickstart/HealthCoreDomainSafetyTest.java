@@ -3830,6 +3830,7 @@ class HealthCoreDomainSafetyTest {
             com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
         }
 
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
         // Capability 10: SDoH Gravity Project Screening & Closed-Loop CHW Referral
         var sdohEval = controller.evaluateSdohScreening(
                 new com.opeshealth.healthcore.quickstart.service.SdohGravityReferralService.SdohScreeningRequest(
