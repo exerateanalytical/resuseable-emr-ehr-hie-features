@@ -311,10 +311,8 @@ public class IdentityMatchingService {
         List<ProbabilisticMatchCandidate> scoredCandidates = new ArrayList<>();
 
         for (PatientAggregateEntity existing : pool) {
-            if (probe.getId() != null && Objects.equals(probe.getId(), existing.getId())) {
-                continue;
-            }
-            if (!existing.isActive() || existing.getMergedIntoPatientId() != null) {
+            if (!isEligibleMatchCandidate(existing)
+                    || Objects.equals(probe.getId(), existing.getId())) {
                 continue;
             }
             PairwiseScoreResult scoreResult = computeProbabilisticScore(probe, existing);
@@ -410,7 +408,7 @@ public class IdentityMatchingService {
         Set<String> candidatePairKeys = buildCandidateBlocks(activePatients);
         Map<UUID, PatientAggregateEntity> byId = new LinkedHashMap<>();
         for (PatientAggregateEntity p : activePatients) {
-            if (p.getId() != null && p.isActive() && p.getMergedIntoPatientId() == null) {
+            if (isEligibleMatchCandidate(p)) {
                 byId.put(p.getId(), p);
             }
         }
@@ -1158,12 +1156,21 @@ public class IdentityMatchingService {
         return disagreementWeight * (1.0 - clampedSim);
     }
 
+    /**
+     * Retired merge sources must not re-enter matching, even if their active flag
+     * is inconsistent. The canonical MPI merge link is survivingPatientId.
+     */
+    static boolean isEligibleMatchCandidate(PatientAggregateEntity patient) {
+        return patient != null && patient.getId() != null && patient.isActive()
+                && patient.getSurvivingPatientId() == null;
+    }
+
     private Set<String> buildCandidateBlocks(Collection<PatientAggregateEntity> patients) {
         Map<String, List<PatientAggregateEntity>> blocks = new LinkedHashMap<>();
         List<PatientAggregateEntity> activeList = new ArrayList<>();
 
         for (PatientAggregateEntity p : patients) {
-            if (p == null || p.getId() == null || !p.isActive() || p.getMergedIntoPatientId() != null) {
+            if (!isEligibleMatchCandidate(p)) {
                 continue;
             }
             activeList.add(p);
