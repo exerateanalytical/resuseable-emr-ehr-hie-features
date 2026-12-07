@@ -11,6 +11,9 @@ package com.opeshealth.healthcore.quickstart.service;
 
 import ca.uhn.fhir.context.FhirContext;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientAggregateEntity;
 import com.opeshealth.healthcore.mpi.match.FellegiSunterMatcher;
 import com.opeshealth.healthcore.service.PatientService;
@@ -281,6 +284,7 @@ public class IdentityMatchingService {
         if (probeFhirPatient == null) {
             throw new IllegalArgumentException("Probe FHIR R4 Patient resource is required for $match");
         }
+        requireScopedMatchFacility(facilityId);
         PatientAggregateEntity probeEntity = toProbeEntity(facilityId, probeFhirPatient);
         return evaluateEntityMatch(
                 facilityId,
@@ -303,11 +307,19 @@ public class IdentityMatchingService {
             boolean autoFlagMatches,
             HttpServletRequest servletRequest) {
 
+        requireScopedMatchFacility(facilityId);
         Objects.requireNonNull(probe, "Probe patient demographics must not be null");
+        if (!facilityId.equals(probe.getFacilityId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Probe facility scope mismatch");
+        }
         int resolvedMax = maxResults <= 0 ? 20 : Math.min(maxResults, 200);
         double minScore = onlyCertainMatches ? DEFAULT_CERTAIN_THRESHOLD : DEFAULT_POSSIBLE_REVIEW_THRESHOLD;
 
-        List<PatientAggregateEntity> pool = loadActivePatientPool(facilityId, facilityId == null);
+        List<PatientAggregateEntity> pool = loadActivePatientPool(facilityId, false);
+        // Validate the entire returned pool before scoring or creating any flags.
+        if (pool.stream().anyMatch(p -> p == null || !facilityId.equals(p.getFacilityId()))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Candidate facility scope mismatch");
+        }
         List<ProbabilisticMatchCandidate> scoredCandidates = new ArrayList<>();
 
         for (PatientAggregateEntity existing : pool) {
@@ -360,7 +372,7 @@ public class IdentityMatchingService {
 
         if (fhirAuditLoggingService != null) {
             fhirAuditLoggingService.recordFhirAccess(new FhirAuditLoggingService.FhirAccessAuditCommand(
-                    (facilityId != null ? facilityId : PatientService.DEFAULT_FACILITY_ID).toString(),
+                    facilityId.toString(),
                     "IDENTITY_MATCHING_ENGINE",
                     "MPI_MATCHER",
                     "PATIENT_IDENTITY_MATCH",
@@ -1353,9 +1365,17 @@ public class IdentityMatchingService {
         return searchResult.patients();
     }
 
+    private static void requireScopedMatchFacility(UUID facilityId) {
+        UUID active = FacilityContext.getFacilityId().orElseThrow(() ->
+                new ResponseStatusException(HttpStatus.FORBIDDEN, "Active facility scope required"));
+        if (!active.equals(facilityId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Facility scope mismatch");
+        }
+    }
+
     private static PatientAggregateEntity toProbeEntity(UUID facilityId, Patient fhirPatient) {
         PatientAggregateEntity probe = new PatientAggregateEntity();
-        probe.setFacilityId(facilityId != null ? facilityId : PatientService.DEFAULT_FACILITY_ID);
+        probe.setFacilityId(facilityId);
         if (fhirPatient.hasIdElement() && fhirPatient.getIdElement().hasIdPart()) {
             try {
                 probe.setId(UUID.fromString(fhirPatient.getIdElement().getIdPart()));
