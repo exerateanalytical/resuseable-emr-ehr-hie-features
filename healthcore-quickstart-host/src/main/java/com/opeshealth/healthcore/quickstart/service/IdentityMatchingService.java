@@ -412,11 +412,20 @@ public class IdentityMatchingService {
             Double customThreshold,
             HttpServletRequest servletRequest) {
 
+        requireScopedMatchFacility(facilityId);
+        if (crossFacilityScan) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Cross-facility duplicate scan is not authorized");
+        }
+
         double threshold = (customThreshold != null && customThreshold >= 0.40 && customThreshold <= 0.99)
                 ? customThreshold
                 : DEFAULT_POSSIBLE_REVIEW_THRESHOLD;
 
-        List<PatientAggregateEntity> activePatients = loadActivePatientPool(facilityId, crossFacilityScan);
+        List<PatientAggregateEntity> activePatients = loadActivePatientPool(facilityId, false);
+        // Reject a contaminated repository result before scoring or modifying the flag queue.
+        if (activePatients.stream().anyMatch(p -> p == null || !facilityId.equals(p.getFacilityId()))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Candidate facility scope mismatch");
+        }
         Set<String> candidatePairKeys = buildCandidateBlocks(activePatients);
         Map<UUID, PatientAggregateEntity> byId = new LinkedHashMap<>();
         for (PatientAggregateEntity p : activePatients) {
@@ -459,6 +468,7 @@ public class IdentityMatchingService {
 
         scanFlags.sort(Comparator.comparingDouble(DuplicatePatientFlag::compositeProbability).reversed());
         int totalPending = (int) flagsById.values().stream()
+                .filter(f -> facilityId.equals(f.facilityId()))
                 .filter(f -> f.status() == DuplicateFlagStatus.PENDING_MANUAL_RESOLUTION
                         || f.status() == DuplicateFlagStatus.DEFERRED_NEEDS_VERIFICATION)
                 .count();
@@ -468,7 +478,7 @@ public class IdentityMatchingService {
 
         if (fhirAuditLoggingService != null) {
             fhirAuditLoggingService.recordFhirAccess(new FhirAuditLoggingService.FhirAccessAuditCommand(
-                    (facilityId != null ? facilityId : PatientService.DEFAULT_FACILITY_ID).toString(),
+                    facilityId.toString(),
                     "IDENTITY_MATCHING_ENGINE",
                     "MPI_MATCHER",
                     "MPI_DUPLICATE_DATABASE_SCAN",
@@ -501,11 +511,12 @@ public class IdentityMatchingService {
     }
 
     /**
-     * Lists flagged duplicate patient records filtered by optional facilityId and status.
+     * Lists flagged duplicate patient records within the authenticated facility and optional status.
      */
     public List<DuplicatePatientFlag> listDuplicateFlags(UUID facilityId, DuplicateFlagStatus statusFilter) {
+        requireScopedMatchFacility(facilityId);
         return flagsById.values().stream()
-                .filter(f -> facilityId == null || Objects.equals(facilityId, f.facilityId()))
+                .filter(f -> facilityId.equals(f.facilityId()))
                 .filter(f -> statusFilter == null || f.status() == statusFilter)
                 .sorted(Comparator.comparingDouble(DuplicatePatientFlag::compositeProbability).reversed()
                         .thenComparing(DuplicatePatientFlag::detectedAt, Comparator.reverseOrder()))
@@ -517,8 +528,10 @@ public class IdentityMatchingService {
      */
     public DuplicatePatientFlag getDuplicateFlag(UUID flagId) {
         Objects.requireNonNull(flagId, "flagId is required");
+        UUID activeFacility = FacilityContext.getFacilityId().orElseThrow(() ->
+                new ResponseStatusException(HttpStatus.FORBIDDEN, "Active facility scope required"));
         DuplicatePatientFlag flag = flagsById.get(flagId);
-        if (flag == null) {
+        if (flag == null || !activeFacility.equals(flag.facilityId())) {
             throw new NoSuchElementException("Duplicate patient flag not found: " + flagId);
         }
         return flag;
@@ -626,7 +639,7 @@ public class IdentityMatchingService {
 
         if (fhirAuditLoggingService != null) {
             fhirAuditLoggingService.recordFhirAccess(new FhirAuditLoggingService.FhirAccessAuditCommand(
-                    (updated.facilityId() != null ? updated.facilityId() : PatientService.DEFAULT_FACILITY_ID).toString(),
+                    updated.facilityId().toString(),
                     steward,
                     "HIM_DATA_STEWARD",
                     "MPI_DUPLICATE_MANUAL_RESOLUTION",
