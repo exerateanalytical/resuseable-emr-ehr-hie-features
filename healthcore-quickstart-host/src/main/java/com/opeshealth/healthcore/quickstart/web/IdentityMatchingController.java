@@ -19,6 +19,7 @@ import com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.Fhir
 import com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.ManualResolutionRequest;
 import com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.PairwiseScoreResult;
 import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
@@ -27,6 +28,7 @@ import org.hl7.fhir.r4.model.BooleanType;
 import org.hl7.fhir.r4.model.IntegerType;
 import org.hl7.fhir.r4.model.Parameters;
 import org.hl7.fhir.r4.model.Patient;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -36,6 +38,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.time.LocalDate;
 import java.util.List;
@@ -106,6 +109,7 @@ public class IdentityMatchingController {
             @RequestBody String fhirPayloadJson,
             HttpServletRequest servletRequest) {
 
+        UUID scopedFacility = requireMatchFacility(null, facilityHeader);
         if (fhirPayloadJson == null || fhirPayloadJson.isBlank()) {
             throw new IllegalArgumentException("FHIR R4 Parameters or Patient JSON payload is required for Patient/$match");
         }
@@ -134,7 +138,7 @@ public class IdentityMatchingController {
         }
 
         FhirMatchEvaluationResult result = identityMatchingService.evaluatePatientMatch(
-                facilityHeader,
+                scopedFacility,
                 probePatient,
                 onlyCertain,
                 count,
@@ -168,11 +172,11 @@ public class IdentityMatchingController {
         if (request == null) {
             throw new IllegalArgumentException("DemographicMatchProbeRequest body is required");
         }
-        UUID resolvedFacility = request.facilityId() != null ? request.facilityId() : facilityHeader;
+        UUID resolvedFacility = requireMatchFacility(request.facilityId(), facilityHeader);
 
         PatientAggregateEntity probe = new PatientAggregateEntity();
         probe.setId(request.patientId());
-        probe.setFacilityId(resolvedFacility != null ? resolvedFacility : PatientService.DEFAULT_FACILITY_ID);
+        probe.setFacilityId(resolvedFacility);
         probe.setMrn(request.mrn());
         probe.setFamilyName(request.familyName());
         probe.setGivenName(request.givenName());
@@ -191,6 +195,17 @@ public class IdentityMatchingController {
                 servletRequest
         );
         return ResponseEntity.ok(result);
+    }
+
+    // Request-supplied facility IDs are assertions, not authorization.
+    static UUID requireMatchFacility(UUID bodyFacility, UUID headerFacility) {
+        UUID scoped = FacilityContext.getFacilityId().orElseThrow(() ->
+                new ResponseStatusException(HttpStatus.FORBIDDEN, "Active facility scope required"));
+        if ((bodyFacility != null && !scoped.equals(bodyFacility))
+                || (headerFacility != null && !scoped.equals(headerFacility))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Facility scope mismatch");
+        }
+        return scoped;
     }
 
     /**
