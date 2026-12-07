@@ -99,3 +99,7 @@ Sole migration authority: **Liquibase** (portable `${uuid_type}`, `${ts_type}`, 
 
 ## 16. Known Limitations
 - Live Maven (`mvn -B clean verify`) and multi-database Testcontainers execution require a JDK 25 + Docker CI runner; see repository `docs/KNOWN_LIMITATIONS_REGISTER.md` for global boundaries.
+
+
+### Bounded workstation compile remediation (draft PR #44)
+The NEWS2, quality-measure and cohort-request notices use the domain's existing total score, risk band, compliance percentage and approval status. Approval is not evidence that data was exported. Synthetic presentation tests exercise the mapping without inventing clinical results. This fixes five missing-accessor diagnostics in job 146301767136; lab accession's missing panel-code contract and other quickstart compilation errors remain. No clinical scoring, terminology, authorization or persistence changes. Existing facility fallback and actor attribution in this reference UI need a separate security review. Do not treat this increment as a passing reactor build or product release.

@@ -13,9 +13,12 @@ import com.opeshealth.healthcore.ai.governance.ClinicalAiGovernanceService;
 import com.opeshealth.healthcore.ai.governance.ClinicalAiGovernanceService.AiCapabilityType;
 import com.opeshealth.healthcore.ai.governance.ClinicalAiGovernanceService.AttestationCommand;
 import com.opeshealth.healthcore.ai.governance.ClinicalAiGovernanceService.DraftAttestationStatus;
+import com.opeshealth.healthcore.analytics.domain.AnalyticsEntities.ClinicalQualityMeasureEntity;
+import com.opeshealth.healthcore.analytics.domain.AnalyticsEntities.CohortExportRequestEntity;
 import com.opeshealth.healthcore.analytics.service.HospitalAnalyticsService;
 import com.opeshealth.healthcore.analytics.service.HospitalAnalyticsService.RecordQualityMeasureRequest;
 import com.opeshealth.healthcore.analytics.service.HospitalAnalyticsService.RequestCohortExportCommand;
+import com.opeshealth.healthcore.emergency.domain.EmergencyNursingEntities.News2ObservationEntity;
 import com.opeshealth.healthcore.emergency.service.EmergencyNursingService;
 import com.opeshealth.healthcore.emergency.service.EmergencyNursingService.DischargeReadinessRequest;
 import com.opeshealth.healthcore.emergency.service.EmergencyNursingService.EdArrivalTriageRequest;
@@ -262,7 +265,7 @@ public class ExtendedHospitalWorkstationController {
             var obs = emergencyNursingService.recordNews2Observation(new News2RecordingRequest(
                     patientId, null, respiratoryRate, spo2Percent, supplementalO2,
                     systolicBp, heartRate, temperatureC, consciousnessAcvpu, "rn.ward"));
-            return "Recorded NEWS2=" + obs.getNews2TotalScore() + " (" + obs.getClinicalRiskBand() + ").";
+            return news2Notice(obs);
         });
     }
 
@@ -604,7 +607,7 @@ public class ExtendedHospitalWorkstationController {
             var m = analyticsService.recordQualityMeasure(new RecordQualityMeasureRequest(
                     measureCode, measureTitle, reportingPeriod, numeratorCount, denominatorCount,
                     exclusionCount, "hc_emr_encounters+hc_orders", "ui.quality"));
-            return "Recorded quality measure " + m.getMeasureCode() + " (" + m.getPerformanceRatePct() + "%).";
+            return qualityMeasureNotice(m);
         });
     }
 
@@ -619,7 +622,7 @@ public class ExtendedHospitalWorkstationController {
             var exp = analyticsService.requestCohortExport(new RequestCohortExportCommand(
                     cohortName, "{\"scope\":\"facility\"}", exportPurpose, true,
                     minimumCellSuppression, matchedPatientCount, "ui.researcher"));
-            return "Submitted de-identified cohort export request (" + exp.getExportStatus() + ").";
+            return cohortRequestNotice(exp);
         });
     }
 
@@ -627,7 +630,7 @@ public class ExtendedHospitalWorkstationController {
     public String approveCohortExport(@PathVariable UUID id, RedirectAttributes redirect) {
         return handlePost("/ui/analytics", redirect, facId -> {
             var exp = analyticsService.approveCohortExport(id, "ui.dpo");
-            return "Approved cohort export '" + exp.getCohortName() + "' (" + exp.getExportStatus() + ").";
+            return cohortApprovalNotice(exp);
         });
     }
 
@@ -746,6 +749,23 @@ public class ExtendedHospitalWorkstationController {
     // -------------------------------------------------------------------------
     // SHARED FACILITY HELPERS
     // -------------------------------------------------------------------------
+    // Render only the recorded domain values; approval is not export execution.
+    static String news2Notice(News2ObservationEntity observation) {
+        return "Recorded NEWS2=" + observation.getTotalScore() + " (" + observation.getRiskBand() + ").";
+    }
+
+    static String qualityMeasureNotice(ClinicalQualityMeasureEntity measure) {
+        return "Recorded quality measure " + measure.getMeasureCode() + " (" + measure.getComplianceRatePct() + "%).";
+    }
+
+    static String cohortRequestNotice(CohortExportRequestEntity request) {
+        return "Submitted de-identified cohort export request (" + request.getApprovalStatus() + ").";
+    }
+
+    static String cohortApprovalNotice(CohortExportRequestEntity request) {
+        return "Cohort export request '" + request.getCohortName() + "' (" + request.getApprovalStatus() + "); no export execution confirmed.";
+    }
+
     @FunctionalInterface
     private interface FacilityAction {
         String run(UUID facilityId);
