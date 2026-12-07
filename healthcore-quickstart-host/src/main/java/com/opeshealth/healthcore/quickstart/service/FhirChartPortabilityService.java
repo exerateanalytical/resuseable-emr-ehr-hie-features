@@ -165,7 +165,7 @@ public class FhirChartPortabilityService {
                         stagedResourcesByKey.put(key, obs);
                         SensitivityCategory cat = detectSensitivityFromText(
                                 (obsEntity.getCodeDisplay() != null ? obsEntity.getCodeDisplay() : "")
-                                        + " " + (obsEntity.getCodeValue() != null ? obsEntity.getCodeValue() : ""));
+                                        + " " + (obsEntity.getCode() != null ? obsEntity.getCode() : ""));
                         sensitivityCandidates.add(new ClinicalSegmentItem(
                                 obsEntity.getId().toString(),
                                 "Observation",
@@ -349,18 +349,35 @@ public class FhirChartPortabilityService {
         return fallback;
     }
 
-    private static Observation toFhirObservation(ObservationEntity entity) {
+    static Observation toFhirObservation(ObservationEntity entity) {
         Observation obs = new Observation();
         obs.setId(entity.getId().toString());
-        obs.setStatus(Observation.ObservationStatus.FINAL);
+        if (entity.getStatus() == null || entity.getStatus().isBlank()) {
+            throw new IllegalArgumentException("Observation status is required for chart export");
+        }
+        obs.setStatus(Observation.ObservationStatus.fromCode(entity.getStatus()));
+        if (!obs.hasStatus()) {
+            throw new IllegalArgumentException("Invalid observation status for chart export");
+        }
         obs.setSubject(new Reference("Patient/" + entity.getPatientId()));
         if (entity.getEncounterId() != null) {
             obs.setEncounter(new Reference("Encounter/" + entity.getEncounterId()));
         }
-        obs.setCode(new CodeableConcept().addCoding(new Coding()
-                .setSystem(entity.getCodeSystem() != null ? entity.getCodeSystem() : "http://loinc.org")
-                .setCode(entity.getCodeValue() != null ? entity.getCodeValue() : "8867-4")
-                .setDisplay(entity.getCodeDisplay() != null ? entity.getCodeDisplay() : "Clinical Observation")));
+        if (entity.getCode() == null || entity.getCode().isBlank()) {
+            throw new IllegalArgumentException("Observation code is required for chart export");
+        }
+        Coding coding = new Coding().setCode(entity.getCode());
+        if (entity.getCodeSystem() != null && !entity.getCodeSystem().isBlank()) {
+            coding.setSystem(entity.getCodeSystem());
+        }
+        if (entity.getCodeDisplay() != null && !entity.getCodeDisplay().isBlank()) {
+            coding.setDisplay(entity.getCodeDisplay());
+        }
+        CodeableConcept concept = new CodeableConcept().addCoding(coding);
+        if (entity.getCodeText() != null && !entity.getCodeText().isBlank()) {
+            concept.setText(entity.getCodeText());
+        }
+        obs.setCode(concept);
         return obs;
     }
 
