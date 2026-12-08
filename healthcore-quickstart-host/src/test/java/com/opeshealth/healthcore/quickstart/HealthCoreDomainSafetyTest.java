@@ -4429,9 +4429,9 @@ class HealthCoreDomainSafetyTest {
         assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
                 () -> hieController.queryCrossCommunityDocuments(
                         new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService.XcaDocumentQueryRequest(
-                                facilityId, "1.2.3.4", "synthetic-patient", "TREAT", "60591-5", null)))).getStatusCode().value());
+                                facilityId, "1.2.3.4", "synthetic-patient", "TREAT", "60591-5", null))).getStatusCode().value());
         assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
-                () -> hieController.retrieveCrossCommunityDocument("1.2.3.4", "synthetic-document"))).getStatusCode().value());
+                () -> hieController.retrieveCrossCommunityDocument("1.2.3.4", "synthetic-document")).getStatusCode().value());
 
         // 4. Clinical Quality Measures (eCQM / $evaluate-measure)
         com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);

@@ -61,4 +61,26 @@ class FederatedHieUnavailableRegressionTest {
     void alternateConstructorCannotEnableSimulation() {
         unavailable(() -> new FederatedHieExchangeService().listTrustAnchors());
     }
+
+    @Test
+    void controllerCannotReturnSuccessfulFederatedExchange() {
+        var controller = new com.opeshealth.healthcore.quickstart.web.FederatedHieExchangeController(service);
+        unavailable(controller::listTrustAnchors);
+        unavailable(() -> controller.registerTrustAnchor(
+                new FederatedHieExchangeService.TrustAnchorRegistrationRequest(
+                        "1.2.3.4", "Synthetic", "CM", "CN=Synthetic", "not-a-certificate",
+                        "https://example.invalid", Set.of("TREAT"))));
+        unavailable(() -> controller.registerUdapClient(
+                new FederatedHieExchangeService.UdapClientRegistrationRequest(
+                        "1.2.3.4", "Synthetic", "hdr.payload.sig", "https://example.invalid",
+                        Set.of("system/Patient.rs"), "TREAT")));
+        unavailable(() -> controller.discoverPatientAcrossCommunities(
+                new FederatedHieExchangeService.XcpdPatientDiscoveryRequest(
+                        facility, "Synthetic", "Patient", "2000-01-01", null, null,
+                        "TREAT", List.of("1.2.3.4"))));
+        unavailable(() -> controller.queryCrossCommunityDocuments(
+                new FederatedHieExchangeService.XcaDocumentQueryRequest(
+                        facility, "1.2.3.4", "synthetic-patient", "TREAT", null, null)));
+        unavailable(() -> controller.retrieveCrossCommunityDocument("1.2.3.4", "synthetic-document"));
+    }
 }
