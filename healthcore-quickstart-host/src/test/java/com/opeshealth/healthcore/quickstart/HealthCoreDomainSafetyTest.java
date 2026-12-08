@@ -4412,29 +4412,26 @@ class HealthCoreDomainSafetyTest {
         assertEquals("Patient/$everything", everythingResp.scope());
         assertTrue(everythingResp.fhirBundleJson().contains("\"resourceType\": \"Bundle\""));
 
-        // 3. Federated HIE Exchange (UDAP / TEFCA Trust Anchors / IHE XCPD & XCA)
+        // 3. Federated HIE: an unconfigured transport must not fabricate clinical evidence.
         var hieController = new com.opeshealth.healthcore.quickstart.web.FederatedHieExchangeController(
                 new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService(auditLogging));
-        var udapClient = hieController.registerUdapClient(
-                new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService.UdapClientRegistrationRequest(
-                        "2.16.120.1.100.1", "Douala EHR Gateway", "hdr.payload.sig", "https://ehr.local/cb",
-                        java.util.Set.of("system/Patient.rs"), "TREAT")).getBody();
-        assertNotNull(udapClient);
-        var xcpd = hieController.discoverPatientAcrossCommunities(
-                new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService.XcpdPatientDiscoveryRequest(
-                        facilityId, "Mbarga", "Clarisse", "1988-03-19", "female", "CM-ID-001", "TREAT", List.of())).getBody();
-        assertNotNull(xcpd);
-        assertTrue(xcpd.matchedCommunitiesCount() >= 2);
-        var firstMatch = xcpd.matches().getFirst();
-        var xcaQuery = hieController.queryCrossCommunityDocuments(
-                new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService.XcaDocumentQueryRequest(
-                        facilityId, firstMatch.communityOid(), firstMatch.remotePatientId(), "TREAT", "60591-5", null)).getBody();
-        assertNotNull(xcaQuery);
-        assertEquals(1, xcaQuery.documents().size());
-        var xcaDoc = hieController.retrieveCrossCommunityDocument(
-                firstMatch.communityOid(), xcaQuery.documents().getFirst().documentUniqueId()).getBody();
-        assertNotNull(xcaDoc);
-        assertEquals(64, xcaDoc.sha256Checksum().length());
+        assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> hieController.listTrustAnchors()).getStatusCode().value());
+        assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> hieController.registerUdapClient(
+                        new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService.UdapClientRegistrationRequest(
+                                "1.2.3.4", "Synthetic Gateway", "hdr.payload.sig", "https://example.invalid/cb",
+                                java.util.Set.of("system/Patient.rs"), "TREAT"))).getStatusCode().value());
+        assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> hieController.discoverPatientAcrossCommunities(
+                        new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService.XcpdPatientDiscoveryRequest(
+                                facilityId, "Synthetic", "Patient", "2000-01-01", null, null, "TREAT", List.of("1.2.3.4")))).getStatusCode().value());
+        assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> hieController.queryCrossCommunityDocuments(
+                        new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService.XcaDocumentQueryRequest(
+                                facilityId, "1.2.3.4", "synthetic-patient", "TREAT", "60591-5", null)))).getStatusCode().value());
+        assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> hieController.retrieveCrossCommunityDocument("1.2.3.4", "synthetic-document"))).getStatusCode().value());
 
         // 4. Clinical Quality Measures (eCQM / $evaluate-measure)
         com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
