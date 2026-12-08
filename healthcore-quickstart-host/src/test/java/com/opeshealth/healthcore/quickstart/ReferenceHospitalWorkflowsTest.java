@@ -115,10 +115,11 @@ class ReferenceHospitalWorkflowsTest {
         Map<UUID, ScheduledAppointmentEntity> appts = new HashMap<>();
         when(calRepo.save(any())).thenAnswer(inv -> { ResourceCalendarEntity c = inv.getArgument(0); cals.put(c.getId(), c); return c; });
         when(calRepo.findByIdAndFacilityId(any(), eq(facilityId))).thenAnswer(inv -> Optional.ofNullable(cals.get(inv.getArgument(0))));
-        when(apptRepo.findOverlapping(any(), any(), any(), any())).thenReturn(List.of());
+        when(apptRepo.findOverlappingBookings(eq(facilityId), any(UUID.class), anyCollection(),
+                any(Instant.class), any(Instant.class))).thenReturn(List.of());
         when(apptRepo.save(any())).thenAnswer(inv -> { ScheduledAppointmentEntity a = inv.getArgument(0); appts.put(a.getId(), a); return a; });
         when(apptRepo.findByIdAndFacilityId(any(), eq(facilityId))).thenAnswer(inv -> Optional.ofNullable(appts.get(inv.getArgument(0))));
-        when(apptRepo.countByFacilityIdAndDepartmentCodeAndScheduledStartBetween(eq(facilityId), anyString(), any(), any())).thenReturn(0L);
+        when(apptRepo.findMaxQueueTokenForDepartmentSince(eq(facilityId), eq("OPD-MED"), any(Instant.class))).thenReturn(3);
 
         SchedulingService scheduling = new SchedulingService(calRepo, typeRepo, apptRepo, waitRepo, auditService);
         ResourceCalendarEntity cal = scheduling.createCalendar(facilityId, new CreateCalendarRequest(
@@ -128,6 +129,13 @@ class ReferenceHospitalWorkflowsTest {
                 cal.getId(), null, patient.getId(), "CONSULT", start, start.plus(Duration.ofMinutes(20)), "Fever"), "reception-1");
         ScheduledAppointmentEntity checkedIn = scheduling.checkIn(facilityId, booked.getId());
         assertEquals(AppointmentStatus.CHECKED_IN, checkedIn.getStatus());
+        assertEquals(4, checkedIn.getQueueTokenNumber());
+        assertNotNull(checkedIn.getCheckedInAt());
+        verify(apptRepo).findOverlappingBookings(eq(facilityId), eq(cal.getId()),
+                eq(Set.of(AppointmentStatus.BOOKED, AppointmentStatus.CHECKED_IN, AppointmentStatus.IN_PROGRESS)),
+                eq(start), eq(start.plus(Duration.ofMinutes(20))));
+        verify(apptRepo).findMaxQueueTokenForDepartmentSince(eq(facilityId), eq("OPD-MED"), any(Instant.class));
+        assertThrows(AccessDeniedException.class, () -> scheduling.checkIn(UUID.randomUUID(), booked.getId()));
 
         // 3. Pharmacy FEFO dispense
         PharmacyLisService.MedicationBatchRepository batchRepo = mock(PharmacyLisService.MedicationBatchRepository.class);
@@ -161,9 +169,11 @@ class ReferenceHospitalWorkflowsTest {
         when(acctRepo.findByFacilityIdAndPatientId(facilityId, patient.getId()))
                 .thenAnswer(inv -> accounts.values().stream().filter(a -> a.getPatientId().equals(patient.getId())).findFirst());
         when(acctRepo.save(any())).thenAnswer(inv -> { PatientAccountEntity a = inv.getArgument(0); accounts.put(a.getId(), a); return a; });
-        when(ledgerRepo.findByAccountIdAndReferenceCode(any(), anyString())).thenReturn(List.of());
         when(ledgerRepo.save(any())).thenAnswer(inv -> { LedgerEntryEntity e = inv.getArgument(0); postedEntries.add(e); return e; });
-        when(ledgerRepo.findByAccountIdOrderByPostedAtAsc(any())).thenReturn(postedEntries);
+        when(ledgerRepo.findByAccountIdOrderByPostedAtAsc(any(UUID.class))).thenAnswer(inv -> {
+            UUID accountId = inv.getArgument(0);
+            return postedEntries.stream().filter(entry -> accountId.equals(entry.getAccountId())).toList();
+        });
 
         UhcBillingService billing = new UhcBillingService(
                 acctRepo, ledgerRepo, mock(UhcBillingService.CbhiPolicyRepository.class),
@@ -172,8 +182,21 @@ class ReferenceHospitalWorkflowsTest {
 
         billing.postCharge(facilityId, patient.getId(), 15000L, "XAF", "INV-OPD-101", "OPD visit + Amoxicillin");
         UhcBillingService.AccountReconciliationReport report = billing.generateAccountReconciliationReport(facilityId, patient.getId());
-        assertTrue(report.balanced());
+        assertTrue(report.doubleEntryBalanced());
         assertEquals(15000L, report.accountBalanceMinor());
+        assertEquals(15000L, report.totalDebitsMinor());
+        assertEquals(15000L, report.totalCreditsMinor());
+        assertEquals(2, report.entryCount());
+        assertEquals(2, postedEntries.size());
+        assertNotNull(postedEntries.getFirst().getJournalBatchId());
+        assertEquals(postedEntries.getFirst().getJournalBatchId(), postedEntries.getLast().getJournalBatchId());
+        assertTrue(postedEntries.stream().allMatch(entry -> report.accountId().equals(entry.getAccountId())
+                && "XAF".equals(entry.getCurrency()) && "INV-OPD-101".equals(entry.getReferenceCode())));
+        assertTrue(postedEntries.stream().anyMatch(entry -> "DEBIT".equals(entry.getEntryType())
+                && UhcBillingService.GL_PATIENT_AR.equals(entry.getAccountCode())));
+        assertTrue(postedEntries.stream().anyMatch(entry -> "CREDIT".equals(entry.getEntryType())
+                && UhcBillingService.GL_CLINICAL_REVENUE.equals(entry.getAccountCode())));
+        verify(ledgerRepo, times(2)).save(any(LedgerEntryEntity.class));
     }
 
     @Test
@@ -303,7 +326,8 @@ class ReferenceHospitalWorkflowsTest {
         when(uSpecRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
         when(uResRepo.save(any())).thenAnswer(inv -> { ClinicalResultEntity r = inv.getArgument(0); resStore.put(r.getId(), r); return r; });
         when(uResRepo.findByIdAndFacilityId(any(), eq(facilityId))).thenAnswer(inv -> Optional.ofNullable(resStore.get(inv.getArgument(0))));
-        when(uReflexRepo.findByFacilityIdAndTriggerResultCodeAndTriggerAbnormalFlagAndActiveTrue(any(), any(), any())).thenReturn(List.of());
+        when(uReflexRepo.findByFacilityIdAndTriggerResultCodeAndTriggerFlagAndActiveTrue(
+                facilityId, "2823-3", AbnormalFlag.CRITICAL_HIGH)).thenReturn(List.of());
 
         UnifiedOrdersResultsService orders = new UnifiedOrdersResultsService(
                 mock(OrderSetRepository.class), uOrderRepo, uSpecRepo, uResRepo, uReflexRepo, auditService);
@@ -315,12 +339,26 @@ class ReferenceHospitalWorkflowsTest {
         ClinicalResultEntity kRes = orders.enterResult(facilityId, new EnterResultRequest(
                 kOrder.getId(), "2823-3", "Serum Potassium", new BigDecimal("6.6"), null,
                 "mmol/L", "3.5-5.1", AbnormalFlag.CRITICAL_HIGH), "lab.tech1");
-        orders.verifyResult(facilityId, kRes.getId(), "lab.director");
+        VerificationOutcome verified = orders.verifyResult(facilityId, kRes.getId(), "lab.director");
+        assertSame(kRes, verified.verifiedResult());
+        assertEquals(ResultStatus.FINAL, kRes.getStatus());
+        assertEquals(OrderStatus.VERIFIED, kOrder.getStatus());
+        assertTrue(verified.triggeredReflexOrders().isEmpty());
+        verify(uReflexRepo).findByFacilityIdAndTriggerResultCodeAndTriggerFlagAndActiveTrue(
+                facilityId, "2823-3", AbnormalFlag.CRITICAL_HIGH);
         assertTrue(kRes.isCriticalAckRequired());
+        assertThrows(AccessDeniedException.class, () -> orders.acknowledgeCriticalResult(
+                UUID.randomUUID(), kRes.getId(), "synthetic-other-facility", "Wrong facility"));
+        assertNull(kRes.getCriticalAckAt());
 
         ClinicalResultEntity acked = orders.acknowledgeCriticalResult(
                 facilityId, kRes.getId(), "dr.ngono", "Verbal read-back confirmed: K+ 6.6 mmol/L; IV calcium gluconate ordered");
         assertNotNull(acked.getCriticalAckAt());
+        assertEquals("dr.ngono", acked.getCriticalAckBy());
+        Instant acknowledgedAt = acked.getCriticalAckAt();
+        assertThrows(IllegalStateException.class, () -> orders.acknowledgeCriticalResult(
+                facilityId, kRes.getId(), "another-clinician", "Repeated acknowledgment"));
+        assertEquals(acknowledgedAt, acked.getCriticalAckAt());
         assertEquals("dr.ngono", acked.getCriticalAckBy());
     }
 
