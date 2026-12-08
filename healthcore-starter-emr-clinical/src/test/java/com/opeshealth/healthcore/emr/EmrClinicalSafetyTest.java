@@ -219,6 +219,30 @@ class EmrClinicalSafetyTest {
     }
 
     @Test
+    void clin003RejectsUnlicensedNurseInActiveFacilityBeforeEmarPersistence() {
+        UUID otherFacility = UUID.randomUUID();
+        UUID patientId = UUID.randomUUID();
+        ClinicalOrderEntity order = buildMedicationOrder("RX-TEST", "500 mg PO", "dr-active");
+        order.setPatientId(patientId);
+        AdmissionEntity admission = new AdmissionEntity();
+        admission.setFacilityId(facilityId);
+        admission.setPatientId(patientId);
+        when(orderRepo.findById(order.getId())).thenReturn(Optional.of(order));
+        // The same synthetic clinician is licensed elsewhere, not at the order's facility.
+        when(workforceSpi.isPractitionerActive(otherFacility, "rn-shared")).thenReturn(true);
+        when(workforceSpi.isPractitionerActive(facilityId, "rn-shared")).thenReturn(false);
+        EmarAdministrationEntity request = buildEmar(admission.getId(), order.getId(), patientId,
+                "WB:" + patientId, "RX:RX-TEST", "500 mg PO", "rn-shared");
+
+        SecurityException denied = assertThrows(SecurityException.class,
+                () -> service.administerMedicationFiveRights(request));
+        assertTrue(denied.getMessage().contains("credential/license"));
+        verify(workforceSpi).isPractitionerActive(facilityId, "rn-shared");
+        verify(workforceSpi, never()).isPractitionerActive(otherFacility, "rn-shared");
+        verifyNoInteractions(admissionRepo, emarRepo);
+    }
+
+    @Test
     void news2ComputesNormalAndCriticalDeteriorationAccurately() {
         VitalSignsEntity normal = new VitalSignsEntity();
         normal.setRespRatePerMin(16);

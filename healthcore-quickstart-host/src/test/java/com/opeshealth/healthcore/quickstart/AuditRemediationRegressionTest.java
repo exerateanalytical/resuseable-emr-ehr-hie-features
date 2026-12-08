@@ -487,8 +487,8 @@ class AuditRemediationRegressionTest {
         ObjectProvider<WorkforceCredentialSpi> credProvider = mock(ObjectProvider.class);
         WorkforceCredentialSpi credSpi = mock(WorkforceCredentialSpi.class);
         when(credProvider.getIfAvailable()).thenReturn(credSpi);
-        when(credSpi.isPractitionerCredentialActive(facId, "NURSE-01")).thenReturn(true);
-        when(credSpi.isPractitionerCredentialActive(facId, "NURSE-EXPIRED")).thenReturn(false);
+        when(credSpi.isPractitionerActive(facId, "NURSE-01")).thenReturn(true);
+        when(credSpi.isPractitionerActive(facId, "NURSE-EXPIRED")).thenReturn(false);
 
         EmrClinicalWorkflowService emr = new EmrClinicalWorkflowService(
                 mock(EmrClinicalWorkflowService.AppointmentRepository.class),
@@ -521,15 +521,11 @@ class AuditRemediationRegressionTest {
         medOrder.setOrderDisplay("Amoxicillin 500mg PO TID");
         medOrder.setStatus("ACTIVE");
 
-        when(orderRepo.findByFacilityIdAndPatientIdAndOrderCategoryAndStatus(facId, patientId, "MEDICATION", "ACTIVE"))
-                .thenReturn(List.of());
-        when(vitalsRepo.findTop20ByPatientIdOrderByRecordedAtDesc(patientId)).thenReturn(List.of());
-        when(cdsEngine.evaluateOrderSign(any(), any(), any(), any(), any(), any(), any(), any(), any()))
-                .thenReturn(List.of());
-
-        Map<String, Object> blockedResp = emr.placeOrderWithLoadedPatientContext(
-                new CpoeOrderRequest(medOrder, List.of(), List.of(), null, null, false));
-        assertEquals(true, blockedResp.get("blocked"));
+        IllegalStateException missingContext = assertThrows(IllegalStateException.class,
+                () -> emr.placeOrderWithLoadedPatientContext(
+                        new CpoeOrderRequest(medOrder, List.of(), List.of(), null, null, false)));
+        assertTrue(missingContext.getMessage().contains("MISSING_PATIENT_SAFETY_CONTEXT"));
+        verifyNoInteractions(orderRepo, vitalsRepo, cdsEngine);
 
         // #11: 5-Rights eMAR rejects wrong drug barcode & expired nurse license, accepts valid 5-rights
         AdmissionEntity adm = new AdmissionEntity();
@@ -547,7 +543,10 @@ class AuditRemediationRegressionTest {
         wrongDrug.setScannedDrugBarcode("RX-WRONG-DRUG");
         wrongDrug.setDoseAdministered("500mg PO");
         wrongDrug.setAdministeredBy("NURSE-01");
-        assertThrows(SecurityException.class, () -> emr.administerMedicationFiveRights(wrongDrug));
+        SecurityException wrongDrugFailure = assertThrows(SecurityException.class,
+                () -> emr.administerMedicationFiveRights(wrongDrug));
+        assertTrue(wrongDrugFailure.getMessage().contains("Right Drug"));
+        verify(emarRepo, never()).save(any(EmarAdministrationEntity.class));
 
         EmarAdministrationEntity expiredNurse = new EmarAdministrationEntity();
         expiredNurse.setAdmissionId(adm.getId());
@@ -557,7 +556,11 @@ class AuditRemediationRegressionTest {
         expiredNurse.setScannedDrugBarcode("RX-AMOX-500");
         expiredNurse.setDoseAdministered("500mg PO");
         expiredNurse.setAdministeredBy("NURSE-EXPIRED");
-        assertThrows(SecurityException.class, () -> emr.administerMedicationFiveRights(expiredNurse));
+        SecurityException expiredFailure = assertThrows(SecurityException.class,
+                () -> emr.administerMedicationFiveRights(expiredNurse));
+        assertTrue(expiredFailure.getMessage().contains("credential/license"));
+        verify(credSpi).isPractitionerActive(facId, "NURSE-EXPIRED");
+        verify(emarRepo, never()).save(any(EmarAdministrationEntity.class));
 
         EmarAdministrationEntity validMar = new EmarAdministrationEntity();
         validMar.setAdmissionId(adm.getId());
@@ -567,7 +570,8 @@ class AuditRemediationRegressionTest {
         validMar.setScannedDrugBarcode("RX-AMOX-500");
         validMar.setDoseAdministered("500mg PO");
         validMar.setAdministeredBy("NURSE-01");
-        assertNotNull(emr.administerMedicationFiveRights(validMar));
+        assertSame(validMar, emr.administerMedicationFiveRights(validMar));
+        verify(emarRepo, times(1)).save(validMar);
 
         // #14: Full RCP NEWS2 Scale 1 bands
         VitalSignsEntity normal = new VitalSignsEntity();
