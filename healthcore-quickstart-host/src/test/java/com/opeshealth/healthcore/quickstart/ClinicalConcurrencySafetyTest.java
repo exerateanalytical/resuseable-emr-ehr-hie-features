@@ -174,6 +174,10 @@ class ClinicalConcurrencySafetyTest {
                     () -> intOps.enqueueOutbound(new EnqueueMessageRequest(partner.getId(), "IDEM-RACE-1",
                             "Bundle", "{\"changed\":true}", 3), "worker"));
             assertEquals(HttpStatus.CONFLICT, messageConflict.getStatusCode());
+            ResponseStatusException retryPolicyConflict = assertThrows(ResponseStatusException.class,
+                    () -> intOps.enqueueOutbound(new EnqueueMessageRequest(partner.getId(), "IDEM-RACE-1",
+                            "Bundle", "{}", 4), "worker"));
+            assertEquals(HttpStatus.CONFLICT, retryPolicyConflict.getStatusCode());
             // Deliberately return a foreign row from the repository double to exercise the service guard.
             when(msgRepo.findByFacilityIdAndDirectionAndIdempotencyKey(foreignFacility, "OUTBOUND", "IDEM-RACE-1"))
                     .thenReturn(Optional.of(first));
@@ -183,8 +187,10 @@ class ClinicalConcurrencySafetyTest {
             verify(msgRepo, times(1)).save(any(IntegrationMessageLedgerEntity.class));
             verify(integrationAudit, times(1)).recordEvent(facId.toString(), "synthetic-integration-operator", null,
                     "INTOPS_OUTBOUND_RECORDED", "IntegrationOps", "IDEM-RACE-1", null,
-                    "PENDING_COMMIT", null, "internal");
+                    "PENDING_COMMIT", "partner=HIE-1 type=Bundle", "internal");
+            verifyNoMoreInteractions(integrationAudit);
             assertEquals("{}", first.getPayloadBody());
+            assertEquals(3, first.getMaxAttempts());
             assertEquals(1, msgStore.size());
 
             // 2. Claim control-number idempotency
@@ -234,6 +240,10 @@ class ClinicalConcurrencySafetyTest {
                     () -> rev.submitPayerClaim(new SubmitClaimRequest("CLM-RACE-1", coding.getId(), null,
                             "CNPS", "X12_837P", 50001, "XAF"), "biller"));
             assertEquals(HttpStatus.CONFLICT, claimConflict.getStatusCode());
+            ResponseStatusException currencyConflict = assertThrows(ResponseStatusException.class,
+                    () -> rev.submitPayerClaim(new SubmitClaimRequest("CLM-RACE-1", coding.getId(), null,
+                            "CNPS", "X12_837P", 50000, "EUR"), "biller"));
+            assertEquals(HttpStatus.CONFLICT, currencyConflict.getStatusCode());
             when(claimRepo.findByFacilityIdAndClaimControlNumber(foreignFacility, "CLM-RACE-1"))
                     .thenReturn(Optional.of(c1));
             FacilityContext.setFacilityId(foreignFacility);
@@ -244,6 +254,8 @@ class ClinicalConcurrencySafetyTest {
             verify(claimsAudit, times(1)).recordEvent(facId.toString(), "synthetic-billing-operator", null,
                     "REV_CLAIM_SUBMITTED", "RevenueCodingClaims", "CLM-RACE-1",
                     coding.getPatientId(), "PENDING_COMMIT", null, "internal");
+            verifyNoMoreInteractions(claimsAudit);
+            assertEquals("XAF", c1.getCurrencyCode());
             assertEquals(50000L, c1.getBilledAmountMinor());
             assertEquals(1, claimStore.size());
         } finally {

@@ -98,6 +98,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -171,9 +172,11 @@ class AuditRemediationRegressionTest {
 
         HieInteropService service = new HieInteropService(patientRepo, subRepo, dicomRepo, dlqRepo, docRepo, jdbc);
 
-        // Missing FacilityContext must fail closed
+        // Missing FacilityContext must fail closed before even querying the repositories.
+        FacilityContext.clear();
         assertThrows(AccessDeniedException.class, service::exportPatientsNdjson);
         assertThrows(AccessDeniedException.class, () -> service.generateIpsSummaryBundle(UUID.randomUUID()));
+        verifyNoInteractions(patientRepo, docRepo, dicomRepo);
 
         UUID facilityA = UUID.randomUUID();
         UUID facilityB = UUID.randomUUID();
@@ -182,16 +185,37 @@ class AuditRemediationRegressionTest {
         patientA.setFamilyName("Ndi");
         patientA.setGivenName("Alice");
 
-        when(patientRepo.findByFacilityId(facilityA)).thenReturn(List.of(patientA));
+        PatientAggregateEntity patientB = new PatientAggregateEntity();
+        patientB.setFacilityId(facilityB);
+        patientB.setFamilyName("SYNTHETIC-FOREIGN");
+        patientB.setGivenName("Synthetic");
+        // Deliberately contaminate the scoped result to exercise the service-level export guard.
+        when(patientRepo.findByFacilityId(facilityA)).thenReturn(List.of(patientA, patientB));
         when(patientRepo.findByIdAndFacilityId(patientA.getId(), facilityB)).thenReturn(Optional.empty());
 
         FacilityContext.setFacilityId(facilityA);
         String ndjson = service.exportPatientsNdjson();
         assertTrue(ndjson.contains("Ndi"));
+        assertFalse(ndjson.contains("SYNTHETIC-FOREIGN"));
+        assertEquals(1L, ndjson.lines().count());
         verify(patientRepo, never()).findAll();
 
         FacilityContext.setFacilityId(facilityB);
+        // A scoped lookup miss is mapped to HTTP 404 by HealthCoreApiExceptionAdvice;
+        // it must not disclose whether the requested ID exists in another facility.
+        NoSuchElementException missing = assertThrows(NoSuchElementException.class,
+                () -> service.generateIpsSummaryBundle(patientA.getId()));
+        assertEquals(HttpStatus.NOT_FOUND,
+                new com.opeshealth.healthcore.quickstart.web.HealthCoreApiExceptionAdvice()
+                        .handleNotFound(missing, null).getStatusCode());
+        verify(patientRepo).findByIdAndFacilityId(patientA.getId(), facilityB);
+        verifyNoInteractions(docRepo, dicomRepo);
+
+        // A repository returning a foreign row despite the scope predicate is a security violation.
+        when(patientRepo.findByIdAndFacilityId(patientA.getId(), facilityB)).thenReturn(Optional.of(patientA));
         assertThrows(AccessDeniedException.class, () -> service.generateIpsSummaryBundle(patientA.getId()));
+        verifyNoInteractions(docRepo, dicomRepo);
+        verify(patientRepo, never()).findAll();
     }
 
     // -------------------------------------------------------------------------
