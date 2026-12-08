@@ -18,6 +18,14 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
+
+import java.time.LocalDate;
 
 import java.math.BigDecimal;
 import java.util.List;
@@ -260,6 +268,138 @@ class EmrClinicalSafetyTest {
         critical.setTempCelsius(new BigDecimal("39.5")); // +2
         // +2 supplemental O2 + 3 confusion = 19
         assertEquals(19, service.computeNews2(critical, true, "C"));
+    }
+
+    @Test
+    void dischargeRejectsMissingScopeAndSigningPermissionBeforeRepositoryAccess() {
+        var previous = SecurityContextHolder.getContext();
+        try {
+            SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+            UUID admissionId = UUID.randomUUID();
+            assertThrows(AccessDeniedException.class,
+                    () -> service.dischargePatient(admissionId, "HOME", "Synthetic", null));
+            SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                    "synthetic-reader", null, List.of(new SimpleGrantedAuthority("PERM_patient:read"))));
+            assertThrows(AccessDeniedException.class,
+                    () -> service.dischargePatient(admissionId, "HOME", "Synthetic", null));
+            authenticateDischargeClinician();
+            FacilityContext.clear();
+            assertThrows(AccessDeniedException.class,
+                    () -> service.dischargePatient(admissionId, "HOME", "Synthetic", null));
+            verifyNoInteractions(admissionRepo, bedRepo, carePlanRepo, outboxRepo);
+        } finally {
+            FacilityContext.setFacilityId(facilityId);
+            SecurityContextHolder.setContext(previous);
+        }
+    }
+
+    @Test
+    void dischargeRejectsScopedMissAndForeignAdmissionWithoutSideEffects() {
+        var previous = SecurityContextHolder.getContext();
+        try {
+            SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+            authenticateDischargeClinician();
+            WardBedEntity bed = new WardBedEntity();
+            AdmissionEntity admission = syntheticAdmission(bed);
+            when(admissionRepo.findByIdAndFacilityId(admission.getId(), facilityId))
+                    .thenReturn(Optional.empty());
+            ResponseStatusException missing = assertThrows(ResponseStatusException.class,
+                    () -> service.dischargePatient(admission.getId(), "HOME", "Synthetic", null));
+            assertEquals(HttpStatus.NOT_FOUND, missing.getStatusCode());
+
+            admission.setFacilityId(UUID.randomUUID());
+            when(admissionRepo.findByIdAndFacilityId(admission.getId(), facilityId))
+                    .thenReturn(Optional.of(admission));
+            assertThrows(AccessDeniedException.class,
+                    () -> service.dischargePatient(admission.getId(), "HOME", "Synthetic", null));
+            assertNull(admission.getDischargedAt());
+            verify(admissionRepo, never()).findById(any());
+            verify(admissionRepo, never()).save(any());
+            verifyNoInteractions(bedRepo, carePlanRepo, outboxRepo);
+        } finally {
+            SecurityContextHolder.setContext(previous);
+        }
+    }
+
+    @Test
+    void dischargeRejectsForeignBedAndReassignedBedBeforeAnyMutation() {
+        var previous = SecurityContextHolder.getContext();
+        try {
+            SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+            authenticateDischargeClinician();
+            WardBedEntity bed = new WardBedEntity();
+            AdmissionEntity admission = syntheticAdmission(bed);
+            bed.setFacilityId(UUID.randomUUID());
+            when(admissionRepo.findByIdAndFacilityId(admission.getId(), facilityId))
+                    .thenReturn(Optional.of(admission));
+            when(bedRepo.findByIdAndFacilityId(bed.getId(), facilityId)).thenReturn(Optional.of(bed));
+            assertThrows(AccessDeniedException.class,
+                    () -> service.dischargePatient(admission.getId(), "HOME", "Synthetic", null));
+            bed.setFacilityId(facilityId);
+            UUID otherAdmission = UUID.randomUUID();
+            bed.setActiveAdmissionId(otherAdmission);
+            assertThrows(IllegalStateException.class,
+                    () -> service.dischargePatient(admission.getId(), "HOME", "Synthetic", null));
+            assertNull(admission.getDischargedAt());
+            assertTrue(bed.isOccupied());
+            assertEquals(otherAdmission, bed.getActiveAdmissionId());
+            verify(admissionRepo, never()).save(any());
+            verify(bedRepo, never()).save(any());
+            verifyNoInteractions(carePlanRepo, outboxRepo);
+        } finally {
+            SecurityContextHolder.setContext(previous);
+        }
+    }
+
+    @Test
+    void dischargeReleasesOnlyOwnedBedAndRejectsSequentialReplay() {
+        var previous = SecurityContextHolder.getContext();
+        try {
+            SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+            authenticateDischargeClinician();
+            WardBedEntity bed = new WardBedEntity();
+            AdmissionEntity admission = syntheticAdmission(bed);
+            when(admissionRepo.findByIdAndFacilityId(admission.getId(), facilityId))
+                    .thenReturn(Optional.of(admission));
+            when(bedRepo.findByIdAndFacilityId(bed.getId(), facilityId)).thenReturn(Optional.of(bed));
+            LocalDate followUp = LocalDate.of(2027, 1, 1);
+            assertSame(admission, service.dischargePatient(admission.getId(), "HOME", "Synthetic", followUp));
+            var dischargedAt = admission.getDischargedAt();
+            assertNotNull(dischargedAt);
+            assertFalse(bed.isOccupied());
+            assertNull(bed.getActiveAdmissionId());
+            assertThrows(IllegalStateException.class,
+                    () -> service.dischargePatient(admission.getId(), "CHANGED", "Retry", followUp));
+            assertEquals(dischargedAt, admission.getDischargedAt());
+            assertEquals("HOME", admission.getDischargeDisposition());
+            verify(admissionRepo).save(admission);
+            verify(bedRepo).save(bed);
+            verify(carePlanRepo).save(argThat(plan -> facilityId.equals(plan.getFacilityId())
+                    && admission.getPatientId().equals(plan.getPatientId())
+                    && followUp.equals(plan.getNextFollowupDate())));
+            verify(outboxRepo).save(argThat(event -> "PatientDischargedEvent".equals(event.getEventType())
+                    && admission.getId().equals(event.getAggregateId())));
+        } finally {
+            SecurityContextHolder.setContext(previous);
+        }
+    }
+
+    private void authenticateDischargeClinician() {
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                "synthetic-discharge-clinician", null,
+                List.of(new SimpleGrantedAuthority("PERM_encounter:sign"))));
+    }
+
+    private AdmissionEntity syntheticAdmission(WardBedEntity bed) {
+        AdmissionEntity admission = new AdmissionEntity();
+        admission.setFacilityId(facilityId);
+        admission.setPatientId(UUID.randomUUID());
+        admission.setEncounterId(UUID.randomUUID());
+        admission.setWardBedId(bed.getId());
+        bed.setFacilityId(facilityId);
+        bed.setOccupied(true);
+        bed.setActiveAdmissionId(admission.getId());
+        return admission;
     }
 
     private ClinicalOrderEntity buildMedicationOrder(String code, String dosage, String orderedBy) {

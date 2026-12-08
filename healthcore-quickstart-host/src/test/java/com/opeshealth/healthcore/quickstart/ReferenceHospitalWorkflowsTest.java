@@ -346,7 +346,11 @@ class ReferenceHospitalWorkflowsTest {
         verify(news2Repo, times(1)).save(any(News2ObservationEntity.class));
         verify(dischRepo, times(2)).save(any(DischargeReadinessEntity.class));
 
+        when(admRepo.findByIdAndFacilityId(admission.getId(), facilityId)).thenReturn(Optional.of(admission));
+        when(bedRepo.findByIdAndFacilityId(bed.getId(), facilityId)).thenReturn(Optional.of(bed));
         emr.dischargePatient(admission.getId(), "HOME_IMPROVED", "Completed IV antibiotics", LocalDate.now().plusDays(7));
+        verify(admRepo).findByIdAndFacilityId(admission.getId(), facilityId);
+        verify(bedRepo).findByIdAndFacilityId(bed.getId(), facilityId);
         assertFalse(bed.isOccupied());
     }
 
