@@ -453,31 +453,54 @@ class HealthCoreDomainSafetyTest {
     @Test
     void mpiFuzzySearchSupportsPortableFallbackWhenNoPgJdbcPresent() {
         UUID facId = UUID.randomUUID();
-        PatientAggregateEntity matching = new PatientAggregateEntity();
-        matching.setFacilityId(facId);
-        matching.setMrn("DLA-4001");
-        matching.setFamilyName("Nshome");
-        matching.setGivenName("Jude");
-        matching.setBirthDate(LocalDate.of(1990, 5, 14));
-        matching.setGender("MALE");
+        UUID foreignFacility = UUID.randomUUID();
+        PatientAggregateEntity matching = syntheticFuzzyPatient(facId, "SYN-4001", "SyntheticAlpha");
+        PatientAggregateEntity other = syntheticFuzzyPatient(facId, "SYN-4002", "SyntheticBeta");
+        PatientAggregateEntity foreign = syntheticFuzzyPatient(foreignFacility, "SYN-4003", "SyntheticAlpha");
+        PatientAggregateEntity inactive = syntheticFuzzyPatient(facId, "SYN-4004", "SyntheticAlpha");
+        inactive.setActive(false);
+        PatientAggregateEntity merged = syntheticFuzzyPatient(facId, "SYN-4005", "SyntheticAlpha");
+        merged.setGoldenRecord(false);
 
-        PatientAggregateEntity other = new PatientAggregateEntity();
-        other.setFacilityId(facId);
-        other.setMrn("DLA-4002");
-        other.setFamilyName("Mbarga");
-        other.setGivenName("Claire");
-        other.setBirthDate(LocalDate.of(1992, 3, 10));
-        other.setGender("FEMALE");
-
+        // Intentionally include inconsistent rows to exercise the service's defensive
+        // scope, active and golden-record filters, not just the repository predicate.
+        List<PatientAggregateEntity> candidates = List.of(foreign, inactive, merged, matching, other);
+        var scopedCalls = new java.util.concurrent.atomic.AtomicInteger();
         MpiCommandService.PatientRepository patientRepo = (MpiCommandService.PatientRepository) Proxy.newProxyInstance(
                 MpiCommandService.PatientRepository.class.getClassLoader(),
                 new Class<?>[]{MpiCommandService.PatientRepository.class},
-                (p, m, a) -> "findAll".equals(m.getName()) ? List.of(matching, other) : Optional.empty());
+                (p, m, a) -> {
+                    assertEquals("findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc", m.getName(),
+                            "Portable search must not use an unscoped repository operation");
+                    assertEquals(facId, a[0]);
+                    scopedCalls.incrementAndGet();
+                    return candidates;
+                });
 
         MpiCommandService mpi = new MpiCommandService(patientRepo, null, null, null, null, null, null, null);
-        List<PatientAggregateEntity> found = mpi.findByFacilityAndFuzzyName(facId, "nshom", 10);
-        assertEquals(1, found.size());
-        assertEquals("DLA-4001", found.getFirst().getMrn());
+        List<PatientAggregateEntity> found = mpi.findByFacilityAndFuzzyName(facId, " syntheticalp ", 10);
+        assertEquals(List.of(matching), found);
+        assertEquals("SYN-4001", found.getFirst().getMrn());
+        assertEquals(List.of(matching, other), mpi.findByFacilityAndFuzzyName(facId, "syn-400", 10));
+        assertEquals(List.of(matching), mpi.findByFacilityAndFuzzyName(facId, "syn-400", 1));
+        assertTrue(mpi.findByFacilityAndFuzzyName(facId, "no-match", 10).isEmpty());
+        assertEquals(4, scopedCalls.get());
+        assertTrue(mpi.findByFacilityAndFuzzyName(facId, "   ", 10).isEmpty());
+        assertTrue(mpi.findByFacilityAndFuzzyName(facId, null, 10).isEmpty());
+        assertEquals(4, scopedCalls.get(), "Blank queries must not access patient data");
+    }
+
+    private static PatientAggregateEntity syntheticFuzzyPatient(UUID facilityId, String mrn, String familyName) {
+        PatientAggregateEntity patient = new PatientAggregateEntity();
+        patient.setFacilityId(facilityId);
+        patient.setMrn(mrn);
+        patient.setFamilyName(familyName);
+        patient.setGivenName("SyntheticGiven");
+        patient.setBirthDate(LocalDate.of(2000, 1, 1));
+        patient.setGender("UNKNOWN");
+        patient.setActive(true);
+        patient.setGoldenRecord(true);
+        return patient;
     }
 
     @Test
