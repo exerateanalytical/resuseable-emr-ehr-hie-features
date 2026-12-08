@@ -40,6 +40,7 @@ public class MpiCommandService {
         List<PatientAggregateEntity> findByFacilityId(UUID facilityId);
         Optional<PatientAggregateEntity> findByFacilityIdAndMrn(UUID facilityId, String mrn);
         List<PatientAggregateEntity> findByIdIn(Collection<UUID> ids);
+        List<PatientAggregateEntity> findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(UUID facilityId, Collection<UUID> ids);
         List<PatientAggregateEntity> findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(UUID facilityId);
         Optional<PatientAggregateEntity> findByFacilityIdAndEmailIgnoreCase(UUID facilityId, String email);
         List<PatientAggregateEntity> findByFacilityIdAndPrimaryPhone(UUID facilityId, String primaryPhone);
@@ -276,6 +277,7 @@ public class MpiCommandService {
      */
     @Transactional(readOnly = true)
     public List<PatientAggregateEntity> findByFacilityAndFuzzyName(UUID facilityId, String query, int limit) {
+        Objects.requireNonNull(facilityId, "facilityId is required");
         if (query == null || query.isBlank()) {
             return List.of();
         }
@@ -305,10 +307,13 @@ public class MpiCommandService {
                     return List.of();
                 }
                 Map<UUID, PatientAggregateEntity> byId = new HashMap<>();
-                for (PatientAggregateEntity p : patientRepo.findByIdIn(orderedIds)) {
-                    byId.put(p.getId(), p);
+                // Recheck scope and eligibility during hydration: state may change after SQL selection.
+                for (PatientAggregateEntity p : patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(facilityId, orderedIds)) {
+                    if (p != null && Objects.equals(p.getFacilityId(), facilityId) && p.isActive() && p.isGoldenRecord()) {
+                        byId.put(p.getId(), p);
+                    }
                 }
-                return orderedIds.stream().map(byId::get).filter(Objects::nonNull).toList();
+                return orderedIds.stream().map(byId::get).filter(Objects::nonNull).distinct().limit(safeLimit).toList();
             } catch (Exception ignored) {
                 // Fall back cleanly if pg_trgm extension is not enabled in the current database
             }
