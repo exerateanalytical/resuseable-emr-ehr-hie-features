@@ -3294,11 +3294,66 @@ class HealthCoreDomainSafetyTest {
     @Test
     @SuppressWarnings("unchecked")
     void fhirBulkDataExportEndpointExportsPractitionerCohortWithAopAuditAndRateLimiting() throws Exception {
-        var patCtx = buildInMemoryPatientTestContext();
-        PatientService patientService = patCtx.patientService();
-        PractitionerService practitionerService = buildInMemoryPractitionerService();
-        EncounterService encounterService = buildInMemoryEncounterService();
-        ObservationService observationService = buildInMemoryObservationService();
+        // Real services backed by isolated, scope-aware in-memory repositories.
+        // Unexpected repository operations fail instead of silently returning all rows.
+        Map<UUID, PatientAggregateEntity> patients = new LinkedHashMap<>();
+        PatientRepository patRepo = (PatientRepository) Proxy.newProxyInstance(
+                PatientRepository.class.getClassLoader(), new Class<?>[]{PatientRepository.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "save" -> {
+                        PatientAggregateEntity e = (PatientAggregateEntity) a[0];
+                        patients.put(e.getId(), e);
+                        yield e;
+                    }
+                    case "findById" -> Optional.ofNullable(patients.get((UUID) a[0]));
+                    case "findByFacilityIdAndMrn" -> patients.values().stream()
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && Objects.equals(e.getMrn(), a[1]))
+                            .findFirst();
+                    case "findAll" -> new ArrayList<>(patients.values());
+                    default -> throw new UnsupportedOperationException(m.getName());
+                });
+        Map<UUID, PractitionerEntity> practitioners = new LinkedHashMap<>();
+        PractitionerRepository pracRepo = (PractitionerRepository) Proxy.newProxyInstance(
+                PractitionerRepository.class.getClassLoader(), new Class<?>[]{PractitionerRepository.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "save" -> {
+                        PractitionerEntity e = (PractitionerEntity) a[0];
+                        practitioners.put(e.getId(), e);
+                        yield e;
+                    }
+                    case "findById" -> Optional.ofNullable(practitioners.get((UUID) a[0]));
+                    default -> throw new UnsupportedOperationException(m.getName());
+                });
+        Map<UUID, EncounterEntity> encounters = new LinkedHashMap<>();
+        EncounterRepository encRepo = (EncounterRepository) Proxy.newProxyInstance(
+                EncounterRepository.class.getClassLoader(), new Class<?>[]{EncounterRepository.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "save" -> {
+                        EncounterEntity e = (EncounterEntity) a[0];
+                        encounters.put(e.getId(), e);
+                        yield e;
+                    }
+                    case "findByFacilityIdOrderByStartedAtDesc" -> encounters.values().stream()
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[0])).toList();
+                    default -> throw new UnsupportedOperationException(m.getName());
+                });
+        Map<UUID, ObservationEntity> observations = new LinkedHashMap<>();
+        ObservationRepository obsRepo = (ObservationRepository) Proxy.newProxyInstance(
+                ObservationRepository.class.getClassLoader(), new Class<?>[]{ObservationRepository.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "save" -> {
+                        ObservationEntity e = (ObservationEntity) a[0];
+                        observations.put(e.getId(), e);
+                        yield e;
+                    }
+                    case "findByFacilityIdOrderByEffectiveAtDesc" -> observations.values().stream()
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[0])).toList();
+                    default -> throw new UnsupportedOperationException(m.getName());
+                });
+        PatientService patientService = new PatientService(patRepo);
+        PractitionerService practitionerService = new PractitionerService(pracRepo);
+        EncounterService encounterService = new EncounterService(encRepo);
+        ObservationService observationService = new ObservationService(obsRepo);
 
         FhirBulkDataExportService bulkExportService = new FhirBulkDataExportService(
                 patientService, practitionerService, encounterService, observationService);
@@ -3313,6 +3368,9 @@ class HealthCoreDomainSafetyTest {
         FhirBulkDataExportController controller = proxyFactory.getProxy();
 
         UUID facilityId = UUID.randomUUID();
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        var priorAuthentication = SecurityContextHolder.getContext().getAuthentication();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken("dr.nshome", "N/A",
                         List.of(new SimpleGrantedAuthority("ROLE_CLINICIAN"), new SimpleGrantedAuthority("PERM_patient:read"))));
@@ -3340,10 +3398,10 @@ class HealthCoreDomainSafetyTest {
             EncounterEntity enc1 = new EncounterEntity();
             enc1.setFacilityId(facilityId);
             enc1.setPatientId(pat1Id);
-            enc1.setPractitionerId(savedPract.getId());
-            enc1.setEncounterType("AMB");
+            enc1.setAttendingId(savedPract.getId().toString());
+            enc1.setEncounterClass("AMB");
             enc1.setStatus("FINISHED");
-            enc1.setChiefComplaint("Malaria follow-up");
+            // EncounterEntity has no chief-complaint field; cohort attribution uses attendingId.
             EncounterEntity savedEnc1 = encounterService.createEncounter(enc1);
 
             ObservationEntity obs1 = new ObservationEntity();
@@ -3393,6 +3451,19 @@ class HealthCoreDomainSafetyTest {
             assertEquals(200, patientNdjsonResp.getStatusCode().value());
             assertTrue(patientNdjsonResp.getBody().contains("\"family\":\"Ekambi\""));
             assertFalse(patientNdjsonResp.getBody().contains("Unattributed"));
+            assertFalse(patientNdjsonResp.getBody().contains(pat2Id.toString()));
+
+            // A valid job identifier alone must never authorize a foreign facility.
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+            try {
+                assertThrows(NoSuchElementException.class,
+                        () -> bulkExportService.downloadNdjsonFile(jobId, "Patient"));
+                assertThrows(NoSuchElementException.class,
+                        () -> bulkExportService.deleteExportJob(jobId));
+            } finally {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            }
+            assertEquals(4, bulkExportService.getExportJobManifest(jobId, null).totalExportedResources());
 
             ResponseEntity<String> bundleResp = controller.downloadExportAsBundle(jobId, httpResp);
             assertEquals(200, bundleResp.getStatusCode().value());
@@ -3434,7 +3505,12 @@ class HealthCoreDomainSafetyTest {
             assertEquals(429, exportResp2.getStatus());
             assertTrue(exportResp2.getContentAsString().contains("RATE_LIMIT_EXCEEDED"));
         } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            priorFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
             SecurityContextHolder.clearContext();
+            if (priorAuthentication != null) {
+                SecurityContextHolder.getContext().setAuthentication(priorAuthentication);
+            }
         }
     }
 
