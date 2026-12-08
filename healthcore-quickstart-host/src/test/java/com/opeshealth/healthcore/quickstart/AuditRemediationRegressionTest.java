@@ -673,7 +673,7 @@ class AuditRemediationRegressionTest {
         UhcBillingService billing = new UhcBillingService(
                 accountRepo, ledgerRepo, cbhiRepo, mock(UhcBillingService.InsuranceClaimRepository.class),
                 txRepo, mock(UhcBillingService.UhcVoucherRepository.class),
-                mock(OutboxRelayService.OutboxRepository.class), List.of());
+                mock(OutboxRelayService.OutboxRepository.class), List.of(new UhcBillingService.MtnMomoAdapter()));
 
         // #18: Empty secrets must fail closed
         assertThrows(IllegalStateException.class, billing::requireConfiguredMobileMoneyWebhookSecret);
@@ -706,11 +706,15 @@ class AuditRemediationRegressionTest {
         PaymentTransactionEntity replay = billing.settleMobileMoneyWebhook("MTN_MOMO", acct.getId(), "TX-99", 5_000L, "XAF", payload, sig, "unit-test-momo-secret");
         assertEquals(first.getId(), replay.getId());
         assertEquals(10_000L, acct.getBalanceMinor());
+        assertEquals(1, savedTxs.size());
+        assertEquals(4, savedLedger.size());
 
         // Reversal offsets the original charge batch
         List<LedgerEntryEntity> reversalEntries = billing.reverseJournalBatch(charge.getJournalBatchId(), "Duplicate bill");
         assertEquals(2, reversalEntries.size());
         assertEquals(-5_000L, acct.getBalanceMinor());
+        assertEquals(6, savedLedger.size());
+        assertTrue(reversalEntries.stream().allMatch(e -> e.getReversesEntryId() != null));
     }
 
     // -------------------------------------------------------------------------

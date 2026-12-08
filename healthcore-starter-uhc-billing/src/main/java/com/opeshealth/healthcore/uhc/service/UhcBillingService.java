@@ -482,13 +482,22 @@ public class UhcBillingService {
             throw new SecurityException("Invalid Mobile Money webhook signature for provider " + providerCode);
         }
 
-        // Idempotency guard: duplicate webhook callbacks return existing settled transaction without double-crediting
-        Optional<PaymentTransactionEntity> existingTx = txRepo.findByProviderCodeAndExternalTxRef(normProvider, externalRef.trim());
-        if (existingTx.isPresent()) {
-            return existingTx.get();
-        }
-
         String normCurrency = currency != null ? currency.trim().toUpperCase(Locale.ROOT) : "";
+        String normalizedRef = externalRef.trim();
+        // A duplicate provider reference is a retry only when its settlement identity matches.
+        // Reject a conflict before returning another account's transaction or changing the ledger.
+        Optional<PaymentTransactionEntity> existingTx = txRepo.findByProviderCodeAndExternalTxRef(normProvider, normalizedRef);
+        if (existingTx.isPresent()) {
+            PaymentTransactionEntity previous = existingTx.get();
+            if (!Objects.equals(previous.getAccountId(), accountId)
+                    || !normProvider.equals(previous.getProviderCode())
+                    || !normalizedRef.equals(previous.getExternalTxRef())
+                    || previous.getAmountMinor() != amountMinor
+                    || !normCurrency.equalsIgnoreCase(previous.getCurrency())) {
+                throw new IllegalStateException("Conflicting Mobile Money settlement reference");
+            }
+            return previous;
+        }
         PatientAccountEntity acct = accountRepo.findById(accountId)
                 .orElseThrow(() -> new NoSuchElementException("PatientAccount not found: " + accountId));
         if (!normCurrency.equalsIgnoreCase(acct.getCurrency())) {
