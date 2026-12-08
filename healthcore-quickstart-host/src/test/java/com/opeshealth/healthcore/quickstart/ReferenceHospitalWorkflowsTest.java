@@ -40,6 +40,8 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.math.BigDecimal;
@@ -250,14 +252,53 @@ class ReferenceHospitalWorkflowsTest {
         when(dischRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
         EmergencyNursingService nursing = new EmergencyNursingService(edRepo, assignRepo, news2Repo, dischRepo, auditService);
-        NursingAssignmentEntity assignment = nursing.assignNurseToPatient(
-                new NurseAssignmentRequest("WARD-A", "A-04", patientId, "rn-ward-1", "DAY", 6));
-        assertEquals("WARD-A", assignment.getWardCode());
+        NurseAssignmentRequest assignmentRequest = new NurseAssignmentRequest(
+                "WARD-A", "A-04", patientId, "rn-ward-1", "DAY", 6);
+        News2RecordingRequest observationRequest = new News2RecordingRequest(
+                patientId, encounterId, 26, 90, true, 88, 128, 39.2, "A", "rn-ward-1");
+        DischargeReadinessRequest readinessRequest = new DischargeReadinessRequest(
+                patientId, encounterId, true, true, true, true, true, "dr.ngono");
 
-        News2ObservationEntity obs = nursing.recordNews2Observation(
-                new News2RecordingRequest(patientId, encounterId, 26, 90, true, 88, 128, 39.2, "A", "rn-ward-1"));
+        // A payload's nurse/clinician identifier is not authentication.
+        assertThrows(AccessDeniedException.class, () -> nursing.assignNurseToPatient(assignmentRequest));
+        assertThrows(AccessDeniedException.class, () -> nursing.recordNews2Observation(observationRequest));
+        assertThrows(AccessDeniedException.class, () -> nursing.updateDischargeReadiness(readinessRequest));
+        verifyNoInteractions(assignRepo, news2Repo, dischRepo, auditService);
+
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                "synthetic-charge-nurse", null, List.of(new SimpleGrantedAuthority("PERM_facility:manage"),
+                new SimpleGrantedAuthority("PERM_patient:write"))));
+        FacilityContext.clear();
+        try {
+            assertThrows(AccessDeniedException.class, () -> nursing.assignNurseToPatient(assignmentRequest));
+            assertThrows(AccessDeniedException.class, () -> nursing.recordNews2Observation(observationRequest));
+            assertThrows(AccessDeniedException.class, () -> nursing.updateDischargeReadiness(readinessRequest));
+            verifyNoInteractions(assignRepo, news2Repo, dischRepo, auditService);
+        } finally {
+            FacilityContext.setFacilityId(facilityId);
+        }
+        NursingAssignmentEntity assignment = nursing.assignNurseToPatient(assignmentRequest);
+        assertEquals("WARD-A", assignment.getWardCode());
+        assertEquals(facilityId, assignment.getFacilityId());
+        assertEquals(patientId, assignment.getPatientId());
+        assertEquals("rn-ward-1", assignment.getNurseId());
+        verify(assignRepo).countByFacilityIdAndNurseIdAndActiveFlagTrue(facilityId, "rn-ward-1");
+        verify(auditService).recordEvent(facilityId.toString(), "synthetic-charge-nurse", null,
+                "NURSING_ASSIGNMENT_CREATED", "EmergencyNursing", assignment.getId().toString(), patientId,
+                "PENDING_COMMIT", "ward=WARD-A bed=A-04", "internal");
+
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                "synthetic-bedside-nurse", null, List.of(new SimpleGrantedAuthority("PERM_patient:write"))));
+        News2ObservationEntity obs = nursing.recordNews2Observation(observationRequest);
         assertTrue(obs.isEscalationRequired());
         assertTrue(obs.getTotalScore() >= 7);
+        assertEquals("HIGH", obs.getRiskBand());
+        assertEquals(facilityId, obs.getFacilityId());
+        assertEquals(patientId, obs.getPatientId());
+        assertEquals(encounterId, obs.getEncounterId());
+        verify(auditService).recordEvent(facilityId.toString(), "synthetic-bedside-nurse", null,
+                "NEWS2_ESCALATION_TRIGGERED", "EmergencyNursing", obs.getId().toString(), patientId,
+                "PENDING_COMMIT", "score=" + obs.getTotalScore() + " riskBand=HIGH", "internal");
 
         // 3. 5-Rights Barcode eMAR Administration
         ClinicalOrderEntity medOrder = new ClinicalOrderEntity();
@@ -282,9 +323,28 @@ class ReferenceHospitalWorkflowsTest {
         assertNotNull(emr.administerMedicationFiveRights(mar));
 
         // 4. 5-Gate Discharge Readiness Checklist + Discharge Bed Release
-        DischargeReadinessEntity ready = nursing.updateDischargeReadiness(
-                new DischargeReadinessRequest(patientId, encounterId, true, true, true, true, true, "dr.ngono"));
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                "synthetic-discharge-clinician", null, List.of(new SimpleGrantedAuthority("PERM_encounter:sign"))));
+        DischargeReadinessEntity incomplete = nursing.updateDischargeReadiness(
+                new DischargeReadinessRequest(patientId, encounterId, true, true, true, false, true, "dr.ngono"));
+        assertFalse(incomplete.isReadyForDischarge());
+        assertTrue(bed.isOccupied());
+        when(dischRepo.findByFacilityIdAndEncounterId(facilityId, encounterId)).thenReturn(Optional.of(incomplete));
+        DischargeReadinessEntity ready = nursing.updateDischargeReadiness(readinessRequest);
+        assertSame(incomplete, ready);
         assertTrue(ready.isReadyForDischarge());
+        assertEquals(facilityId, ready.getFacilityId());
+        assertEquals(patientId, ready.getPatientId());
+        assertEquals(encounterId, ready.getEncounterId());
+        verify(auditService).recordEvent(facilityId.toString(), "synthetic-discharge-clinician", null,
+                "DISCHARGE_READINESS_UPDATED", "EmergencyNursing", encounterId.toString(), patientId,
+                "PENDING_COMMIT", "ready=false", "internal");
+        verify(auditService).recordEvent(facilityId.toString(), "synthetic-discharge-clinician", null,
+                "DISCHARGE_READINESS_UPDATED", "EmergencyNursing", encounterId.toString(), patientId,
+                "PENDING_COMMIT", "ready=true", "internal");
+        verify(assignRepo, times(1)).save(any(NursingAssignmentEntity.class));
+        verify(news2Repo, times(1)).save(any(News2ObservationEntity.class));
+        verify(dischRepo, times(2)).save(any(DischargeReadinessEntity.class));
 
         emr.dischargePatient(admission.getId(), "HOME_IMPROVED", "Completed IV antibiotics", LocalDate.now().plusDays(7));
         assertFalse(bed.isOccupied());
