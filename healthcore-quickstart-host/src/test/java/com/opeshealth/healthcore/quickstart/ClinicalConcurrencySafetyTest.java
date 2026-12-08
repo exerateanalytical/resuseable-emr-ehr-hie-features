@@ -14,6 +14,9 @@ import com.opeshealth.healthcore.scheduling.service.SchedulingService.*;
 import com.opeshealth.healthcore.security.audit.ClinicalAuditService;
 import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -27,14 +30,14 @@ import static org.mockito.Mockito.*;
 
 /**
  * Concurrency & idempotency regression suite verifying race-condition safety across:
- * 1. Appointment slot double-booking prevention under concurrent requests.
+ * 1. Appointment capacity enforcement under externally serialized requests (not a database race proof).
  * 2. Outbox message idempotency under simultaneous duplicate submissions.
  * 3. Payer claim control-number idempotency under concurrent billing retries.
  */
 class ClinicalConcurrencySafetyTest {
 
     @Test
-    void preventsDoubleBookingUnderConcurrentSlotContention() throws Exception {
+    void enforcesCapacityUnderSerializedSlotContention() throws Exception {
         UUID facId = UUID.randomUUID();
         ResourceCalendarRepository calRepo = mock(ResourceCalendarRepository.class);
         ScheduledAppointmentRepository apptRepo = mock(ScheduledAppointmentRepository.class);
@@ -42,10 +45,15 @@ class ClinicalConcurrencySafetyTest {
 
         ResourceCalendarEntity cal = new ResourceCalendarEntity();
         cal.setFacilityId(facId);
+        cal.setDepartmentCode("SYNTHETIC");
+        cal.setResourceRef("synthetic-practitioner");
+        cal.setDisplayName("Synthetic calendar");
         cal.setMaxConcurrentBookings(1);
         cal.setActive(true);
         when(calRepo.findByIdAndFacilityId(cal.getId(), facId)).thenReturn(Optional.of(cal));
-        when(apptRepo.findOverlappingActive(eq(facId), eq(cal.getId()), any(), any()))
+        when(apptRepo.findOverlappingBookings(eq(facId), eq(cal.getId()),
+                eq(Set.of(AppointmentStatus.BOOKED, AppointmentStatus.CHECKED_IN, AppointmentStatus.IN_PROGRESS)),
+                any(Instant.class), any(Instant.class)))
                 .thenAnswer(i -> List.copyOf(booked));
         when(apptRepo.save(any())).thenAnswer(i -> {
             ScheduledAppointmentEntity e = i.getArgument(0);
@@ -72,7 +80,8 @@ class ClinicalConcurrencySafetyTest {
                         scheduling.bookAppointment(facId, new BookAppointmentRequest(
                                 cal.getId(), null, UUID.randomUUID(), "CONSULT", start, end, "Contended slot"), "clerk");
                         successes.incrementAndGet();
-                    } catch (IllegalStateException ex) {
+                    } catch (ResponseStatusException ex) {
+                        assertEquals(HttpStatus.CONFLICT, ex.getStatusCode());
                         conflicts.incrementAndGet();
                     }
                 }
@@ -86,6 +95,29 @@ class ClinicalConcurrencySafetyTest {
 
         assertEquals(1, successes.get());
         assertEquals(3, conflicts.get());
+        assertEquals(1, booked.size());
+        verify(apptRepo, times(4)).findOverlappingBookings(eq(facId), eq(cal.getId()),
+                eq(Set.of(AppointmentStatus.BOOKED, AppointmentStatus.CHECKED_IN, AppointmentStatus.IN_PROGRESS)),
+                eq(start), eq(end));
+        verify(apptRepo, times(1)).save(any(ScheduledAppointmentEntity.class));
+    }
+
+    @Test
+    void rejectsForeignCalendarBeforeCapacityQueryOrSave() {
+        UUID facility = UUID.randomUUID();
+        ResourceCalendarRepository calendars = mock(ResourceCalendarRepository.class);
+        ScheduledAppointmentRepository appointments = mock(ScheduledAppointmentRepository.class);
+        ResourceCalendarEntity foreign = new ResourceCalendarEntity();
+        foreign.setFacilityId(UUID.randomUUID());
+        foreign.setActive(true);
+        when(calendars.findByIdAndFacilityId(foreign.getId(), facility)).thenReturn(Optional.of(foreign));
+        SchedulingService scheduling = new SchedulingService(calendars, mock(AppointmentTypeRepository.class),
+                appointments, mock(WaitlistRepository.class), mock(ClinicalAuditService.class));
+        Instant start = Instant.parse("2030-01-01T09:00:00Z");
+        assertThrows(AccessDeniedException.class, () -> scheduling.bookAppointment(facility,
+                new BookAppointmentRequest(foreign.getId(), null, UUID.randomUUID(), "CONSULT",
+                        start, start.plusSeconds(1200), "Synthetic"), "synthetic-clerk"));
+        verifyNoInteractions(appointments);
     }
 
     @Test
