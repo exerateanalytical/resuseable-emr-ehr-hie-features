@@ -289,7 +289,8 @@ class AuditRemediationRegressionTest {
         doc.setPatientId(patient.getId());
         doc.setDocumentTypeLoinc("34133-9");
         doc.setTitle("Discharge Summary");
-        doc.setContentHashSha256("abc123");
+        doc.setContentType("application/pdf");
+        doc.setContentUrlOrBase64("https://example.invalid/synthetic-discharge.pdf");
 
         DicomStudyEntity study = new DicomStudyEntity();
         study.setFacilityId(facId);
@@ -303,7 +304,7 @@ class AuditRemediationRegressionTest {
         DicomStudyRepository dicomRepo = mock(DicomStudyRepository.class);
         when(patientRepo.findByIdAndFacilityId(patient.getId(), facId)).thenReturn(Optional.of(patient));
         when(docRepo.findByFacilityIdAndPatientIdOrderByIndexedAtDesc(facId, patient.getId())).thenReturn(List.of(doc));
-        when(dicomRepo.findByFacilityIdAndPatientId(facId, patient.getId())).thenReturn(List.of(study));
+        when(dicomRepo.findByFacilityIdAndPatientIdOrderByStudyDateDesc(facId, patient.getId())).thenReturn(List.of(study));
 
         HieInteropService service = new HieInteropService(
                 patientRepo, mock(FhirSubscriptionRepository.class), dicomRepo,
