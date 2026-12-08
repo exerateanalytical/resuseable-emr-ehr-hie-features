@@ -680,8 +680,9 @@ class AuditRemediationRegressionTest {
         policy.setValidFrom(LocalDate.now().minusDays(1));
         policy.setValidUntil(LocalDate.now().plusDays(30));
         policy.setActive(true);
-        when(cbhiRepo.findByPolicyNumber("POL-100")).thenReturn(Optional.of(policy));
+        when(cbhiRepo.findByPolicyNumberAndActiveTrue("POL-100")).thenReturn(Optional.of(policy));
         assertThrows(IllegalStateException.class, () -> billing.issueOfflineEligibilityQr("POL-100"));
+        verifyNoInteractions(cbhiRepo);
 
         // #12: Balanced charge posting + reversal
         LedgerEntryEntity charge = billing.postCharge(facId, patientId, 15_000L, "XAF", "INV-1", "Consultation");
