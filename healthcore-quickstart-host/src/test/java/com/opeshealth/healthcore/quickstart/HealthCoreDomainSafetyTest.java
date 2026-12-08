@@ -145,9 +145,9 @@ import org.springframework.context.annotation.AnnotationConfigApplicationContext
 import org.springframework.core.MethodParameter;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.OptimisticLockingFailureException;
-import org.springframework.graphql.execution.AnnotatedControllerConfigurer;
+import org.springframework.graphql.data.method.annotation.support.AnnotatedControllerConfigurer;
 import org.springframework.graphql.execution.DefaultExecutionGraphQlService;
-import org.springframework.graphql.execution.ExecutionGraphQlService;
+import org.springframework.graphql.ExecutionGraphQlService;
 import org.springframework.graphql.execution.GraphQlSource;
 import org.springframework.graphql.test.tester.ExecutionGraphQlServiceTester;
 import org.springframework.http.MediaType;
@@ -172,6 +172,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 
 import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -2885,23 +2886,68 @@ class HealthCoreDomainSafetyTest {
         assertTrue(fallbackDecision.lowBandwidth3gFallbackActive());
         assertEquals("ACTIVE_3G_AUDIO_FALLBACK", fallbackDecision.adaptedTransportMode());
 
-        // 4. BiomedicalColdChainStarter: WHO VVM freeze/heat excursion analysis
+        // 4. BiomedicalColdChainStarter: scoped telemetry, quarantine review and no inferred VVM
+        UUID coldChainFacility = UUID.randomUUID();
+        UUID otherColdChainFacility = UUID.randomUUID();
         ColdChainTelemetryEntity freezeReading = new ColdChainTelemetryEntity();
-        freezeReading.setSensorId("SENS-EPI-01");
-        freezeReading.setTemperatureCelsius(new BigDecimal("-0.5"));
+        freezeReading.setFacilityId(coldChainFacility);
+        freezeReading.setEquipmentTag("SENS-EPI-01");
+        freezeReading.setTempCelsius(new BigDecimal("-0.5"));
+        ColdChainTelemetryEntity otherReading = new ColdChainTelemetryEntity();
+        otherReading.setFacilityId(otherColdChainFacility);
+        otherReading.setEquipmentTag("SENS-EPI-01");
+        otherReading.setTempCelsius(new BigDecimal("5.0"));
+        List<ColdChainTelemetryEntity> coldChainReadings = List.of(freezeReading, otherReading);
+        List<UUID> queriedFacilities = new ArrayList<>();
         ColdChainRepository ccRepo = (ColdChainRepository) Proxy.newProxyInstance(
                 ColdChainRepository.class.getClassLoader(),
                 new Class<?>[]{ColdChainRepository.class},
-                (p, m, a) -> List.of(freezeReading));
+                (p, m, a) -> {
+                    if (!"findByFacilityIdAndEquipmentTag".equals(m.getName())) {
+                        throw new AssertionError("Unexpected cold-chain repository call: " + m.getName());
+                    }
+                    queriedFacilities.add((UUID) a[0]);
+                    return coldChainReadings.stream()
+                            .filter(r -> r.getFacilityId().equals(a[0]) && r.getEquipmentTag().equals(a[1]))
+                            .toList();
+                });
         HospitalOpsService.BiomedMaintenanceRepository bmRepo = (HospitalOpsService.BiomedMaintenanceRepository) Proxy.newProxyInstance(
                 HospitalOpsService.BiomedMaintenanceRepository.class.getClassLoader(),
                 new Class<?>[]{HospitalOpsService.BiomedMaintenanceRepository.class},
                 (p, m, a) -> List.of());
         BiomedicalColdChainStarter.BiomedicalColdChainGovernanceService biomedService =
                 new BiomedicalColdChainStarter.BiomedicalColdChainGovernanceService(dummyOps, ccRepo, bmRepo);
-        var stability = biomedService.analyzeSensorThermalStability("SENS-EPI-01");
-        assertTrue(stability.vaccineLotQuarantineRequired());
-        assertEquals("FREEZE_COMPROMISED", stability.vvmStageEstimate());
+        var previousColdChainScope = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class,
+                    () -> biomedService.analyzeSensorThermalStability("SENS-EPI-01"));
+            assertTrue(queriedFacilities.isEmpty(), "Missing scope must fail before querying telemetry");
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(coldChainFacility);
+            var stability = biomedService.analyzeSensorThermalStability("SENS-EPI-01");
+            assertEquals(1, stability.totalReadingsAnalyzed());
+            assertEquals(0, new BigDecimal("-0.5").compareTo(stability.minTempCelsius()));
+            assertEquals(1, stability.freezeExcursionReadingsBelow05C());
+            assertTrue(stability.vaccineLotQuarantineRequired());
+            assertEquals("VVM_NOT_ASSESSED", stability.vvmStageEstimate());
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(otherColdChainFacility);
+            var otherStability = biomedService.analyzeSensorThermalStability("SENS-EPI-01");
+            assertEquals(1, otherStability.totalReadingsAnalyzed());
+            assertEquals(0, new BigDecimal("5.0").compareTo(otherStability.minTempCelsius()));
+            assertEquals(0, otherStability.freezeExcursionReadingsBelow05C());
+            assertFalse(otherStability.vaccineLotQuarantineRequired());
+            assertEquals("VVM_NOT_ASSESSED", otherStability.vvmStageEstimate());
+            var missing = biomedService.analyzeSensorThermalStability("SENS-MISSING");
+            assertEquals(0, missing.totalReadingsAnalyzed());
+            assertTrue(missing.vaccineLotQuarantineRequired(), "Missing telemetry requires qualified review");
+            assertEquals("VVM_NOT_ASSESSED", missing.vvmStageEstimate());
+            assertEquals(List.of(coldChainFacility, otherColdChainFacility, otherColdChainFacility), queriedFacilities);
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousColdChainScope.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
 
         // 5. CrvsMortuaryStarter: WHO MCCD rejects R99 garbage code as sole underlying cause
         HospitalOpsService.CrvsRepository crvsRepo = (HospitalOpsService.CrvsRepository) Proxy.newProxyInstance(
