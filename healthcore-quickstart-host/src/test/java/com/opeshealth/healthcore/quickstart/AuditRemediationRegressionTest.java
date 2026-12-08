@@ -724,11 +724,21 @@ class AuditRemediationRegressionTest {
         batch.setLotNumber("LOT-2026");
         batch.setExpiryDate(LocalDate.now().plusMonths(6));
         batch.setQuantityOnHand(5);
+        // Independent in-memory snapshots model two persistence contexts, not a shared managed entity.
+        MedicationBatchEntity secondSnapshot = spy(new MedicationBatchEntity());
+        doReturn(batch.getId()).when(secondSnapshot).getId();
+        secondSnapshot.setFacilityId(facId);
+        secondSnapshot.setDrugCode("RX-ARTEM");
+        secondSnapshot.setLotNumber("LOT-2026");
+        secondSnapshot.setExpiryDate(batch.getExpiryDate());
+        secondSnapshot.setQuantityOnHand(5);
         AtomicInteger remainingStock = new AtomicInteger(5);
 
         MedicationBatchRepository batchRepo = mock(MedicationBatchRepository.class);
         PharmacyDispenseRepository dispenseRepo = mock(PharmacyDispenseRepository.class);
-        when(batchRepo.findFefoAvailable(eq(facId), eq("RX-ARTEM"), any(LocalDate.class))).thenReturn(List.of(batch));
+        when(batchRepo.findByFacilityIdAndDrugCodeAndQuarantinedFalseAndExpiryDateAfterOrderByExpiryDateAsc(
+                eq(facId), eq("RX-ARTEM"), any(LocalDate.class)))
+                .thenReturn(List.of(batch), List.of(secondSnapshot));
         when(batchRepo.decrementStockAtomically(eq(batch.getId()), eq(facId), anyInt())).thenAnswer(inv -> {
             int qty = inv.getArgument(2);
             while (true) {
@@ -737,7 +747,6 @@ class AuditRemediationRegressionTest {
                     return 0;
                 }
                 if (remainingStock.compareAndSet(current, current - qty)) {
-                    batch.setQuantityOnHand(current - qty);
                     return 1;
                 }
             }
@@ -757,7 +766,7 @@ class AuditRemediationRegressionTest {
             FacilityContext.setFacilityId(facId);
             start.await();
             try {
-                pharmacy.dispenseFefo(facId, patientId, UUID.randomUUID(), "RX-ARTEM", "RX-ARTEM", 4, "PHARM-1", null);
+                pharmacy.dispenseFefo(facId, patientId, UUID.randomUUID(), "RX-ARTEM", "RX-ARTEM", 4, false, "PHARM-1", null);
                 return true;
             } catch (OptimisticLockingFailureException ex) {
                 return false;
@@ -769,7 +778,7 @@ class AuditRemediationRegressionTest {
             FacilityContext.setFacilityId(facId);
             start.await();
             try {
-                pharmacy.dispenseFefo(facId, patientId, UUID.randomUUID(), "RX-ARTEM", "RX-ARTEM", 4, "PHARM-2", null);
+                pharmacy.dispenseFefo(facId, patientId, UUID.randomUUID(), "RX-ARTEM", "RX-ARTEM", 4, false, "PHARM-2", null);
                 return true;
             } catch (OptimisticLockingFailureException ex) {
                 return false;
@@ -779,11 +788,44 @@ class AuditRemediationRegressionTest {
         });
 
         start.countDown();
-        int successes = (t1.get() ? 1 : 0) + (t2.get() ? 1 : 0);
-        pool.shutdownNow();
+        int successes;
+        try {
+            successes = (t1.get(10, java.util.concurrent.TimeUnit.SECONDS) ? 1 : 0)
+                    + (t2.get(10, java.util.concurrent.TimeUnit.SECONDS) ? 1 : 0);
+        } finally {
+            pool.shutdownNow();
+        }
 
         assertEquals(1, successes, "Exactly one concurrent dispense of 4 from stock 5 may succeed");
         assertTrue(remainingStock.get() >= 0, "Stock must never become negative");
+        assertEquals(1, remainingStock.get(), "One full dispense must deduct exactly four units");
+        verify(batchRepo, times(2)).decrementStockAtomically(batch.getId(), facId, 4);
+        verify(dispenseRepo, times(1)).save(argThat(dispense ->
+                facId.equals(dispense.getFacilityId())
+                        && patientId.equals(dispense.getPatientId())
+                        && batch.getId().equals(dispense.getBatchId())
+                        && dispense.getQuantityDispensed() == 4
+                        && !dispense.isPartialFill()));
+    }
+
+    @Test
+    void finding13_pharmacyFefoRejectsForeignFacilityBeforeStockAccess() {
+        UUID activeFacility = UUID.randomUUID();
+        UUID foreignFacility = UUID.randomUUID();
+        FacilityContext.setFacilityId(activeFacility);
+        MedicationBatchRepository batchRepo = mock(MedicationBatchRepository.class);
+        PharmacyDispenseRepository dispenseRepo = mock(PharmacyDispenseRepository.class);
+        OutboxRelayService.OutboxRepository outboxRepo = mock(OutboxRelayService.OutboxRepository.class);
+        PharmacyLisService pharmacy = new PharmacyLisService(
+                batchRepo, dispenseRepo,
+                mock(PharmacyLisService.LabSpecimenRepository.class),
+                mock(PharmacyLisService.DiagnosticReportRepository.class),
+                mock(CdsHooksEngine.class), outboxRepo);
+
+        assertThrows(AccessDeniedException.class, () -> pharmacy.dispenseFefo(
+                foreignFacility, UUID.randomUUID(), UUID.randomUUID(),
+                "RX-ARTEM", "RX-ARTEM", 4, false, "PHARM-1", null));
+        verifyNoInteractions(batchRepo, dispenseRepo, outboxRepo);
     }
 
     // -------------------------------------------------------------------------
