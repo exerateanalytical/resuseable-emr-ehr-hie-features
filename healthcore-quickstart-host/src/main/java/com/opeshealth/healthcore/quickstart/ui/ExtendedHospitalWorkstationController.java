@@ -33,6 +33,9 @@ import com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientRepository
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.BloodUnitRepository;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.SurgicalScheduleRepository;
 import com.opeshealth.healthcore.orders.service.UnifiedOrdersResultsService;
+import com.opeshealth.healthcore.orders.domain.OrdersResultsEntities.OrderDomain;
+import com.opeshealth.healthcore.orders.domain.OrdersResultsEntities.OrderStatus;
+import com.opeshealth.healthcore.orders.domain.OrdersResultsEntities.UnifiedClinicalOrderEntity;
 import com.opeshealth.healthcore.pharmacylis.domain.PharmacyLisEntities.LabSpecimenEntity;
 import com.opeshealth.healthcore.pharmacylis.service.PharmacyLisService;
 import com.opeshealth.healthcore.pharmacylis.service.PharmacyLisService.LabSpecimenRepository;
@@ -291,15 +294,18 @@ public class ExtendedHospitalWorkstationController {
     // -------------------------------------------------------------------------
     @GetMapping("/laboratory")
     public String laboratory(Model model) {
-        UUID facId = resolveUiFacilityId();
+        UUID facId = FacilityContext.getFacilityId().orElse(null);
         populateChrome(model, "laboratory", "Laboratory Accession & Panic-Value QC", facId);
         if (facId != null) {
             model.addAttribute("specimens", specimenRepo.findAll().stream()
                     .filter(s -> facId.equals(s.getFacilityId())).toList());
+            model.addAttribute("labOrders", ordersResultsService.listFacilityOrders(facId).stream()
+                    .filter(o -> facId.equals(o.getFacilityId()) && isAccessionableLabOrder(o)).toList());
             model.addAttribute("criticalResults", ordersResultsService.listUnacknowledgedCriticalResults(facId));
             model.addAttribute("patients", patientRepo.findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(facId));
         } else {
             model.addAttribute("specimens", List.of());
+            model.addAttribute("labOrders", List.of());
             model.addAttribute("criticalResults", List.of());
             model.addAttribute("patients", List.of());
         }
@@ -310,21 +316,55 @@ public class ExtendedHospitalWorkstationController {
     public String accessionSpecimen(
             @RequestParam UUID patientId,
             @RequestParam String specimenType,
-            @RequestParam String loincPanelCode,
+            @RequestParam UUID labOrderId,
             @RequestParam(required = false) String barcode,
             RedirectAttributes redirect) {
-        return handlePost("/ui/laboratory", redirect, facId -> {
-            LabSpecimenEntity specimen = new LabSpecimenEntity();
-            specimen.setFacilityId(facId);
-            specimen.setPatientId(patientId);
-            specimen.setSpecimenType(specimenType);
-            specimen.setLoincPanelCode(loincPanelCode);
-            specimen.setAccessionBarcode(barcode != null && !barcode.isBlank()
-                    ? barcode.trim()
-                    : "SPEC-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase(Locale.ROOT));
+        // Never use the demo or first-facility fallback for clinical writes.
+        UUID facilityId = FacilityContext.getFacilityId().orElse(null);
+        if (facilityId == null) {
+            redirect.addFlashAttribute("error", "An active facility is required for specimen accession.");
+            return "redirect:/ui/laboratory";
+        }
+        try {
+            UnifiedClinicalOrderEntity order = ordersResultsService.listPatientOrders(facilityId, patientId).stream()
+                    .filter(o -> labOrderId.equals(o.getId()))
+                    .findFirst().orElseThrow(() -> new IllegalArgumentException("No eligible laboratory order for this patient."));
+            LabSpecimenEntity specimen = accessionEvidence(facilityId, patientId, labOrderId, order, specimenType, barcode);
             var saved = pharmacyLisService.accessionSpecimen(specimen);
-            return "Accessioned barcoded specimen " + saved.getAccessionBarcode() + ".";
-        });
+            redirect.addFlashAttribute("notice", "Accessioned barcoded specimen " + saved.getAccessionBarcode() + ".");
+        } catch (IllegalArgumentException | SecurityException ex) {
+            redirect.addFlashAttribute("error", "Specimen accession rejected. Verify the active facility, patient and laboratory order.");
+        }
+        return "redirect:/ui/laboratory";
+    }
+
+    private static boolean isAccessionableLabOrder(UnifiedClinicalOrderEntity order) {
+        return order.getOrderDomain() == OrderDomain.LABORATORY
+                && (order.getStatus() == OrderStatus.ORDERED || order.getStatus() == OrderStatus.ACKNOWLEDGED)
+                && order.getOrderCode() != null && !order.getOrderCode().isBlank()
+                && order.getCodeSystem() != null && !order.getCodeSystem().isBlank();
+    }
+
+    static LabSpecimenEntity accessionEvidence(UUID facilityId, UUID patientId, UUID labOrderId,
+            UnifiedClinicalOrderEntity order, String specimenType, String barcode) {
+        if (facilityId == null || patientId == null || labOrderId == null || order == null
+                || !facilityId.equals(order.getFacilityId()) || !patientId.equals(order.getPatientId())
+                || !labOrderId.equals(order.getId()) || !isAccessionableLabOrder(order)) {
+            throw new SecurityException("An eligible facility- and patient-scoped laboratory order is required.");
+        }
+        if (specimenType == null || specimenType.isBlank() || specimenType.trim().length() > 48
+                || (barcode != null && barcode.trim().length() > 64)) {
+            throw new IllegalArgumentException("Invalid specimen type or barcode.");
+        }
+        LabSpecimenEntity specimen = new LabSpecimenEntity();
+        specimen.setFacilityId(facilityId);
+        specimen.setPatientId(patientId);
+        specimen.setLabOrderId(labOrderId);
+        specimen.setSpecimenType(specimenType.trim());
+        specimen.setAccessionBarcode(barcode != null && !barcode.isBlank()
+                ? barcode.trim()
+                : "SPEC-" + UUID.randomUUID().toString());
+        return specimen;
     }
 
     // -------------------------------------------------------------------------
