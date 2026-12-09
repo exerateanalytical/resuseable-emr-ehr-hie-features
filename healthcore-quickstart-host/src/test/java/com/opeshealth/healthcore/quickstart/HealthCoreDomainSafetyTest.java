@@ -300,7 +300,22 @@ class HealthCoreDomainSafetyTest {
 
     @Test
     void reusableWorkflowCatalogAndHookGatesEnforceStateTransitions() {
-        assertEquals(8, ReusableWorkflowCatalog.allTemplates().size());
+        assertEquals(Set.of(
+                ReusableWorkflowCatalog.OPD_CONSULTATION_FLOW,
+                ReusableWorkflowCatalog.INPATIENT_ADT_CARE_FLOW,
+                ReusableWorkflowCatalog.DIAGNOSTIC_LAB_FLOW,
+                ReusableWorkflowCatalog.RADIOLOGY_IMAGING_FULFILLMENT,
+                ReusableWorkflowCatalog.PHARMACY_DISPENSE_FLOW,
+                ReusableWorkflowCatalog.EHR_HIE_EXCHANGE_FLOW,
+                ReusableWorkflowCatalog.CLOSED_LOOP_REFERRAL_FLOW,
+                ReusableWorkflowCatalog.SURGICAL_OT_FLOW,
+                ReusableWorkflowCatalog.CHW_OUTBREAK_ESCALATION_FLOW),
+                ReusableWorkflowCatalog.allTemplates().keySet());
+        var radiology = ReusableWorkflowCatalog.requireTemplate(ReusableWorkflowCatalog.RADIOLOGY_IMAGING_FULFILLMENT);
+        assertEquals("ROUTED", radiology.initialStage());
+        assertTrue(radiology.isTransitionAllowed("REPORT_SIGNED", "DELIVERED_TO_CLINICIAN_INBOX"));
+        assertFalse(radiology.isTransitionAllowed("ROUTED", "DELIVERED_TO_CLINICIAN_INBOX"));
+        assertTrue(radiology.terminalStages().contains("DELIVERED_TO_CLINICIAN_INBOX"));
         assertTrue(ReusableWorkflowCatalog.requireTemplate(ReusableWorkflowCatalog.EHR_HIE_EXCHANGE_FLOW)
                 .isTransitionAllowed("CONSENT_AND_ABAC_VERIFIED", "MPI_PIXM_RESOLVED"));
         assertFalse(ReusableWorkflowCatalog.requireTemplate(ReusableWorkflowCatalog.EHR_HIE_EXCHANGE_FLOW)
@@ -323,8 +338,9 @@ class HealthCoreDomainSafetyTest {
                         instances.put(e.getId(), e);
                         yield e;
                     }
-                    case "findById" -> Optional.ofNullable(instances.get((UUID) a[0]));
-                    default -> List.of();
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(instances.get((UUID) a[0]))
+                            .filter(i -> i.getFacilityId().equals(a[1]));
+                    default -> throw new AssertionError("Unexpected workflow repository call: " + m.getName());
                 });
         WorkflowStepLogRepository logRepo = (WorkflowStepLogRepository) Proxy.newProxyInstance(
                 WorkflowStepLogRepository.class.getClassLoader(),
@@ -367,29 +383,52 @@ class HealthCoreDomainSafetyTest {
         WorkflowOrchestrationService svc = new WorkflowOrchestrationService(
                 defRepo, instRepo, logRepo, outboxRepo, List.of(narcoticWitnessGate), List.of());
 
-        WorkflowInstanceEntity rxFlow = svc.startWorkflow(
-                UUID.randomUUID(), ReusableWorkflowCatalog.PHARMACY_DISPENSE_FLOW,
-                UUID.randomUUID(), "RX-9001", WorkflowPriority.STAT,
-                Map.of("controlled", true), "pharm-1", "PHARMACIST");
+        UUID facility = UUID.randomUUID();
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facility);
+            WorkflowInstanceEntity rxFlow = svc.startWorkflow(
+                    facility, ReusableWorkflowCatalog.PHARMACY_DISPENSE_FLOW,
+                    UUID.randomUUID(), "RX-9001", WorkflowPriority.STAT,
+                    Map.of("controlled", true), "pharm-1", "PHARMACIST");
 
-        assertEquals("PRESCRIPTION_RECEIVED", rxFlow.getCurrentStage());
-        // Cannot skip CDSS step directly to DISPENSED_AND_CLAIMED
-        assertThrows(IllegalStateException.class, () -> svc.transitionWorkflow(
-                rxFlow.getId(), "DISPENSED_AND_CLAIMED", "pharm-1", "PHARMACIST", "Skip attempt", Map.of()));
+            assertEquals("PRESCRIPTION_RECEIVED", rxFlow.getCurrentStage());
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> svc.transitionWorkflow(
+                    rxFlow.getId(), "CDSS_DDI_ALLERGY_CLEARED", "pharm-1", "PHARMACIST", "No scope", Map.of()));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+            assertThrows(AccessDeniedException.class, () -> svc.transitionWorkflow(
+                    rxFlow.getId(), "CDSS_DDI_ALLERGY_CLEARED", "pharm-1", "PHARMACIST", "Foreign scope", Map.of()));
+            assertEquals("PRESCRIPTION_RECEIVED", rxFlow.getCurrentStage());
+            assertEquals(1, logs.size());
+            assertEquals(1, outbox.size());
+            assertFalse(afterCalled.get());
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facility);
+            // Cannot skip CDSS step directly to DISPENSED_AND_CLAIMED
+            assertThrows(IllegalStateException.class, () -> svc.transitionWorkflow(
+                    rxFlow.getId(), "DISPENSED_AND_CLAIMED", "pharm-1", "PHARMACIST", "Skip attempt", Map.of()));
 
-        svc.transitionWorkflow(rxFlow.getId(), "CDSS_DDI_ALLERGY_CLEARED", "pharm-1", "PHARMACIST", "CDSS OK", Map.of());
-        svc.transitionWorkflow(rxFlow.getId(), "FEFO_LOT_PICKED", "pharm-1", "PHARMACIST", "Lot A1", Map.of());
+            svc.transitionWorkflow(rxFlow.getId(), "CDSS_DDI_ALLERGY_CLEARED", "pharm-1", "PHARMACIST", "CDSS OK", Map.of());
+            svc.transitionWorkflow(rxFlow.getId(), "FEFO_LOT_PICKED", "pharm-1", "PHARMACIST", "Lot A1", Map.of());
 
-        // Hook gate blocks transition lacking witnessId
-        assertThrows(IllegalStateException.class, () -> svc.transitionWorkflow(
-                rxFlow.getId(), "DUAL_WITNESS_VERIFIED", "pharm-1", "PHARMACIST", "Missing witness", Map.of()));
+            // Hook gate blocks transition lacking witnessId
+            assertThrows(IllegalStateException.class, () -> svc.transitionWorkflow(
+                    rxFlow.getId(), "DUAL_WITNESS_VERIFIED", "pharm-1", "PHARMACIST", "Missing witness", Map.of()));
 
-        WorkflowInstanceEntity verified = svc.transitionWorkflow(
-                rxFlow.getId(), "DUAL_WITNESS_VERIFIED", "pharm-1", "PHARMACIST", "Witnessed", Map.of("witnessId", "pharm-2"));
-        assertEquals("DUAL_WITNESS_VERIFIED", verified.getCurrentStage());
-        assertTrue(afterCalled.get());
-        assertEquals(4, logs.size());
-        assertEquals(4, outbox.size());
+            assertEquals("FEFO_LOT_PICKED", rxFlow.getCurrentStage());
+            assertEquals(3, logs.size());
+            assertEquals(3, outbox.size());
+
+            WorkflowInstanceEntity verified = svc.transitionWorkflow(
+                    rxFlow.getId(), "DUAL_WITNESS_VERIFIED", "pharm-1", "PHARMACIST", "Witnessed", Map.of("witnessId", "pharm-2"));
+            assertEquals("DUAL_WITNESS_VERIFIED", verified.getCurrentStage());
+            assertTrue(afterCalled.get());
+            assertEquals(4, logs.size());
+            assertEquals(4, outbox.size());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            priorFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
     }
 
     @Test
