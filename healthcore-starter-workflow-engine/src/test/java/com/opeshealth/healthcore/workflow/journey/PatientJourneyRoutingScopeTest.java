@@ -4,6 +4,7 @@ import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.workflow.journey.ClinicalJourneyContracts.*;
 import com.opeshealth.healthcore.workflow.journey.PatientJourneyEntities.DepartmentOrderRoutingEntity;
+import com.opeshealth.healthcore.workflow.journey.PatientJourneyEntities.OrderTargetDepartment;
 import com.opeshealth.healthcore.workflow.journey.PatientJourneyOrchestratorService.*;
 import com.opeshealth.healthcore.workflow.service.WorkflowOrchestrationService;
 import org.junit.jupiter.api.Test;
