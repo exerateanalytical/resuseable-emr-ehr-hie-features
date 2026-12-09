@@ -47,6 +47,8 @@ Sole migration authority: **Liquibase** (portable `${uuid_type}`, `${ts_type}`, 
 
 - Direct service consumers of `listActiveByFacility` and `listDefinitions` must supply the same non-null facility as the trusted active context. Missing or mismatched context is denied before repository access; foreign, null or ineligible returned rows deny the entire listing rather than exposing partial results. Existing REST permission checks remain required. This is a service-level guard, not proof of database RLS or HTTP authorization.
 
+- Custom definition publication requires a matching trusted facility before lookup. A previous version must belong to that facility, match the canonical workflow code and be active before deactivation. Existing REST publication permissions remain required; concurrent publication, actor attribution and database transaction isolation are separate verification obligations.
+
 ## 10. Audit Events
 - `WORKFLOW_DEFINE_CUSTOM`, `WORKFLOW_SEED_CATALOG`, `WORKFLOW_START`, `WORKFLOW_TRANSITION`
 

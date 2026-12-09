@@ -131,6 +131,11 @@ public class WorkflowOrchestrationService {
             Map<String, Set<String>> allowedTransitions,
             Set<String> terminalStages,
             int slaMinutes) {
+        UUID activeFacility = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Workflow definition unavailable in active facility"));
+        if (!activeFacility.equals(facilityId)) {
+            throw new AccessDeniedException("Workflow definition unavailable in active facility");
+        }
         if (slaMinutes <= 0) {
             throw new IllegalArgumentException("Workflow SLA minutes must be positive");
         }
@@ -138,6 +143,10 @@ public class WorkflowOrchestrationService {
         int nextVersion = definitionRepo
                 .findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(facilityId, normalizedCode)
                 .map(prev -> {
+                    if (!activeFacility.equals(prev.getFacilityId())
+                            || !normalizedCode.equals(prev.getWorkflowCode()) || !prev.isActive()) {
+                        throw new AccessDeniedException("Workflow definition unavailable in active facility");
+                    }
                     prev.setActive(false);
                     definitionRepo.save(prev);
                     return prev.getVersionNumber() + 1;

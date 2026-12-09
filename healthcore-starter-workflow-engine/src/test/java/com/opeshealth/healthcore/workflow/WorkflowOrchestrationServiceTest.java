@@ -74,6 +74,69 @@ class WorkflowOrchestrationServiceTest {
     }
 
     @Test
+    void customDefinitionPublicationRejectsMissingForeignAndNullFacilityBeforeLookup() {
+        FacilityContext.clear();
+        assertThrows(AccessDeniedException.class, () -> publishDefinition(facilityId));
+        FacilityContext.setFacilityId(facilityId);
+        assertThrows(AccessDeniedException.class, () -> publishDefinition(UUID.randomUUID()));
+        assertThrows(AccessDeniedException.class, () -> publishDefinition(null));
+        verifyNoInteractions(defRepo, instRepo, stepLogRepo, outboxRepo);
+    }
+
+    @Test
+    void customDefinitionPublicationRejectsContaminatedPreviousVersionWithoutMutation() {
+        var previous = new WorkflowDefinitionEntity();
+        previous.setFacilityId(UUID.randomUUID());
+        previous.setWorkflowCode("DISCHARGE_FLOW");
+        previous.setVersionNumber(4);
+        when(defRepo.findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(
+                facilityId, "DISCHARGE_FLOW")).thenReturn(Optional.of(previous));
+        assertThrows(AccessDeniedException.class, () -> publishDefinition(facilityId));
+        assertTrue(previous.isActive());
+        previous.setFacilityId(facilityId);
+        previous.setWorkflowCode("OTHER_FLOW");
+        assertThrows(AccessDeniedException.class, () -> publishDefinition(facilityId));
+        assertTrue(previous.isActive());
+        previous.setWorkflowCode("DISCHARGE_FLOW");
+        previous.setActive(false);
+        assertThrows(AccessDeniedException.class, () -> publishDefinition(facilityId));
+        assertFalse(previous.isActive());
+        assertEquals(4, previous.getVersionNumber());
+        verify(defRepo, times(3)).findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(
+                facilityId, "DISCHARGE_FLOW");
+        verify(defRepo, never()).save(any());
+        verifyNoInteractions(instRepo, stepLogRepo, outboxRepo);
+    }
+
+    @Test
+    void customDefinitionPublicationVersionsOnlyOwnedActiveDefinition() {
+        var previous = new WorkflowDefinitionEntity();
+        previous.setFacilityId(facilityId);
+        previous.setWorkflowCode("DISCHARGE_FLOW");
+        previous.setVersionNumber(4);
+        when(defRepo.findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(
+                facilityId, "DISCHARGE_FLOW")).thenReturn(Optional.of(previous));
+        var next = publishDefinition(facilityId);
+        assertFalse(previous.isActive());
+        assertTrue(next.isActive());
+        assertEquals(facilityId, next.getFacilityId());
+        assertEquals("DISCHARGE_FLOW", next.getWorkflowCode());
+        assertEquals(5, next.getVersionNumber());
+        var ordered = inOrder(defRepo);
+        ordered.verify(defRepo).findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(
+                facilityId, "DISCHARGE_FLOW");
+        ordered.verify(defRepo).save(previous);
+        ordered.verify(defRepo).save(next);
+        ordered.verifyNoMoreInteractions();
+        verifyNoInteractions(instRepo, stepLogRepo, outboxRepo);
+    }
+
+    private WorkflowDefinitionEntity publishDefinition(UUID facility) {
+        return service.registerCustomDefinition(facility, " discharge_flow ", WorkflowDomainCategory.EMR,
+                "INITIATED", Map.of("INITIATED", Set.of("DISCHARGED")), Set.of("DISCHARGED"), 60);
+    }
+
+    @Test
     void missingFacilityRejectsTransitionAndTimelineBeforeRepositoryAccess() {
         FacilityContext.clear();
         UUID id = UUID.randomUUID();
