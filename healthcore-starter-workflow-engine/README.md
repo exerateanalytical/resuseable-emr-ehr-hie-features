@@ -53,6 +53,8 @@ Sole migration authority: **Liquibase** (portable `${uuid_type}`, `${ts_type}`, 
 
 - Workflow start and transition graph resolution require a matching trusted facility before definition lookup. A returned custom graph must match that facility and canonical workflow code and be active; inconsistent records are denied before parsing, mutation, hooks, audit logs or outbox writes, not replaced with a built-in fallback. Built-in fallback remains available when no custom definition exists. Patient ownership, actor attribution, version pinning and database isolation remain separate verification obligations.
 
+- Signed-order routing requires a matching trusted facility before the idempotency lookup, including when no child workflow is configured. A replay must match the persisted facility, key, patient, encounter, order, parent, target department and external pharmacy code. Mismatches deny access without routing writes, billing evaluation, child workflow or outbox activity. This is not full signed-payload binding, patient ownership proof or concurrent replay assurance.
+
 ## 10. Audit Events
 - `WORKFLOW_DEFINE_CUSTOM`, `WORKFLOW_SEED_CATALOG`, `WORKFLOW_START`, `WORKFLOW_TRANSITION`
 

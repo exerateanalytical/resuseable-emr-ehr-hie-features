@@ -12,6 +12,8 @@ import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import com.opeshealth.healthcore.workflow.catalog.ReusableWorkflowCatalog;
 import com.opeshealth.healthcore.workflow.domain.WorkflowEntities.WorkflowInstanceEntity;
 import com.opeshealth.healthcore.workflow.journey.ClinicalJourneyContracts.*;
@@ -239,13 +241,27 @@ public class PatientJourneyOrchestratorService {
     public DepartmentOrderRoutingEntity routeSignedOrder(
             RouteSignedOrderCommand cmd, FacilityBillingPolicyConfig facilityConfig) {
         Objects.requireNonNull(cmd, "RouteSignedOrderCommand is required");
+        if (cmd.facilityId() == null || FacilityContext.getFacilityId().filter(cmd.facilityId()::equals).isEmpty()) {
+            throw new AccessDeniedException("Matching active facility required for order routing");
+        }
         String idempKey = (cmd.idempotencyKey() != null && !cmd.idempotencyKey().isBlank())
                 ? cmd.idempotencyKey()
                 : "ROUTE-" + cmd.orderId() + "-" + cmd.targetDepartment().name();
 
         Optional<DepartmentOrderRoutingEntity> existing = routingRepo.findByFacilityIdAndIdempotencyKey(cmd.facilityId(), idempKey);
         if (existing.isPresent()) {
-            return existing.get();
+            DepartmentOrderRoutingEntity replay = existing.get();
+            if (!cmd.facilityId().equals(replay.getFacilityId())
+                    || !idempKey.equals(replay.getIdempotencyKey())
+                    || !Objects.equals(cmd.patientId(), replay.getPatientId())
+                    || !Objects.equals(cmd.encounterId(), replay.getEncounterId())
+                    || !Objects.equals(cmd.orderId(), replay.getOrderId())
+                    || !Objects.equals(cmd.parentWorkflowId(), replay.getParentWorkflowId())
+                    || cmd.targetDepartment() != replay.getTargetDepartment()
+                    || !Objects.equals(cmd.externalPharmacyCode(), replay.getExternalPharmacyCode())) {
+                throw new AccessDeniedException("Order routing replay scope mismatch");
+            }
+            return replay;
         }
 
         ServiceClearanceCategory cat = switch (cmd.targetDepartment()) {
