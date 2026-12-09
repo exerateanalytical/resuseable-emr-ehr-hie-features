@@ -397,11 +397,48 @@ class AuditRemediationRegressionTest {
         assertEquals(HttpStatus.NOT_IMPLEMENTED, stowResp.getStatusCode());
         assertNotEquals("STORED", stowResp.getBody().get("status"));
 
-        DicomPacsProxyService proxy = new DicomPacsProxyService(
-                mock(DicomStudyRepository.class), mock(HieDlqRepository.class));
+        DicomStudyRepository studyRepo = mock(DicomStudyRepository.class);
+        HieDlqRepository dlqRepo = mock(HieDlqRepository.class);
+        DicomPacsProxyService proxy = new DicomPacsProxyService(studyRepo, dlqRepo);
+        String uid = "1.2.840.999";
         assertThrows(UnsupportedOperationException.class, () -> proxy.storeBinaryStudy(
-                facId, UUID.randomUUID(), "1.2.840.999", "CT", "Head CT", "application/dicom", new byte[]{1, 2, 3}));
-        assertEquals(HttpStatus.NOT_IMPLEMENTED, proxy.retrieveWadoBinary("1.2.840.999", null, null).getStatusCode());
+                facId, UUID.randomUUID(), uid, "CT", "Synthetic CT", "application/dicom", new byte[]{1, 2, 3}));
+        verifyNoInteractions(studyRepo, dlqRepo);
+
+        // An absent study must not reveal whether the external PACS is enabled.
+        when(studyRepo.findFirstByFacilityIdAndStudyInstanceUid(facId, uid)).thenReturn(Optional.empty());
+        ResponseEntity<byte[]> absent = proxy.retrieveWadoBinary(uid, null, null);
+        assertEquals(HttpStatus.NOT_FOUND, absent.getStatusCode());
+        assertNull(absent.getBody());
+
+        DicomStudyEntity ownStudy = new DicomStudyEntity();
+        ownStudy.setFacilityId(facId);
+        ownStudy.setStudyInstanceUid(uid);
+        when(studyRepo.findFirstByFacilityIdAndStudyInstanceUid(facId, uid)).thenReturn(Optional.of(ownStudy));
+        assertEquals(HttpStatus.NOT_IMPLEMENTED, proxy.retrieveWadoBinary(uid, null, null).getStatusCode());
+
+        // Even an incorrectly returned row must not authorize external retrieval.
+        DicomStudyEntity foreignStudy = new DicomStudyEntity();
+        foreignStudy.setFacilityId(UUID.randomUUID());
+        foreignStudy.setStudyInstanceUid(uid);
+        when(studyRepo.findFirstByFacilityIdAndStudyInstanceUid(facId, uid)).thenReturn(Optional.of(foreignStudy));
+        ResponseEntity<byte[]> foreign = proxy.retrieveWadoBinary(uid, null, null);
+        assertEquals(HttpStatus.NOT_FOUND, foreign.getStatusCode());
+        assertNull(foreign.getBody());
+
+        DicomStudyEntity wrongUid = new DicomStudyEntity();
+        wrongUid.setFacilityId(facId);
+        wrongUid.setStudyInstanceUid("1.2.840.998");
+        when(studyRepo.findFirstByFacilityIdAndStudyInstanceUid(facId, uid)).thenReturn(Optional.of(wrongUid));
+        assertEquals(HttpStatus.NOT_FOUND, proxy.retrieveWadoBinary(uid, null, null).getStatusCode());
+        verify(studyRepo, times(4)).findFirstByFacilityIdAndStudyInstanceUid(facId, uid);
+        verifyNoMoreInteractions(studyRepo);
+        verifyNoInteractions(dlqRepo);
+
+        FacilityContext.clear();
+        assertThrows(AccessDeniedException.class, () -> proxy.retrieveWadoBinary(uid, null, null));
+        verifyNoMoreInteractions(studyRepo);
+        verifyNoInteractions(dlqRepo);
     }
 
     // -------------------------------------------------------------------------

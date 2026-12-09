@@ -189,7 +189,10 @@ public class DicomPacsProxyService {
             validateDicomUid(sopUid, "SOPInstanceUID");
         }
         Optional<DicomStudyEntity> studyOpt = dicomRepo.findFirstByFacilityIdAndStudyInstanceUid(activeFacility, studyUid);
-        if (studyOpt.isEmpty()) {
+        // Recheck ownership and identity before revealing PACS availability or forwarding bytes.
+        if (studyOpt.isEmpty()
+                || !Objects.equals(activeFacility, studyOpt.get().getFacilityId())
+                || !Objects.equals(studyUid, studyOpt.get().getStudyInstanceUid())) {
             return ResponseEntity.notFound().build();
         }
         if (!pacsEnabled || pacsBaseUrl == null || pacsBaseUrl.isBlank()) {
