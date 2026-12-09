@@ -373,11 +373,20 @@ public class WorkflowOrchestrationService {
     }
 
     private ResolvedGraph resolveGraph(UUID facilityId, String workflowCode) {
+        UUID activeFacility = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Workflow graph unavailable in active facility"));
+        if (!activeFacility.equals(facilityId)) {
+            throw new AccessDeniedException("Workflow graph unavailable in active facility");
+        }
         String code = workflowCode.trim().toUpperCase(Locale.ROOT);
         Optional<WorkflowDefinitionEntity> custom = definitionRepo
                 .findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(facilityId, code);
         if (custom.isPresent()) {
             WorkflowDefinitionEntity d = custom.get();
+            if (!activeFacility.equals(d.getFacilityId())
+                    || !code.equals(d.getWorkflowCode()) || !d.isActive()) {
+                throw new AccessDeniedException("Workflow graph unavailable in active facility");
+            }
             Map<String, Set<String>> map = parseTransitionsMap(d.getAllowedTransitionsJson());
             Set<String> terminals = new HashSet<>();
             for (String s : d.getTerminalStagesCsv().split(",")) {

@@ -75,6 +75,85 @@ class WorkflowOrchestrationServiceTest {
     }
 
     @Test
+    void workflowStartRejectsMissingForeignAndNullFacilityBeforeLookup() {
+        FacilityContext.clear();
+        assertThrows(AccessDeniedException.class, () -> startSyntheticWorkflow(facilityId));
+        FacilityContext.setFacilityId(facilityId);
+        assertThrows(AccessDeniedException.class, () -> startSyntheticWorkflow(UUID.randomUUID()));
+        assertThrows(AccessDeniedException.class, () -> startSyntheticWorkflow(null));
+        verifyNoInteractions(defRepo, instRepo, stepLogRepo, outboxRepo);
+    }
+
+    @Test
+    void workflowStartRejectsContaminatedGraphBeforeWritesOrFallback() {
+        var definition = new WorkflowDefinitionEntity();
+        definition.setFacilityId(UUID.randomUUID());
+        definition.setWorkflowCode(ReusableWorkflowCatalog.OPD_CONSULTATION_FLOW);
+        definition.setActive(true);
+        when(defRepo.findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(
+                facilityId, ReusableWorkflowCatalog.OPD_CONSULTATION_FLOW)).thenReturn(Optional.of(definition));
+        assertThrows(AccessDeniedException.class, () -> startSyntheticWorkflow(facilityId));
+        definition.setFacilityId(facilityId);
+        definition.setWorkflowCode("OTHER_FLOW");
+        assertThrows(AccessDeniedException.class, () -> startSyntheticWorkflow(facilityId));
+        definition.setWorkflowCode(ReusableWorkflowCatalog.OPD_CONSULTATION_FLOW);
+        definition.setActive(false);
+        assertThrows(AccessDeniedException.class, () -> startSyntheticWorkflow(facilityId));
+        verifyNoInteractions(instRepo, stepLogRepo, outboxRepo);
+        verify(defRepo, times(3)).findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(
+                facilityId, ReusableWorkflowCatalog.OPD_CONSULTATION_FLOW);
+        verifyNoMoreInteractions(defRepo);
+    }
+
+    @Test
+    void transitionRejectsForeignGraphBeforeMutationOrHooks() {
+        var instance = new WorkflowInstanceEntity();
+        instance.setFacilityId(facilityId);
+        instance.setWorkflowCode(ReusableWorkflowCatalog.OPD_CONSULTATION_FLOW);
+        instance.setCurrentStage("INITIATED");
+        instance.setStatus("ACTIVE");
+        var definition = new WorkflowDefinitionEntity();
+        definition.setFacilityId(UUID.randomUUID());
+        definition.setWorkflowCode(instance.getWorkflowCode());
+        definition.setActive(true);
+        when(instRepo.findByIdAndFacilityId(instance.getId(), facilityId)).thenReturn(Optional.of(instance));
+        when(defRepo.findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(
+                facilityId, instance.getWorkflowCode())).thenReturn(Optional.of(definition));
+        var hook = mock(com.opeshealth.healthcore.workflow.spi.WorkflowSpi.WorkflowStepHookSpi.class);
+        var guarded = new WorkflowOrchestrationService(defRepo, instRepo, stepLogRepo, outboxRepo,
+                List.of(hook), List.of());
+        // Ignore constructor ordering interactions, if any.
+        clearInvocations(hook);
+        assertThrows(AccessDeniedException.class, () -> guarded.transitionWorkflow(instance.getId(),
+                "DISCHARGED", "synthetic.actor", "NURSE", "", Map.of()));
+        assertEquals("INITIATED", instance.getCurrentStage());
+        assertEquals("ACTIVE", instance.getStatus());
+        verify(instRepo, never()).save(any());
+        verifyNoInteractions(hook, stepLogRepo, outboxRepo);
+    }
+
+    @Test
+    void authorizedStartCanUseBuiltInGraphWhenNoCustomDefinitionExists() {
+        when(defRepo.findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(
+                facilityId, ReusableWorkflowCatalog.OPD_CONSULTATION_FLOW)).thenReturn(Optional.empty());
+        var instance = startSyntheticWorkflow(facilityId);
+        var template = ReusableWorkflowCatalog.requireTemplate(ReusableWorkflowCatalog.OPD_CONSULTATION_FLOW);
+        assertEquals(facilityId, instance.getFacilityId());
+        assertEquals(template.workflowCode(), instance.getWorkflowCode());
+        assertEquals(template.initialStage(), instance.getCurrentStage());
+        assertEquals(1, instance.getDefinitionVersion());
+        verify(instRepo).save(instance);
+        verify(stepLogRepo).save(any());
+        verify(outboxRepo).save(any());
+    }
+
+    private WorkflowInstanceEntity startSyntheticWorkflow(UUID facility) {
+        return service.startWorkflow(facility, ReusableWorkflowCatalog.OPD_CONSULTATION_FLOW,
+                UUID.randomUUID(), "synthetic-correlation", WorkflowPriority.ROUTINE,
+                Map.of(), "synthetic.actor", "NURSE");
+    }
+
+    @Test
     void catalogSeedRejectsMissingForeignAndNullFacilityBeforeLookup() {
         FacilityContext.clear();
         assertThrows(AccessDeniedException.class, () -> service.seedCatalogForFacility(facilityId));

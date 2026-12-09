@@ -51,6 +51,8 @@ Sole migration authority: **Liquibase** (portable `${uuid_type}`, `${ts_type}`, 
 
 - Catalog seeding requires a matching trusted facility before lookup. All existing active definitions must match the requested facility and template code before any missing template is inserted. Existing custom versions are preserved. Sequential idempotency is covered by synthetic service tests; concurrent seeding and database rollback remain separate verification obligations.
 
+- Workflow start and transition graph resolution require a matching trusted facility before definition lookup. A returned custom graph must match that facility and canonical workflow code and be active; inconsistent records are denied before parsing, mutation, hooks, audit logs or outbox writes, not replaced with a built-in fallback. Built-in fallback remains available when no custom definition exists. Patient ownership, actor attribution, version pinning and database isolation remain separate verification obligations.
+
 ## 10. Audit Events
 - `WORKFLOW_DEFINE_CUSTOM`, `WORKFLOW_SEED_CATALOG`, `WORKFLOW_START`, `WORKFLOW_TRANSITION`
 
