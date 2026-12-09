@@ -55,6 +55,8 @@ Sole migration authority: **Liquibase** (portable `${uuid_type}`, `${ts_type}`, 
 
 - Signed-order routing requires a matching trusted facility before the idempotency lookup, including when no child workflow is configured. A replay must match the persisted facility, key, patient, encounter, order, parent, target department and external pharmacy code. Mismatches deny access without routing writes, billing evaluation, child workflow or outbox activity. This is not full signed-payload binding, patient ownership proof or concurrent replay assurance.
 
+- Payment release requires matching trusted facility and non-null order before lookup, a non-null outcome and a non-blank idempotency key. Returned routing rows must match facility and order; existing processed events must match facility, key and ServiceCleared type. Inconsistent rows fail closed before writes. This does not bind the receipt to an order or outcome, establish payment authority, or prove concurrent settlement integrity; durable payload binding and database tests remain required.
+
 ## 10. Audit Events
 - `WORKFLOW_DEFINE_CUSTOM`, `WORKFLOW_SEED_CATALOG`, `WORKFLOW_START`, `WORKFLOW_TRANSITION`
 

@@ -349,12 +349,28 @@ public class PatientJourneyOrchestratorService {
     public DepartmentOrderRoutingEntity confirmPaymentAndReleaseOrder(
             UUID facilityId, UUID orderId, PaymentClearanceOutcome confirmedOutcome,
             String paymentIdempotencyKey, String actorId) {
+        if (facilityId == null || FacilityContext.getFacilityId().filter(facilityId::equals).isEmpty()
+                || orderId == null) {
+            throw new AccessDeniedException("Matching active facility and order required for payment release");
+        }
+        Objects.requireNonNull(confirmedOutcome, "Payment clearance outcome is required");
+        if (paymentIdempotencyKey == null || paymentIdempotencyKey.isBlank()) {
+            throw new IllegalArgumentException("Payment idempotency key is required");
+        }
         DepartmentOrderRoutingEntity routing = routingRepo.findByFacilityIdAndOrderId(facilityId, orderId)
                 .orElseThrow(() -> new NoSuchElementException("Order routing task not found for order " + orderId));
-        if (!facilityId.equals(routing.getFacilityId())) {
-            throw new SecurityException("Cross-facility payment release denied");
+        if (!facilityId.equals(routing.getFacilityId()) || !orderId.equals(routing.getOrderId())) {
+            throw new AccessDeniedException("Payment release routing scope mismatch");
         }
-        if (processedEventRepo.findByFacilityIdAndIdempotencyKey(facilityId, paymentIdempotencyKey).isPresent()) {
+        Optional<DurableProcessedEventEntity> processed =
+                processedEventRepo.findByFacilityIdAndIdempotencyKey(facilityId, paymentIdempotencyKey);
+        if (processed.isPresent()) {
+            DurableProcessedEventEntity event = processed.get();
+            if (!facilityId.equals(event.getFacilityId())
+                    || !paymentIdempotencyKey.equals(event.getIdempotencyKey())
+                    || !CanonicalWorkflowEventType.ServiceCleared.name().equals(event.getEventType())) {
+                throw new AccessDeniedException("Payment release replay scope mismatch");
+            }
             return routing; // Idempotent replay: no duplicate state transition or event emission
         }
 
