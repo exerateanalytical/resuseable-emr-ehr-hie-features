@@ -1068,14 +1068,25 @@ class HealthCoreDomainSafetyTest {
                 .collect(java.util.stream.Collectors.toSet());
         // Explicit allow-set from the current HealthcareRole contract, not computed
         // from the implementation: catch missing authorities and privilege expansion.
-        assertEquals(Set.of(
+        Set<String> expectedMapped = Set.of(
                 "ROLE_ATTENDING_PHYSICIAN", "ROLE_PHARMACIST",
                 "PERM_patient:read", "PERM_patient:write", "PERM_encounter:sign",
                 "PERM_note:cosign", "PERM_order:sign", "PERM_rx:prescribe",
                 "PERM_rx:controlled:prescribe", "PERM_ot:schedule",
                 "PERM_rx:read", "PERM_rx:dispense", "PERM_pharmacy:stock:adjust",
                 "PERM_rx:controlled:dispense",
-                "SCOPE_openid", "SCOPE_fhirUser", "SCOPE_patient/Patient.rs"), names);
+                "SCOPE_openid", "SCOPE_fhirUser", "SCOPE_patient/Patient.rs");
+        assertEquals(expectedMapped, KeycloakOidcSecurityConfiguration
+                .extractKeycloakAuthorities(jwt, "healthcore-mobile-kmp").stream()
+                .map(GrantedAuthority::getAuthority).collect(java.util.stream.Collectors.toSet()));
+        // Spring Security 7 adds a bearer authentication factor to the converted token,
+        // not to the application's claim-to-authority mapping.
+        Set<String> expectedToken = new java.util.HashSet<>(expectedMapped);
+        expectedToken.add("FACTOR_BEARER");
+        assertEquals(expectedToken, names);
+        assertTrue(auth.getAuthorities().stream().anyMatch(a ->
+                a instanceof org.springframework.security.core.authority.FactorGrantedAuthority
+                        && "FACTOR_BEARER".equals(a.getAuthority())));
         assertFalse(names.contains("PERM_medication:dispense"));
         assertFalse(names.contains("ROLE_SUPER_ADMIN"));
         assertFalse(names.contains("PERM_system:admin"));
@@ -1098,8 +1109,15 @@ class HealthCoreDomainSafetyTest {
 
         assertNotNull(auth);
         assertEquals(Set.of("SCOPE_openid", "SCOPE_patient/Patient.rs"),
+                KeycloakOidcSecurityConfiguration.extractKeycloakAuthorities(jwt, "healthcore-mobile-kmp")
+                        .stream().map(GrantedAuthority::getAuthority)
+                        .collect(java.util.stream.Collectors.toSet()));
+        assertEquals(Set.of("SCOPE_openid", "SCOPE_patient/Patient.rs", "FACTOR_BEARER"),
                 auth.getAuthorities().stream().map(GrantedAuthority::getAuthority)
                         .collect(java.util.stream.Collectors.toSet()));
+        assertTrue(auth.getAuthorities().stream().anyMatch(a ->
+                a instanceof org.springframework.security.core.authority.FactorGrantedAuthority
+                        && "FACTOR_BEARER".equals(a.getAuthority())));
     }
 
     @Test
