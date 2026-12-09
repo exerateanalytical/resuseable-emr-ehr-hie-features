@@ -316,11 +316,36 @@ public class WorkflowOrchestrationService {
     }
 
     public List<WorkflowInstanceEntity> listActiveByFacility(UUID facilityId) {
-        return instanceRepo.findByFacilityIdAndStatusOrderBySlaDeadlineAtAsc(facilityId, "ACTIVE");
+        requireListingFacility(facilityId);
+        List<WorkflowInstanceEntity> instances =
+                instanceRepo.findByFacilityIdAndStatusOrderBySlaDeadlineAtAsc(facilityId, "ACTIVE");
+        for (WorkflowInstanceEntity instance : instances) {
+            if (instance == null || !facilityId.equals(instance.getFacilityId())
+                    || !"ACTIVE".equals(instance.getStatus())) {
+                throw new AccessDeniedException("Workflow listing unavailable in active facility");
+            }
+        }
+        return instances;
     }
 
     public List<WorkflowDefinitionEntity> listDefinitions(UUID facilityId) {
-        return definitionRepo.findByFacilityIdAndActiveTrueOrderByWorkflowCodeAsc(facilityId);
+        requireListingFacility(facilityId);
+        List<WorkflowDefinitionEntity> definitions =
+                definitionRepo.findByFacilityIdAndActiveTrueOrderByWorkflowCodeAsc(facilityId);
+        for (WorkflowDefinitionEntity definition : definitions) {
+            if (definition == null || !facilityId.equals(definition.getFacilityId()) || !definition.isActive()) {
+                throw new AccessDeniedException("Workflow listing unavailable in active facility");
+            }
+        }
+        return definitions;
+    }
+
+    private void requireListingFacility(UUID requestedFacility) {
+        UUID activeFacility = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Workflow listing unavailable in active facility"));
+        if (!activeFacility.equals(requestedFacility)) {
+            throw new AccessDeniedException("Workflow listing unavailable in active facility");
+        }
     }
 
     private ResolvedGraph resolveGraph(UUID facilityId, String workflowCode) {

@@ -45,6 +45,8 @@ Sole migration authority: **Liquibase** (portable `${uuid_type}`, `${ts_type}`, 
 ## 9. Tenant Scope
 - Strictly scoped by authenticated `FacilityContext` (`facility_id`) and Hibernate `facilityFilter` / PostgreSQL Row-Level Security (RLS) policies where relational persistence is used.
 
+- Direct service consumers of `listActiveByFacility` and `listDefinitions` must supply the same non-null facility as the trusted active context. Missing or mismatched context is denied before repository access; foreign, null or ineligible returned rows deny the entire listing rather than exposing partial results. Existing REST permission checks remain required. This is a service-level guard, not proof of database RLS or HTTP authorization.
+
 ## 10. Audit Events
 - `WORKFLOW_DEFINE_CUSTOM`, `WORKFLOW_SEED_CATALOG`, `WORKFLOW_START`, `WORKFLOW_TRANSITION`
 
