@@ -2226,6 +2226,7 @@ class HealthCoreDomainSafetyTest {
                 });
 
         // In-memory PlatformTransactionManager supporting commit & snapshot rollback
+        int[] transactionStarts = {0};
         PlatformTransactionManager txManager = new AbstractPlatformTransactionManager() {
             private final Deque<Map<String, Set<UUID>>> checkpoints = new ArrayDeque<>();
 
@@ -2236,6 +2237,7 @@ class HealthCoreDomainSafetyTest {
 
             @Override
             protected void doBegin(Object transaction, TransactionDefinition definition) {
+                transactionStarts[0]++;
                 checkpoints.push(Map.of(
                         "pat", new LinkedHashSet<>(patients.keySet()),
                         "prac", new LinkedHashSet<>(practitioners.keySet()),
@@ -2281,7 +2283,19 @@ class HealthCoreDomainSafetyTest {
         UUID facId = UUID.randomUUID();
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken("dr.nshome", "n/a", List.of(new SimpleGrantedAuthority("ROLE_ATTENDING_PHYSICIAN"))));
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
         try {
+            // Reject untrusted scope before parsing or starting any transaction at both boundaries.
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> rawController.processBundle(facId, null, "{}"));
+            assertThrows(AccessDeniedException.class, () -> bundleService.processBundleWithSummary(facId, "{}"));
+            UUID foreignFacility = UUID.randomUUID();
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignFacility);
+            assertThrows(AccessDeniedException.class, () -> rawController.processBundle(facId, null, "{}"));
+            assertThrows(AccessDeniedException.class, () -> bundleService.processBundleWithSummary(facId, "{}"));
+            assertEquals(0, transactionStarts[0]);
+            assertTrue(patients.isEmpty() && practitioners.isEmpty() && encounters.isEmpty() && observations.isEmpty());
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
             // 1. Atomic FHIR Transaction with cross-resource urn:uuid:* placeholders (Observation placed before Patient/Encounter to prove dependency ordering)
             String urnPat = "urn:uuid:" + UUID.randomUUID();
             String urnPrac = "urn:uuid:" + UUID.randomUUID();
@@ -2439,6 +2453,8 @@ class HealthCoreDomainSafetyTest {
                             && "HIPAA_BUNDLE_PROCESS".equals(r.action())
                             && "FAILURE".equals(r.outcome())));
         } finally {
+            priorFacility.ifPresentOrElse(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
             SecurityContextHolder.clearContext();
         }
     }
