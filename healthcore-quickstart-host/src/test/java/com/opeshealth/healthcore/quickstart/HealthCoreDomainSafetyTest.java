@@ -551,31 +551,91 @@ class HealthCoreDomainSafetyTest {
     }
 
     @Test
-    void dicomPacsProxyIndexesLocalStudyAndReturnsWadoReceipt() {
-        Map<String, DicomStudyEntity> store = new HashMap<>();
+    void dicomPacsProxyFailsClosedAndReturnsOnlyScopedLocalStudiesWhenDisabled() {
+        UUID facility = UUID.randomUUID();
+        UUID patient = UUID.randomUUID();
+        UUID otherFacility = UUID.randomUUID();
+        UUID otherPatient = UUID.randomUUID();
+        String uid = "1.2.840.113619.2.55.3";
+        DicomStudyEntity own = new DicomStudyEntity();
+        own.setFacilityId(facility);
+        own.setPatientId(patient);
+        own.setStudyInstanceUid(uid);
+        own.setModality("CR");
+        DicomStudyEntity foreign = new DicomStudyEntity();
+        foreign.setFacilityId(otherFacility);
+        foreign.setPatientId(patient);
+        foreign.setStudyInstanceUid("1.2.840.113619.2.55.4");
+        foreign.setModality("CR");
+        DicomStudyEntity differentPatient = new DicomStudyEntity();
+        differentPatient.setFacilityId(facility);
+        differentPatient.setPatientId(otherPatient);
+        differentPatient.setStudyInstanceUid("1.2.840.113619.2.55.5");
+        differentPatient.setModality("CT");
+
+        List<String> calls = new ArrayList<>();
         DicomStudyRepository dicomRepo = (DicomStudyRepository) Proxy.newProxyInstance(
                 DicomStudyRepository.class.getClassLoader(),
                 new Class<?>[]{DicomStudyRepository.class},
-                (p, m, a) -> switch (m.getName()) {
-                    case "findFirstByStudyInstanceUid" -> Optional.ofNullable(store.get((String) a[0]));
-                    case "save" -> {
-                        DicomStudyEntity s = (DicomStudyEntity) a[0];
-                        store.put(s.getStudyInstanceUid(), s);
-                        yield s;
-                    }
-                    default -> new ArrayList<>(store.values());
+                (p, m, a) -> {
+                    calls.add(m.getName());
+                    assertEquals(facility, a[0]);
+                    return switch (m.getName()) {
+                        case "findFirstByFacilityIdAndStudyInstanceUid" ->
+                                uid.equals(a[1]) ? Optional.of(own) : Optional.empty();
+                        case "findByFacilityIdAndPatientIdOrderByStudyDateDesc" -> {
+                            assertEquals(patient, a[1]);
+                            yield List.of(own, foreign, differentPatient);
+                        }
+                        case "findByFacilityIdOrderByStudyDateDesc" ->
+                                List.of(own, foreign, differentPatient);
+                        default -> throw new AssertionError("Unexpected DICOM repository operation: " + m.getName());
+                    };
                 });
-
         DicomPacsProxyService proxy = new DicomPacsProxyService(dicomRepo, null);
-        Map<String, Object> receipt = proxy.storeBinaryStudy(
-                UUID.randomUUID(), UUID.randomUUID(), "1.2.840.113619.2.55.3", "CR", "Chest X-Ray", "application/dicom", new byte[]{1, 2, 3});
+        var previousScope = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        var previousAuth = SecurityContextHolder.getContext().getAuthentication();
+        try {
+            SecurityContextHolder.clearContext();
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> proxy.retrieveWadoBinary(uid, null, null));
+            assertThrows(AccessDeniedException.class, () -> proxy.queryQidoStudies(patient, null));
+            assertThrows(AccessDeniedException.class, () -> proxy.storeBinaryStudy(
+                    facility, patient, uid, "CR", "Synthetic study", "application/dicom", new byte[]{1, 2, 3}));
+            assertTrue(calls.isEmpty());
 
-        assertEquals("INDEXED_LOCAL", receipt.get("status"));
-        assertEquals(3, receipt.get("bytesReceived"));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facility);
+            SecurityContextHolder.getContext().setAuthentication(
+                    new UsernamePasswordAuthenticationToken("synthetic-imaging-operator", null,
+                            List.of(new SimpleGrantedAuthority("PERM_dicom:index"),
+                                    new SimpleGrantedAuthority("PERM_patient:read"))));
+            assertThrows(AccessDeniedException.class, () -> proxy.storeBinaryStudy(
+                    otherFacility, patient, uid, "CR", "Synthetic study", "application/dicom", new byte[]{1, 2, 3}));
+            assertThrows(UnsupportedOperationException.class, () -> proxy.storeBinaryStudy(
+                    facility, patient, uid, "CR", "Synthetic study", "application/dicom", new byte[]{1, 2, 3}));
+            assertTrue(calls.isEmpty(), "Disabled binary storage must not index an unstored study");
 
-        ResponseEntity<byte[]> wadoResp = proxy.retrieveWadoBinary("1.2.840.113619.2.55.3", null, null);
-        assertEquals(200, wadoResp.getStatusCode().value());
-        assertTrue(new String(Objects.requireNonNull(wadoResp.getBody())).contains("1.2.840.113619.2.55.3"));
+            ResponseEntity<byte[]> wado = proxy.retrieveWadoBinary(uid, null, null);
+            assertEquals(501, wado.getStatusCode().value());
+            assertTrue(new String(Objects.requireNonNull(wado.getBody()), StandardCharsets.UTF_8).contains(uid));
+            ResponseEntity<byte[]> missing = proxy.retrieveWadoBinary(foreign.getStudyInstanceUid(), null, null);
+            assertEquals(404, missing.getStatusCode().value());
+            assertNull(missing.getBody());
+            assertEquals(List.of(own), proxy.queryQidoStudies(patient, null));
+            assertEquals(List.of(own, differentPatient), proxy.queryQidoStudies(null, null));
+            assertEquals(List.of(own), proxy.queryQidoStudies(null, "cr"));
+            assertEquals(List.of(), proxy.queryQidoStudies(patient, "CT"));
+            assertEquals(List.of("findFirstByFacilityIdAndStudyInstanceUid", "findFirstByFacilityIdAndStudyInstanceUid",
+                    "findByFacilityIdAndPatientIdOrderByStudyDateDesc", "findByFacilityIdOrderByStudyDateDesc",
+                    "findByFacilityIdOrderByStudyDateDesc", "findByFacilityIdAndPatientIdOrderByStudyDateDesc"), calls);
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousScope.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+            SecurityContextHolder.clearContext();
+            if (previousAuth != null) {
+                SecurityContextHolder.getContext().setAuthentication(previousAuth);
+            }
+        }
     }
 
     @Test

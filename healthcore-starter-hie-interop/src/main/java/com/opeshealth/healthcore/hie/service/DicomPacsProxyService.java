@@ -235,6 +235,12 @@ public class DicomPacsProxyService {
         List<DicomStudyEntity> local = patientId != null
                 ? dicomRepo.findByFacilityIdAndPatientIdOrderByStudyDateDesc(activeFacility, patientId)
                 : dicomRepo.findByFacilityIdOrderByStudyDateDesc(activeFacility);
+        // Do not disclose a mis-scoped row or send its UID to the upstream PACS.
+        local = local.stream()
+                .filter(Objects::nonNull)
+                .filter(s -> activeFacility.equals(s.getFacilityId()))
+                .filter(s -> patientId == null || patientId.equals(s.getPatientId()))
+                .toList();
         if (modality != null && !modality.isBlank()) {
             local = local.stream().filter(s -> modality.equalsIgnoreCase(s.getModality())).toList();
         }
