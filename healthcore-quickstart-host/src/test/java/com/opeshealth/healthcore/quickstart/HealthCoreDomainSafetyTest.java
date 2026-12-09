@@ -1923,6 +1923,49 @@ class HealthCoreDomainSafetyTest {
     }
 
     @Test
+    void cdsHooksControllerRejectsMissingAndForeignFacilityBeforeEvaluation() {
+        var service = org.mockito.Mockito.mock(CdsHooksService.class);
+        var controller = new CdsHooksV2Controller(service);
+        UUID facility = UUID.randomUUID();
+        UUID foreign = UUID.randomUUID();
+        var request = new CdsHookRequest("patient-view", UUID.randomUUID().toString(),
+                null, null, Map.of("patientId", UUID.randomUUID().toString()), Map.of());
+        var previous = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokeService(CdsHooksService.SERVICE_PATIENT_CARE_GAPS, facility, request));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokePatientCareGaps(facility, request));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokeObservationAlerts(facility, request));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokeEncounterTriage(facility, request));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facility);
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokeService(CdsHooksService.SERVICE_PATIENT_CARE_GAPS, foreign, request));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokePatientCareGaps(foreign, request));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokeObservationAlerts(foreign, request));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokeEncounterTriage(foreign, request));
+            org.mockito.Mockito.verifyNoInteractions(service);
+            var response = new CdsHookResponse(List.of(), List.of());
+            org.mockito.Mockito.when(service.invokeService(CdsHooksService.SERVICE_PATIENT_CARE_GAPS, request, facility))
+                    .thenReturn(response);
+            assertSame(response, controller.invokeService(CdsHooksService.SERVICE_PATIENT_CARE_GAPS, null, request).getBody());
+            assertSame(response, controller.invokePatientCareGaps(facility, request).getBody());
+            org.mockito.Mockito.verify(service, org.mockito.Mockito.times(2))
+                    .invokeService(CdsHooksService.SERVICE_PATIENT_CARE_GAPS, request, facility);
+            org.mockito.Mockito.verifyNoMoreInteractions(service);
+        } finally {
+            previous.ifPresentOrElse(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
+    }
+
+    @Test
     void cdsHooksV2ServiceDiscoveryEvaluationFeedbackAndInteractionTriggersWork() {
         Map<UUID, PatientAggregateEntity> patients = new LinkedHashMap<>();
         PatientRepository patRepo = (PatientRepository) Proxy.newProxyInstance(
@@ -1982,91 +2025,98 @@ class HealthCoreDomainSafetyTest {
                         && "encounter-start".equals(s.hook())));
 
         UUID facId = UUID.randomUUID();
-        // 2. PatientController POST interaction automatically triggers patient-view preventive CDSS card
-        ResponseEntity<String> patResp = patientController.createPatient(facId, null, """
-                {
-                  "resourceType": "Patient",
-                  "identifier": [{"system": "urn:opes:mrn", "value": "DLA-CDS-01"}],
-                  "name": [{"family": "Muna", "given": ["Paul"]}],
-                  "gender": "male",
-                  "birthDate": "1972-04-12"
-                }
-                """);
-        assertEquals(201, patResp.getStatusCode().value());
-        assertEquals("1", patResp.getHeaders().getFirst("X-CDS-Hooks-Alert-Count"));
-        assertEquals("info", patResp.getHeaders().getFirst("X-CDS-Hooks-Max-Indicator"));
-        UUID patId = patients.keySet().iterator().next();
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
+        try {
+            // 2. PatientController POST interaction automatically triggers patient-view preventive CDSS card
+            ResponseEntity<String> patResp = patientController.createPatient(facId, null, """
+                    {
+                      "resourceType": "Patient",
+                      "identifier": [{"system": "urn:opes:mrn", "value": "DLA-CDS-01"}],
+                      "name": [{"family": "Muna", "given": ["Paul"]}],
+                      "gender": "male",
+                      "birthDate": "1972-04-12"
+                    }
+                    """);
+            assertEquals(201, patResp.getStatusCode().value());
+            assertEquals("1", patResp.getHeaders().getFirst("X-CDS-Hooks-Alert-Count"));
+            assertEquals("info", patResp.getHeaders().getFirst("X-CDS-Hooks-Max-Indicator"));
+            UUID patId = patients.keySet().iterator().next();
 
-        // 3. ObservationController POST critical hypertensive crisis BP panel triggers critical Card + Flag systemAction
-        ResponseEntity<String> bpResp = observationController.createObservation(facId, null, """
-                {
-                  "resourceType": "Observation",
-                  "status": "final",
-                  "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "vital-signs"}]}],
-                  "code": {"coding": [{"system": "http://loinc.org", "code": "85354-9", "display": "Blood pressure panel"}]},
-                  "subject": {"reference": "Patient/%s"},
-                  "component": [
-                    {"code": {"coding": [{"system": "http://loinc.org", "code": "8480-6", "display": "Systolic BP"}]}, "valueQuantity": {"value": 192, "unit": "mmHg"}},
-                    {"code": {"coding": [{"system": "http://loinc.org", "code": "8462-4", "display": "Diastolic BP"}]}, "valueQuantity": {"value": 124, "unit": "mmHg"}}
-                  ]
-                }
-                """.formatted(patId));
-        assertEquals(201, bpResp.getStatusCode().value());
-        assertEquals("critical", bpResp.getHeaders().getFirst("X-CDS-Hooks-Max-Indicator"));
+            // 3. ObservationController POST critical hypertensive crisis BP panel triggers critical Card + Flag systemAction
+            ResponseEntity<String> bpResp = observationController.createObservation(facId, null, """
+                    {
+                      "resourceType": "Observation",
+                      "status": "final",
+                      "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "vital-signs"}]}],
+                      "code": {"coding": [{"system": "http://loinc.org", "code": "85354-9", "display": "Blood pressure panel"}]},
+                      "subject": {"reference": "Patient/%s"},
+                      "component": [
+                        {"code": {"coding": [{"system": "http://loinc.org", "code": "8480-6", "display": "Systolic BP"}]}, "valueQuantity": {"value": 192, "unit": "mmHg"}},
+                        {"code": {"coding": [{"system": "http://loinc.org", "code": "8462-4", "display": "Diastolic BP"}]}, "valueQuantity": {"value": 124, "unit": "mmHg"}}
+                      ]
+                    }
+                    """.formatted(patId));
+            assertEquals(201, bpResp.getStatusCode().value());
+            assertEquals("critical", bpResp.getHeaders().getFirst("X-CDS-Hooks-Max-Indicator"));
 
-        // 4. Direct CDS Hooks 2.0 invocation with critical potassium LOINC 2823-3 in prefetch
-        CdsHookRequest obsHookReq = new CdsHookRequest(
-                "patient-view",
-                UUID.randomUUID().toString(),
-                "https://ehr.opeshealthsystems.com/fhir",
-                null,
-                Map.of("patientId", patId.toString()),
-                Map.of("observations", Map.of(
-                        "resourceType", "Observation",
-                        "status", "final",
-                        "code", Map.of("coding", List.of(Map.of("system", "http://loinc.org", "code", "2823-3"))),
-                        "subject", Map.of("reference", "Patient/" + patId),
-                        "valueQuantity", Map.of("value", 6.5, "unit", "mmol/L")
-                ))
-        );
-        CdsHookResponse obsHookResp = Objects.requireNonNull(cdsController.invokeObservationAlerts(facId, obsHookReq).getBody());
-        assertTrue(obsHookResp.cards().stream().anyMatch(c ->
-                "critical".equals(c.indicator())
-                        && c.summary().contains("PANIC LAB")
-                        && !c.suggestions().isEmpty()
-                        && !c.overrideReasons().isEmpty()));
+            // 4. Direct CDS Hooks 2.0 invocation with critical potassium LOINC 2823-3 in prefetch
+            CdsHookRequest obsHookReq = new CdsHookRequest(
+                    "patient-view",
+                    UUID.randomUUID().toString(),
+                    "https://ehr.opeshealthsystems.com/fhir",
+                    null,
+                    Map.of("patientId", patId.toString()),
+                    Map.of("observations", Map.of(
+                            "resourceType", "Observation",
+                            "status", "final",
+                            "code", Map.of("coding", List.of(Map.of("system", "http://loinc.org", "code", "2823-3"))),
+                            "subject", Map.of("reference", "Patient/" + patId),
+                            "valueQuantity", Map.of("value", 6.5, "unit", "mmol/L")
+                    ))
+            );
+            CdsHookResponse obsHookResp = Objects.requireNonNull(cdsController.invokeObservationAlerts(facId, obsHookReq).getBody());
+            assertTrue(obsHookResp.cards().stream().anyMatch(c ->
+                    "critical".equals(c.indicator())
+                            && c.summary().contains("PANIC LAB")
+                            && !c.suggestions().isEmpty()
+                            && !c.overrideReasons().isEmpty()));
 
-        // Direct patient-view invocation merges stored critical BP systemActions (Flag)
-        CdsHookResponse patViewResp = Objects.requireNonNull(cdsController.invokePatientCareGaps(
-                facId,
-                new CdsHookRequest("patient-view", UUID.randomUUID().toString(), null, null, Map.of("patientId", patId.toString()), Map.of())
-        ).getBody());
-        assertTrue(patViewResp.cards().size() >= 2);
-        assertEquals("critical", patViewResp.highestIndicator());
-        assertTrue(patViewResp.systemActions().stream().anyMatch(sa ->
-                "create".equals(sa.type()) && "Flag".equals(sa.resource().get("resourceType"))));
+            // Direct patient-view invocation merges stored critical BP systemActions (Flag)
+            CdsHookResponse patViewResp = Objects.requireNonNull(cdsController.invokePatientCareGaps(
+                    facId,
+                    new CdsHookRequest("patient-view", UUID.randomUUID().toString(), null, null, Map.of("patientId", patId.toString()), Map.of())
+            ).getBody());
+            assertTrue(patViewResp.cards().size() >= 2);
+            assertEquals("critical", patViewResp.highestIndicator());
+            assertTrue(patViewResp.systemActions().stream().anyMatch(sa ->
+                    "create".equals(sa.type()) && "Flag".equals(sa.resource().get("resourceType"))));
 
-        // 5. CDS Hooks 2.0 Feedback recording & validation
-        String cardUuid = obsHookResp.cards().get(0).uuid();
-        CdsFeedbackReceipt receipt = Objects.requireNonNull(cdsController.submitFeedback(
-                CdsHooksService.SERVICE_OBSERVATION_ALERTS,
-                new CdsFeedbackRequest(List.of(new CdsFeedbackItem(
-                        cardUuid,
-                        "overridden",
-                        List.of(),
-                        new CdsFeedbackOverrideReason(
-                                new CdsCoding("clinical-judgment", "https://www.opeshealthsystems.com/fhir/CodeSystem/cds-override", "Hemolyzed sample repeat ordered"),
-                                "Repeating stat serum potassium"
-                        ),
-                        Instant.now()
-                )))
-        ).getBody());
-        assertEquals(1, receipt.recordedCount());
-        assertEquals(1, cdsHooksService.getRecordedFeedback().size());
-        assertThrows(IllegalArgumentException.class, () -> cdsController.submitFeedback(
-                CdsHooksService.SERVICE_OBSERVATION_ALERTS,
-                new CdsFeedbackRequest(List.of(new CdsFeedbackItem(cardUuid, "invalid-status", List.of(), null, null)))));
-        assertTrue(executions.size() >= 4);
+            // 5. CDS Hooks 2.0 Feedback recording & validation
+            String cardUuid = obsHookResp.cards().get(0).uuid();
+            CdsFeedbackReceipt receipt = Objects.requireNonNull(cdsController.submitFeedback(
+                    CdsHooksService.SERVICE_OBSERVATION_ALERTS,
+                    new CdsFeedbackRequest(List.of(new CdsFeedbackItem(
+                            cardUuid,
+                            "overridden",
+                            List.of(),
+                            new CdsFeedbackOverrideReason(
+                                    new CdsCoding("clinical-judgment", "https://www.opeshealthsystems.com/fhir/CodeSystem/cds-override", "Hemolyzed sample repeat ordered"),
+                                    "Repeating stat serum potassium"
+                            ),
+                            Instant.now()
+                    )))
+            ).getBody());
+            assertEquals(1, receipt.recordedCount());
+            assertEquals(1, cdsHooksService.getRecordedFeedback().size());
+            assertThrows(IllegalArgumentException.class, () -> cdsController.submitFeedback(
+                    CdsHooksService.SERVICE_OBSERVATION_ALERTS,
+                    new CdsFeedbackRequest(List.of(new CdsFeedbackItem(cardUuid, "invalid-status", List.of(), null, null)))));
+            assertTrue(executions.size() >= 4);
+        } finally {
+            priorFacility.ifPresentOrElse(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
     }
 
     @Test
