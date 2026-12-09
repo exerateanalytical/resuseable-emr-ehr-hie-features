@@ -4687,17 +4687,29 @@ class HealthCoreDomainSafetyTest {
         }
     }
 
+    private static java.nio.file.Path mobileContractRepositoryRoot(java.nio.file.Path workingDirectory) {
+        java.nio.file.Path current = workingDirectory.toAbsolutePath().normalize();
+        for (java.nio.file.Path candidate : java.util.List.of(current, current.resolve("..").normalize())) {
+            if (java.nio.file.Files.isDirectory(candidate.resolve("healthcore-mobile-kmp/healthcore-mobile-sdk/src/commonMain"))) {
+                return candidate;
+            }
+        }
+        throw new AssertionError("Cannot locate HealthCore mobile source from " + current);
+    }
+
+    @Test
+    void mobileSourceContractResolvesFromRepositoryAndQuickstartDirectories() {
+        java.nio.file.Path root = mobileContractRepositoryRoot(java.nio.file.Path.of(""));
+        assertEquals(root, mobileContractRepositoryRoot(root));
+        assertEquals(root, mobileContractRepositoryRoot(root.resolve("healthcore-quickstart-host")));
+    }
+
     @Test
     void kmpDataSyncManagerAndSqlDelightSchemaOfflineQueueAndConflictResolutionContractVerified() throws Exception {
-        java.nio.file.Path sqPath = java.nio.file.Path.of(
-                "..", "healthcore-mobile-kmp", "healthcore-mobile-sdk",
-                "src", "commonMain", "sqldelight", "com", "opeshealth", "healthcore", "mobile", "db", "HealthCoreOffline.sq");
-        if (!java.nio.file.Files.exists(sqPath)) {
-            sqPath = java.nio.file.Path.of(
-                    "healthcore-mobile-kmp", "healthcore-mobile-sdk",
-                    "src", "commonMain", "sqldelight", "com", "opeshealth", "healthcore", "mobile", "db", "HealthCoreOffline.sq");
-        }
-        assertTrue(java.nio.file.Files.exists(sqPath));
+        java.nio.file.Path commonMain = mobileContractRepositoryRoot(java.nio.file.Path.of(""))
+                .resolve("healthcore-mobile-kmp/healthcore-mobile-sdk/src/commonMain");
+        java.nio.file.Path sqPath = commonMain.resolve("sqldelight/com/opeshealth/healthcore/mobile/db/HealthCoreOffline.sq");
+        assertTrue(java.nio.file.Files.isRegularFile(sqPath), "Missing SQLDelight source: " + sqPath);
         String sqContent = java.nio.file.Files.readString(sqPath);
         assertTrue(sqContent.contains("CREATE TABLE local_fhir_resource"));
         assertTrue(sqContent.contains("CREATE TABLE local_fhir_sync_queue"));
@@ -4706,8 +4718,8 @@ class HealthCoreDomainSafetyTest {
         assertTrue(sqContent.contains("coalescePendingFhirSyncQueuePayload:"));
         assertTrue(sqContent.contains("resolveFhirSyncConflict:"));
 
-        java.nio.file.Path managerPath = sqPath.getParent().resolve("../../../../../../../../kotlin/com/opeshealth/healthcore/mobile/sync/DataSyncManager.kt").normalize();
-        assertTrue(java.nio.file.Files.exists(managerPath));
+        java.nio.file.Path managerPath = commonMain.resolve("kotlin/com/opeshealth/healthcore/mobile/sync/DataSyncManager.kt");
+        assertTrue(java.nio.file.Files.isRegularFile(managerPath), "Missing Kotlin source: " + managerPath);
         String managerSource = java.nio.file.Files.readString(managerPath);
         assertTrue(managerSource.contains("class DataSyncManager"));
         assertTrue(managerSource.contains("fun enqueueOfflineFhirResource"));
