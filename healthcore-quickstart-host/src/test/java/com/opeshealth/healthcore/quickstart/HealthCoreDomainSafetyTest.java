@@ -1007,12 +1007,14 @@ class HealthCoreDomainSafetyTest {
 
     @Test
     void keycloakOidcConverterExtractsRealmClientRolesAndScopes() {
-        Jwt jwt = Jwt.withTokenValue("mock-keycloak-oidc-token")
+        Jwt jwt = Jwt.withTokenValue("synthetic-keycloak-token")
                 .header("alg", "RS256")
-                .subject("f8c3de3d-1fea-4d7c-a8b0-29f63c4c3454")
-                .claim("preferred_username", "dr.jude.nshome")
+                .subject("synthetic-operator")
+                .claim("preferred_username", "synthetic.clinician")
                 .claim("realm_access", Map.of("roles", List.of("ATTENDING_PHYSICIAN")))
-                .claim("resource_access", Map.of("healthcore-mobile-kmp", Map.of("roles", List.of("PHARMACIST"))))
+                .claim("resource_access", Map.of(
+                        "healthcore-mobile-kmp", Map.of("roles", List.of("PHARMACIST")),
+                        "unrelated-client", Map.of("roles", List.of("SUPER_ADMIN"))))
                 .claim("scope", "openid fhirUser patient/Patient.rs")
                 .build();
 
@@ -1021,16 +1023,44 @@ class HealthCoreDomainSafetyTest {
                 .convert(jwt);
 
         assertNotNull(auth);
-        assertEquals("dr.jude.nshome", auth.getName());
+        assertEquals("synthetic.clinician", auth.getName());
         Set<String> names = auth.getAuthorities().stream()
                 .map(GrantedAuthority::getAuthority)
                 .collect(java.util.stream.Collectors.toSet());
-        assertTrue(names.contains("ROLE_ATTENDING_PHYSICIAN"));
-        assertTrue(names.contains("ROLE_PHARMACIST"));
-        assertTrue(names.contains("PERM_patient:read"));
-        assertTrue(names.contains("PERM_medication:dispense"));
-        assertTrue(names.contains("SCOPE_openid"));
-        assertTrue(names.contains("SCOPE_patient/Patient.rs"));
+        // Explicit allow-set from the current HealthcareRole contract, not computed
+        // from the implementation: catch missing authorities and privilege expansion.
+        assertEquals(Set.of(
+                "ROLE_ATTENDING_PHYSICIAN", "ROLE_PHARMACIST",
+                "PERM_patient:read", "PERM_patient:write", "PERM_encounter:sign",
+                "PERM_note:cosign", "PERM_order:sign", "PERM_rx:prescribe",
+                "PERM_rx:controlled:prescribe", "PERM_ot:schedule",
+                "PERM_rx:read", "PERM_rx:dispense", "PERM_pharmacy:stock:adjust",
+                "PERM_rx:controlled:dispense",
+                "SCOPE_openid", "SCOPE_fhirUser", "SCOPE_patient/Patient.rs"), names);
+        assertFalse(names.contains("PERM_medication:dispense"));
+        assertFalse(names.contains("ROLE_SUPER_ADMIN"));
+        assertFalse(names.contains("PERM_system:admin"));
+    }
+
+    @Test
+    void keycloakOidcConverterDoesNotGrantAuthoritiesFromUnrelatedClientOrScope() {
+        Jwt jwt = Jwt.withTokenValue("synthetic-keycloak-scope-token")
+                .header("alg", "RS256")
+                .subject("synthetic-scope-operator")
+                .claim("preferred_username", "synthetic.reader")
+                .claim("resource_access", Map.of(
+                        "unrelated-client", Map.of("roles", List.of("SUPER_ADMIN", "PHARMACIST"))))
+                .claim("scope", "openid patient/Patient.rs")
+                .build();
+
+        AbstractAuthenticationToken auth = KeycloakOidcSecurityConfiguration
+                .buildKeycloakJwtConverter("healthcore-mobile-kmp")
+                .convert(jwt);
+
+        assertNotNull(auth);
+        assertEquals(Set.of("SCOPE_openid", "SCOPE_patient/Patient.rs"),
+                auth.getAuthorities().stream().map(GrantedAuthority::getAuthority)
+                        .collect(java.util.stream.Collectors.toSet()));
     }
 
     @Test
