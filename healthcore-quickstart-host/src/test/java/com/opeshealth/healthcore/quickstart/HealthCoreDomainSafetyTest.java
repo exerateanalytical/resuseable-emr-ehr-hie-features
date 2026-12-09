@@ -1541,7 +1541,8 @@ class HealthCoreDomainSafetyTest {
                         store.put(e.getId(), e);
                         yield e;
                     }
-                    case "findById" -> Optional.ofNullable(store.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(store.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
                     case "findByFacilityIdAndIdentifierSystemAndIdentifierValue" -> store.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0])
                                     && Objects.equals(e.getIdentifierSystem(), a[1])
@@ -1572,11 +1573,13 @@ class HealthCoreDomainSafetyTest {
 
         UUID facId = UUID.randomUUID();
         SecurityContextHolder.getContext().setAuthentication(
-                new UsernamePasswordAuthenticationToken("admin.nshome", "n/a", List.of(new SimpleGrantedAuthority("ROLE_FACILITY_ADMIN"))));
+                new UsernamePasswordAuthenticationToken("synthetic.admin", "n/a", List.of(new SimpleGrantedAuthority("ROLE_FACILITY_ADMIN"))));
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
         try {
             // Strict schema rejects unknown property and missing name
             assertThrows(IllegalArgumentException.class, () -> controller.createPractitioner(facId, null,
-                    "{\"resourceType\":\"Practitioner\",\"unknownField\":1,\"name\":[{\"family\":\"Mbarga\",\"given\":[\"Claire\"]}]}"));
+                    "{\"resourceType\":\"Practitioner\",\"unknownField\":1,\"name\":[{\"family\":\"Synthetic\",\"given\":[\"Invalid\"]}]}"));
             assertThrows(IllegalArgumentException.class, () -> controller.createPractitioner(facId, null,
                     "{\"resourceType\":\"Practitioner\",\"gender\":\"female\"}"));
 
@@ -1584,29 +1587,29 @@ class HealthCoreDomainSafetyTest {
                     {
                       "resourceType": "Practitioner",
                       "active": true,
-                      "identifier": [{"system": "urn:cm:onmc", "value": "ONMC-2026-101"}],
-                      "name": [{"prefix": ["Dr."], "family": "Nshome", "given": ["Jude"]}],
-                      "telecom": [{"system": "phone", "value": "+237677001122"}, {"system": "email", "value": "jude@opeshealthsystems.com"}],
+                      "identifier": [{"system": "urn:synthetic:license", "value": "TEST-LICENSE-101"}],
+                      "name": [{"prefix": ["Dr."], "family": "Synthetic", "given": ["Practitioner"]}],
+                      "telecom": [{"system": "phone", "value": "+12025550101"}, {"system": "email", "value": "practitioner@example.invalid"}],
                       "gender": "male",
                       "qualification": [{"code": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v2-0360", "code": "MD", "display": "Doctor of Medicine"}]}}]
                     }
                     """);
             assertEquals(201, created.getStatusCode().value());
             String createdBody = Objects.requireNonNull(created.getBody());
-            assertTrue(createdBody.contains("ONMC-2026-101"));
+            assertTrue(createdBody.contains("TEST-LICENSE-101"));
 
             // Duplicate facility license rejected
             assertThrows(IllegalStateException.class, () -> controller.createPractitioner(facId, null, """
                     {
                       "resourceType": "Practitioner",
-                      "identifier": [{"system": "urn:cm:onmc", "value": "ONMC-2026-101"}],
+                      "identifier": [{"system": "urn:synthetic:license", "value": "TEST-LICENSE-101"}],
                       "name": [{"family": "Duplicate", "given": ["Doc"]}]
                     }
                     """));
 
             // Search with :contains modifier and qualification filter
             ResponseEntity<String> searchResp = controller.searchPractitioners(
-                    null, null, null, "shom", null,
+                    null, null, null, "thet", null,
                     null, null, null,
                     null, null, null,
                     "male", "MD", true, facId, null, 20, 0);
@@ -1619,12 +1622,12 @@ class HealthCoreDomainSafetyTest {
             ResponseEntity<String> updatedResp = controller.updatePractitioner(pracId, "W/\"0\"", """
                     {
                       "resourceType": "Practitioner",
-                      "name": [{"prefix": ["Prof."], "family": "Nshome", "given": ["Jude"]}],
-                      "telecom": [{"system": "phone", "value": "+237699112233"}]
+                      "name": [{"prefix": ["Prof."], "family": "Synthetic", "given": ["Practitioner"]}],
+                      "telecom": [{"system": "phone", "value": "+12025550102"}]
                     }
                     """);
             assertEquals(200, updatedResp.getStatusCode().value());
-            assertTrue(Objects.requireNonNull(updatedResp.getBody()).contains("+237699112233"));
+            assertTrue(Objects.requireNonNull(updatedResp.getBody()).contains("+12025550102"));
 
             ResponseEntity<Void> deletedResp = controller.deactivatePractitioner(pracId);
             assertEquals(204, deletedResp.getStatusCode().value());
@@ -1633,7 +1636,7 @@ class HealthCoreDomainSafetyTest {
             assertTrue(auditTrail.stream().anyMatch(r ->
                     "Practitioner".equals(r.resourceType())
                             && "HIPAA_PRACTITIONER_CREATE".equals(r.action())
-                            && "admin.nshome".equals(r.userId())
+                            && "synthetic.admin".equals(r.userId())
                             && "SUCCESS".equals(r.outcome())
                             && r.patientId() == null));
             assertTrue(auditTrail.stream().anyMatch(r ->
@@ -1648,6 +1651,11 @@ class HealthCoreDomainSafetyTest {
                             && "HIPAA_PRACTITIONER_DEACTIVATE".equals(r.action())));
         } finally {
             SecurityContextHolder.clearContext();
+            if (previousFacility.isPresent()) {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(previousFacility.get());
+            } else {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            }
         }
     }
 

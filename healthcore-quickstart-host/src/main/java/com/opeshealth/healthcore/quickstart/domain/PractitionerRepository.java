@@ -18,6 +18,8 @@ import java.util.UUID;
 /** Spring Data JPA repository for {@link PractitionerEntity}. */
 public interface PractitionerRepository extends JpaRepository<PractitionerEntity, UUID> {
 
+    Optional<PractitionerEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+
     Optional<PractitionerEntity> findByFacilityIdAndIdentifierSystemAndIdentifierValue(
             UUID facilityId, String identifierSystem, String identifierValue);
 
