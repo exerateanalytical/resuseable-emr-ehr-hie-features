@@ -322,6 +322,7 @@ class HealthCoreDomainSafetyTest {
                 .isTransitionAllowed("CONSENT_AND_ABAC_VERIFIED", "ATNA_AUDIT_SEALED"));
 
         Map<UUID, WorkflowInstanceEntity> instances = new HashMap<>();
+        List<UUID> lookupFacilities = new ArrayList<>();
         List<WorkflowStepLogEntity> logs = new ArrayList<>();
         List<TransactionalOutboxEntity> outbox = new ArrayList<>();
 
@@ -338,8 +339,11 @@ class HealthCoreDomainSafetyTest {
                         instances.put(e.getId(), e);
                         yield e;
                     }
-                    case "findByIdAndFacilityId" -> Optional.ofNullable(instances.get((UUID) a[0]))
-                            .filter(i -> i.getFacilityId().equals(a[1]));
+                    case "findByIdAndFacilityId" -> {
+                        lookupFacilities.add((UUID) a[1]);
+                        yield Optional.ofNullable(instances.get((UUID) a[0]))
+                                .filter(i -> i.getFacilityId().equals(a[1]));
+                    }
                     default -> throw new AssertionError("Unexpected workflow repository call: " + m.getName());
                 });
         WorkflowStepLogRepository logRepo = (WorkflowStepLogRepository) Proxy.newProxyInstance(
@@ -396,9 +400,16 @@ class HealthCoreDomainSafetyTest {
             com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
             assertThrows(AccessDeniedException.class, () -> svc.transitionWorkflow(
                     rxFlow.getId(), "CDSS_DDI_ALLERGY_CLEARED", "pharm-1", "PHARMACIST", "No scope", Map.of()));
-            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+            assertThrows(AccessDeniedException.class, () -> svc.getAuditTimeline(rxFlow.getId()));
+            assertTrue(lookupFacilities.isEmpty(), "Missing scope must deny before repository access");
+            UUID foreignFacility = UUID.randomUUID();
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignFacility);
             assertThrows(AccessDeniedException.class, () -> svc.transitionWorkflow(
                     rxFlow.getId(), "CDSS_DDI_ALLERGY_CLEARED", "pharm-1", "PHARMACIST", "Foreign scope", Map.of()));
+            assertThrows(AccessDeniedException.class, () -> svc.getAuditTimeline(rxFlow.getId()));
+            assertEquals(List.of(foreignFacility, foreignFacility), lookupFacilities);
+            assertThrows(AccessDeniedException.class, () -> svc.getAuditTimeline(null));
+            assertEquals(2, lookupFacilities.size(), "Null instance must deny before repository access");
             assertEquals("PRESCRIPTION_RECEIVED", rxFlow.getCurrentStage());
             assertEquals(1, logs.size());
             assertEquals(1, outbox.size());

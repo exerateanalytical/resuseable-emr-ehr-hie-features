@@ -302,8 +302,9 @@ public class WorkflowOrchestrationService {
     }
 
     private WorkflowInstanceEntity requireScopedInstance(UUID instanceId) {
-        UUID facilityId = FacilityContext.requireFacilityId();
-        if (instanceId == null || facilityId == null) {
+        UUID facilityId = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Workflow instance unavailable in active facility"));
+        if (instanceId == null) {
             throw new AccessDeniedException("Workflow instance unavailable in active facility");
         }
         WorkflowInstanceEntity inst = instanceRepo.findByIdAndFacilityId(instanceId, facilityId)
