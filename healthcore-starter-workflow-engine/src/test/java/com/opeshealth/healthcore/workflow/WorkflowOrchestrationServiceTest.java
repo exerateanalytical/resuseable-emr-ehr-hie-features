@@ -2,6 +2,7 @@ package com.opeshealth.healthcore.workflow;
 
 import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import com.opeshealth.healthcore.workflow.catalog.ReusableWorkflowCatalog;
 import com.opeshealth.healthcore.workflow.domain.WorkflowEntities.*;
 import com.opeshealth.healthcore.workflow.service.WorkflowOrchestrationService;
 import com.opeshealth.healthcore.workflow.service.WorkflowOrchestrationService.*;
@@ -71,6 +72,65 @@ class WorkflowOrchestrationServiceTest {
         WorkflowInstanceEntity next = service.transitionWorkflow(
                 inst.getId(), "MED_REC_DONE", "pharm.1", "PHARMACIST", "Med rec complete", Map.of());
         assertEquals("MED_REC_DONE", next.getCurrentStage());
+    }
+
+    @Test
+    void catalogSeedRejectsMissingForeignAndNullFacilityBeforeLookup() {
+        FacilityContext.clear();
+        assertThrows(AccessDeniedException.class, () -> service.seedCatalogForFacility(facilityId));
+        FacilityContext.setFacilityId(facilityId);
+        assertThrows(AccessDeniedException.class, () -> service.seedCatalogForFacility(UUID.randomUUID()));
+        assertThrows(AccessDeniedException.class, () -> service.seedCatalogForFacility(null));
+        verifyNoInteractions(defRepo, instRepo, stepLogRepo, outboxRepo);
+    }
+
+    @Test
+    void catalogSeedRejectsContaminatedExistingDefinitionBeforeAnySave() {
+        String code = ReusableWorkflowCatalog.CHW_OUTBREAK_ESCALATION_FLOW;
+        var previous = new WorkflowDefinitionEntity();
+        previous.setFacilityId(UUID.randomUUID());
+        previous.setWorkflowCode(code);
+        previous.setActive(true);
+        when(defRepo.findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(
+                facilityId, code)).thenReturn(Optional.of(previous));
+        assertThrows(AccessDeniedException.class, () -> service.seedCatalogForFacility(facilityId));
+        previous.setFacilityId(facilityId);
+        previous.setWorkflowCode("OTHER_FLOW");
+        assertThrows(AccessDeniedException.class, () -> service.seedCatalogForFacility(facilityId));
+        previous.setWorkflowCode(code);
+        previous.setActive(false);
+        assertThrows(AccessDeniedException.class, () -> service.seedCatalogForFacility(facilityId));
+        verify(defRepo, never()).save(any());
+        verifyNoInteractions(instRepo, stepLogRepo, outboxRepo);
+    }
+
+    @Test
+    void catalogSeedCreatesOnlyMissingOwnedDefinitionsAndIsSequentiallyIdempotent() {
+        Map<String, WorkflowDefinitionEntity> persisted = new HashMap<>();
+        var existing = new WorkflowDefinitionEntity();
+        existing.setFacilityId(facilityId);
+        existing.setWorkflowCode(ReusableWorkflowCatalog.OPD_CONSULTATION_FLOW);
+        existing.setVersionNumber(4);
+        existing.setActive(true);
+        persisted.put(existing.getWorkflowCode(), existing);
+        when(defRepo.findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(
+                eq(facilityId), any())).thenAnswer(i -> Optional.ofNullable(persisted.get(i.getArgument(1))));
+        when(defRepo.save(any())).thenAnswer(i -> {
+            WorkflowDefinitionEntity def = i.getArgument(0);
+            assertEquals(facilityId, def.getFacilityId());
+            assertTrue(def.isActive());
+            assertEquals(1, def.getVersionNumber());
+            assertNull(persisted.putIfAbsent(def.getWorkflowCode(), def));
+            return def;
+        });
+        int expected = ReusableWorkflowCatalog.allTemplates().size() - 1;
+        assertEquals(expected, service.seedCatalogForFacility(facilityId).size());
+        assertTrue(service.seedCatalogForFacility(facilityId).isEmpty());
+        assertEquals(ReusableWorkflowCatalog.allTemplates().keySet(), persisted.keySet());
+        assertSame(existing, persisted.get(existing.getWorkflowCode()));
+        assertEquals(4, existing.getVersionNumber());
+        verify(defRepo, times(expected)).save(any());
+        verifyNoInteractions(instRepo, stepLogRepo, outboxRepo);
     }
 
     @Test

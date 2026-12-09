@@ -49,6 +49,8 @@ Sole migration authority: **Liquibase** (portable `${uuid_type}`, `${ts_type}`, 
 
 - Custom definition publication requires a matching trusted facility before lookup. A previous version must belong to that facility, match the canonical workflow code and be active before deactivation. Existing REST publication permissions remain required; concurrent publication, actor attribution and database transaction isolation are separate verification obligations.
 
+- Catalog seeding requires a matching trusted facility before lookup. All existing active definitions must match the requested facility and template code before any missing template is inserted. Existing custom versions are preserved. Sequential idempotency is covered by synthetic service tests; concurrent seeding and database rollback remain separate verification obligations.
+
 ## 10. Audit Events
 - `WORKFLOW_DEFINE_CUSTOM`, `WORKFLOW_SEED_CATALOG`, `WORKFLOW_START`, `WORKFLOW_TRANSITION`
 

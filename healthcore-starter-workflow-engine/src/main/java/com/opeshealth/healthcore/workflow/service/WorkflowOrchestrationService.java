@@ -97,23 +97,38 @@ public class WorkflowOrchestrationService {
     @Transactional
     @ClinicalAudit(action = "WORKFLOW_SEED_CATALOG", resourceType = "WorkflowDefinition")
     public List<WorkflowDefinitionEntity> seedCatalogForFacility(UUID facilityId) {
-        List<WorkflowDefinitionEntity> created = new ArrayList<>();
+        UUID activeFacility = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Workflow catalog unavailable in active facility"));
+        if (!activeFacility.equals(facilityId)) {
+            throw new AccessDeniedException("Workflow catalog unavailable in active facility");
+        }
+        List<WorkflowTemplate> missing = new ArrayList<>();
         for (WorkflowTemplate t : ReusableWorkflowCatalog.allTemplates().values()) {
             Optional<WorkflowDefinitionEntity> existing = definitionRepo
                     .findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(facilityId, t.workflowCode());
-            if (existing.isEmpty()) {
-                WorkflowDefinitionEntity def = new WorkflowDefinitionEntity();
-                def.setFacilityId(facilityId);
-                def.setWorkflowCode(t.workflowCode());
-                def.setDomainCategory(t.domainCategory().name());
-                def.setVersionNumber(1);
-                def.setInitialStage(t.initialStage());
-                def.setAllowedTransitionsJson(toJson(t.allowedTransitions()));
-                def.setTerminalStagesCsv(String.join(",", t.terminalStages()));
-                def.setSlaMinutes(t.defaultSlaMinutes());
-                def.setActive(true);
-                created.add(definitionRepo.save(def));
+            if (existing.isPresent()) {
+                WorkflowDefinitionEntity def = existing.get();
+                if (!activeFacility.equals(def.getFacilityId())
+                        || !t.workflowCode().equals(def.getWorkflowCode()) || !def.isActive()) {
+                    throw new AccessDeniedException("Workflow catalog unavailable in active facility");
+                }
+            } else {
+                missing.add(t);
             }
+        }
+        List<WorkflowDefinitionEntity> created = new ArrayList<>();
+        for (WorkflowTemplate t : missing) {
+            WorkflowDefinitionEntity def = new WorkflowDefinitionEntity();
+            def.setFacilityId(facilityId);
+            def.setWorkflowCode(t.workflowCode());
+            def.setDomainCategory(t.domainCategory().name());
+            def.setVersionNumber(1);
+            def.setInitialStage(t.initialStage());
+            def.setAllowedTransitionsJson(toJson(t.allowedTransitions()));
+            def.setTerminalStagesCsv(String.join(",", t.terminalStages()));
+            def.setSlaMinutes(t.defaultSlaMinutes());
+            def.setActive(true);
+            created.add(definitionRepo.save(def));
         }
         return created;
     }
