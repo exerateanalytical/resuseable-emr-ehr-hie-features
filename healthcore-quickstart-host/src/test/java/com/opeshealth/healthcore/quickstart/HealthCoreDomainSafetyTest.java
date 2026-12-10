@@ -1547,6 +1547,8 @@ class HealthCoreDomainSafetyTest {
         assertTrue(patients.isEmpty());
 
         // Direct HAPI FHIR R4 schema validator check on valid Patient
+        assertNotNull(PatientService.class.getResource("/org/hl7/fhir/r4/model/schema/fhir-single.xsd"),
+                "FHIR R4 validation schema must be present on the runtime classpath");
         Patient validFhirPatient = patientService.parseFhirPatient("""
                 {
                   "resourceType": "Patient",
