@@ -3229,28 +3229,76 @@ class HealthCoreDomainSafetyTest {
                     com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
         }
 
-        // 3. TelemedicineStarter: 3G audio fallback & 2G store-and-forward bandwidth adaptation
+        // 3. TelemedicineStarter: scoped provisioning and 3G/2G bandwidth adaptation
+        UUID teleFacility = UUID.randomUUID();
+        UUID foreignTeleFacility = UUID.randomUUID();
+        UUID telePatient = UUID.randomUUID();
         Map<UUID, com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.TelemedicineSessionEntity> teleStore = new LinkedHashMap<>();
+        List<UUID> teleLookupFacilities = new ArrayList<>();
+        List<UUID> teleSaveFacilities = new ArrayList<>();
         HospitalOpsService.TelemedicineRepository teleRepo = (HospitalOpsService.TelemedicineRepository) Proxy.newProxyInstance(
                 HospitalOpsService.TelemedicineRepository.class.getClassLoader(),
                 new Class<?>[]{HospitalOpsService.TelemedicineRepository.class},
                 (p, m, a) -> switch (m.getName()) {
                     case "save" -> {
                         var s = (com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.TelemedicineSessionEntity) a[0];
+                        teleSaveFacilities.add(s.getFacilityId());
                         teleStore.put(s.getId(), s);
                         yield s;
                     }
-                    case "findById" -> Optional.ofNullable(teleStore.get((UUID) a[0]));
-                    default -> new ArrayList<>(teleStore.values());
+                    case "findByIdAndFacilityId" -> {
+                        teleLookupFacilities.add((UUID) a[1]);
+                        yield Optional.ofNullable(teleStore.get((UUID) a[0]))
+                                .filter(s -> s.getFacilityId().equals(a[1]));
+                    }
+                    default -> throw new AssertionError("Unexpected telemedicine repository call: " + m.getName());
                 });
         TelemedicineStarter.TelemedicineVirtualCareService teleService =
                 new TelemedicineStarter.TelemedicineVirtualCareService(teleRepo);
-        var provisionedSession = teleService.provisionVirtualSession(
-                new TelemedicineStarter.TelemedicineProvisionRequest(UUID.randomUUID(), UUID.randomUUID(), "dr.nshome", 1200));
-        var fallbackDecision = teleService.evaluateAndAdaptBandwidth(
-                provisionedSession.getId(), new TelemedicineStarter.NetworkTelemetryUpdate(120, 1.5, 220));
-        assertTrue(fallbackDecision.lowBandwidth3gFallbackActive());
-        assertEquals("ACTIVE_3G_AUDIO_FALLBACK", fallbackDecision.adaptedTransportMode());
+        var teleRequest = new TelemedicineStarter.TelemedicineProvisionRequest(
+                teleFacility, telePatient, "synthetic-clinician", 1200);
+        var teleTelemetry = new TelemedicineStarter.NetworkTelemetryUpdate(120, 1.5, 220);
+        var previousTeleScope = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> teleService.provisionVirtualSession(teleRequest));
+            assertThrows(AccessDeniedException.class, () -> teleService.evaluateAndAdaptBandwidth(UUID.randomUUID(), teleTelemetry));
+            assertTrue(teleLookupFacilities.isEmpty());
+            assertTrue(teleSaveFacilities.isEmpty());
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignTeleFacility);
+            assertThrows(AccessDeniedException.class, () -> teleService.provisionVirtualSession(teleRequest));
+            assertTrue(teleStore.isEmpty());
+            assertTrue(teleSaveFacilities.isEmpty());
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(teleFacility);
+            var provisionedSession = teleService.provisionVirtualSession(teleRequest);
+            assertEquals(teleFacility, provisionedSession.getFacilityId());
+            assertEquals(telePatient, provisionedSession.getPatientId());
+            assertEquals("ACTIVE_WEBRTC_VIDEO", provisionedSession.getStatus());
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignTeleFacility);
+            assertThrows(NoSuchElementException.class,
+                    () -> teleService.evaluateAndAdaptBandwidth(provisionedSession.getId(), teleTelemetry));
+            assertEquals("ACTIVE_WEBRTC_VIDEO", provisionedSession.getStatus());
+            assertEquals(List.of(teleFacility), teleSaveFacilities);
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(teleFacility);
+            var fallbackDecision = teleService.evaluateAndAdaptBandwidth(provisionedSession.getId(), teleTelemetry);
+            assertTrue(fallbackDecision.lowBandwidth3gFallbackActive());
+            assertEquals("ACTIVE_3G_AUDIO_FALLBACK", fallbackDecision.adaptedTransportMode());
+            var asyncDecision = teleService.evaluateAndAdaptBandwidth(provisionedSession.getId(),
+                    new TelemedicineStarter.NetworkTelemetryUpdate(32, 12.0, 1500));
+            assertEquals("ASYNC_STORE_AND_FORWARD_2G", asyncDecision.adaptedTransportMode());
+            assertEquals("ASYNC_STORE_AND_FORWARD_2G", teleStore.get(provisionedSession.getId()).getStatus());
+            assertEquals(1, teleStore.size());
+            assertEquals(List.of(foreignTeleFacility, teleFacility, teleFacility), teleLookupFacilities);
+            assertEquals(List.of(teleFacility, teleFacility, teleFacility), teleSaveFacilities);
+        } finally {
+            previousTeleScope.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
 
         // 4. BiomedicalColdChainStarter: scoped telemetry, quarantine review and no inferred VVM
         UUID coldChainFacility = UUID.randomUUID();
