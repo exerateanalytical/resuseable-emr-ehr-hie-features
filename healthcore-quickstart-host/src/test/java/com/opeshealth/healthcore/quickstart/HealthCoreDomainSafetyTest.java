@@ -3515,7 +3515,23 @@ class HealthCoreDomainSafetyTest {
                 new FhirHieStarter.FhirHieExchangeGatewayService(dummyHie, subRepo);
         String capJson = fhirHieService.buildFhirR4CapabilityStatementJson();
         assertTrue(capJson.contains("\"resourceType\": \"CapabilityStatement\""));
-        assertTrue(capJson.contains("\"AuditEvent\""));
+        // Assert the published HIE contract, not resources that have no HIE endpoint.
+        var capability = ca.uhn.fhir.context.FhirContext.forR4().newJsonParser()
+                .parseResource(org.hl7.fhir.r4.model.CapabilityStatement.class, capJson);
+        assertEquals("4.0.1", capability.getFhirVersion().toCode());
+        assertEquals(1, capability.getRest().size());
+        var rest = capability.getRest().getFirst();
+        assertEquals("server", rest.getMode().toCode());
+        assertEquals(List.of("batch", "transaction"), rest.getInteraction().stream()
+                .map(interaction -> interaction.getCode().toCode()).sorted().toList());
+        assertEquals(List.of("DocumentReference", "Location", "Organization", "Patient", "Subscription"),
+                rest.getResource().stream().map(resource -> resource.getType()).sorted().toList());
+        var patientResource = rest.getResource().stream()
+                .filter(resource -> "Patient".equals(resource.getType())).findFirst().orElseThrow();
+        assertEquals(List.of("export", "ihe-pix", "summary"), patientResource.getOperation().stream()
+                .map(operation -> operation.getName()).sorted().toList());
+        assertFalse(rest.getResource().stream().anyMatch(resource -> "AuditEvent".equals(resource.getType())),
+                "Internal audit logging must not be advertised as an implemented HIE resource endpoint");
     }
 
     @Test
