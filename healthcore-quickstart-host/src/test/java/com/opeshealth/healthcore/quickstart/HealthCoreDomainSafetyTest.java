@@ -3363,16 +3363,46 @@ class HealthCoreDomainSafetyTest {
             previousColdChainScope.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
         }
 
-        // 5. CrvsMortuaryStarter: WHO MCCD rejects R99 garbage code as sole underlying cause
+        // 5. CrvsMortuaryStarter: facility-scoped draft screening; registration remains unavailable.
         HospitalOpsService.CrvsRepository crvsRepo = (HospitalOpsService.CrvsRepository) Proxy.newProxyInstance(
                 HospitalOpsService.CrvsRepository.class.getClassLoader(),
                 new Class<?>[]{HospitalOpsService.CrvsRepository.class},
-                (p, m, a) -> "save".equals(m.getName()) ? a[0] : Optional.empty());
+                (p, m, a) -> { throw new AssertionError("CRVS draft screening must not access persistence: " + m.getName()); });
         CrvsMortuaryStarter.CrvsAndMortuaryChainOfCustodyService crvsService =
                 new CrvsMortuaryStarter.CrvsAndMortuaryChainOfCustodyService(dummyOps, crvsRepo);
-        assertThrows(IllegalArgumentException.class, () -> crvsService.validateAndRegisterWhoMccdDeath(
-                new CrvsMortuaryStarter.WhoMccdDeathRegistrationRequest(
-                        UUID.randomUUID(), UUID.randomUUID(), "R99", null, null, "dr.nshome", "BAY-1")));
+        UUID crvsFacility = UUID.randomUUID();
+        UUID crvsPatient = UUID.randomUUID();
+        var illDefinedDraft = new CrvsMortuaryStarter.WhoMccdDeathRegistrationRequest(
+                crvsFacility, crvsPatient, "R99", null, null, "synthetic-practitioner", "BAY-1");
+        var screenedDraft = new CrvsMortuaryStarter.WhoMccdDeathRegistrationRequest(
+                crvsFacility, crvsPatient, " a41.9 ", "j18.9", null, "synthetic-practitioner", "BAY-1");
+        var previousCrvsScope = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> crvsService.screenDeathDraft(screenedDraft));
+            assertThrows(AccessDeniedException.class, () -> crvsService.validateAndRegisterWhoMccdDeath(illDefinedDraft));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+            assertThrows(AccessDeniedException.class, () -> crvsService.screenDeathDraft(screenedDraft));
+            assertThrows(AccessDeniedException.class, () -> crvsService.validateAndRegisterWhoMccdDeath(screenedDraft));
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(crvsFacility);
+            assertThrows(IllegalArgumentException.class, () -> crvsService.validateAndRegisterWhoMccdDeath(illDefinedDraft));
+            var screened = crvsService.screenDeathDraft(screenedDraft);
+            assertEquals(crvsFacility, screened.facilityId());
+            assertEquals(crvsPatient, screened.patientId());
+            assertEquals("A41.9", screened.immediateCauseLine1aIcd10());
+            assertEquals("J18.9", screened.antecedentCauseLine1bIcd10());
+            assertNull(screened.underlyingCauseLine1cIcd10());
+            assertEquals("synthetic-practitioner", screened.certifyingPractitionerId());
+            assertEquals("BAY-1", screened.mortuaryBayTag());
+            assertThrows(AccessDeniedException.class, () -> crvsService.validateAndRegisterWhoMccdDeath(screenedDraft));
+            assertThrows(AccessDeniedException.class, () -> crvsService.verifyAndReleaseMortuaryCustody(
+                    new CrvsMortuaryStarter.MortuaryChainOfCustodyReleaseRequest(
+                            UUID.randomUUID(), "synthetic-physician", "synthetic-officer", "Synthetic relative", "SYNTHETIC-ID")));
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousCrvsScope.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
 
         // 6. DeidentificationResearchStarter: HIPAA Safe Harbor & k-anonymity equivalence class suppression
         DeidentificationResearchStarter.HipaaSafeHarborDeidentificationService deidService =
