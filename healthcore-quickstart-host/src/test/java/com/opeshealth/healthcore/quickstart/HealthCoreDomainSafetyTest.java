@@ -3169,22 +3169,65 @@ class HealthCoreDomainSafetyTest {
                 () -> BloodBankStarter.BloodBankHemovigilanceService.validateIsbt128Barcode("12"));
 
         // 2. SurgeryOtStarter: Modified Aldrete PACU discharge scoring gate (>= 9/10 required)
-        List< com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.AnesthesiaPacuLogEntity > pacuStore = new ArrayList<>();
+        UUID surgeryFacility = UUID.randomUUID();
+        UUID foreignSurgeryFacility = UUID.randomUUID();
+        var schedule = new com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.SurgicalScheduleEntity();
+        schedule.setFacilityId(surgeryFacility);
+        schedule.setPatientId(UUID.randomUUID());
+        List<com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.AnesthesiaPacuLogEntity> pacuStore = new ArrayList<>();
+        List<UUID> queriedSurgeryFacilities = new ArrayList<>();
         HospitalOpsService.AnesthesiaPacuRepository pacuRepo = (HospitalOpsService.AnesthesiaPacuRepository) Proxy.newProxyInstance(
                 HospitalOpsService.AnesthesiaPacuRepository.class.getClassLoader(),
                 new Class<?>[]{HospitalOpsService.AnesthesiaPacuRepository.class},
-                (p, m, a) -> "save".equals(m.getName()) ? a[0] : pacuStore);
+                (p, m, a) -> {
+                    if (!"save".equals(m.getName())) {
+                        throw new AssertionError("Unexpected PACU repository call: " + m.getName());
+                    }
+                    var log = (com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.AnesthesiaPacuLogEntity) a[0];
+                    pacuStore.add(log);
+                    return log;
+                });
         HospitalOpsService.SurgicalScheduleRepository surgRepo = (HospitalOpsService.SurgicalScheduleRepository) Proxy.newProxyInstance(
                 HospitalOpsService.SurgicalScheduleRepository.class.getClassLoader(),
                 new Class<?>[]{HospitalOpsService.SurgicalScheduleRepository.class},
-                (p, m, a) -> "save".equals(m.getName()) ? a[0] : Optional.empty());
+                (p, m, a) -> {
+                    if (!"findByIdAndFacilityId".equals(m.getName())) {
+                        throw new AssertionError("Unexpected surgery repository call: " + m.getName());
+                    }
+                    queriedSurgeryFacilities.add((UUID) a[1]);
+                    return schedule.getId().equals(a[0]) && surgeryFacility.equals(a[1])
+                            ? Optional.of(schedule) : Optional.empty();
+                });
         HospitalOpsService dummyOps = new HospitalOpsService(null, null, null, surgRepo, pacuRepo, null, null, null, null, null, null, null);
         SurgeryOtStarter.SurgicalPerioperativeService surgService =
                 new SurgeryOtStarter.SurgicalPerioperativeService(dummyOps, surgRepo, pacuRepo);
-        SurgeryOtStarter.PacuDischargeDecision aldreteCleared = surgService.evaluateAndRecordPacuAldreteScore(
-                new SurgeryOtStarter.PacuAldreteAssessmentRequest(UUID.randomUUID(), 2, 2, 2, 2, 2, 150, "ASA_II"));
-        assertEquals(10, aldreteCleared.totalAldreteScore());
-        assertTrue(aldreteCleared.eligibleForWardDischarge());
+        var pacuRequest = new SurgeryOtStarter.PacuAldreteAssessmentRequest(
+                schedule.getId(), 2, 2, 2, 2, 2, 150, "ASA_II");
+        var previousSurgeryScope = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> surgService.evaluateAndRecordPacuAldreteScore(pacuRequest));
+            assertTrue(queriedSurgeryFacilities.isEmpty());
+            assertTrue(pacuStore.isEmpty());
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignSurgeryFacility);
+            assertThrows(NoSuchElementException.class, () -> surgService.evaluateAndRecordPacuAldreteScore(pacuRequest));
+            assertTrue(pacuStore.isEmpty());
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(surgeryFacility);
+            SurgeryOtStarter.PacuDischargeDecision aldreteCleared = surgService.evaluateAndRecordPacuAldreteScore(pacuRequest);
+            assertEquals(10, aldreteCleared.totalAldreteScore());
+            assertTrue(aldreteCleared.eligibleForWardDischarge());
+            assertEquals(List.of(foreignSurgeryFacility, surgeryFacility), queriedSurgeryFacilities);
+            assertEquals(1, pacuStore.size());
+            assertEquals(surgeryFacility, pacuStore.getFirst().getFacilityId());
+            assertEquals(schedule.getId(), pacuStore.getFirst().getSurgeryId());
+            assertEquals(aldreteCleared.logId(), pacuStore.getFirst().getId());
+        } finally {
+            previousSurgeryScope.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
 
         // 3. TelemedicineStarter: 3G audio fallback & 2G store-and-forward bandwidth adaptation
         Map<UUID, com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.TelemedicineSessionEntity> teleStore = new LinkedHashMap<>();
