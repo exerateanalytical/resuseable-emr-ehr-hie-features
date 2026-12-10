@@ -1874,7 +1874,9 @@ class HealthCoreDomainSafetyTest {
         UUID pracId = UUID.randomUUID();
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken("dr.nshome", "n/a", List.of(new SimpleGrantedAuthority("ROLE_ATTENDING_PHYSICIAN"))));
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
         try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
             // HAPI FHIR StrictErrorHandler + Encounter validation rejects unknown property, missing Patient/<uuid>, and inverted period
             assertThrows(IllegalArgumentException.class, () -> controller.createEncounter(facId, null,
                     "{\"resourceType\":\"Encounter\",\"unexpectedAttr\":123,\"status\":\"arrived\",\"class\":{\"code\":\"EMER\"},\"subject\":{\"reference\":\"Patient/" + patId + "\"}}"));
@@ -1968,7 +1970,29 @@ class HealthCoreDomainSafetyTest {
                     "Encounter".equals(r.resourceType())
                             && "HIPAA_ENCOUNTER_DEACTIVATE".equals(r.action())));
         } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
             SecurityContextHolder.clearContext();
+        }
+    }
+
+    @Test
+    void encounterCreateRejectsAbsentAndConflictingFacilityBeforeValidation() {
+        var service = org.mockito.Mockito.mock(EncounterService.class);
+        var controller = new EncounterController(service);
+        UUID facility = UUID.randomUUID();
+        UUID foreign = UUID.randomUUID();
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> controller.createEncounter(facility, null, "{}"));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facility);
+            assertThrows(AccessDeniedException.class, () -> controller.createEncounter(foreign, null, "{}"));
+            assertThrows(AccessDeniedException.class, () -> controller.createEncounter(facility, foreign, "{}"));
+            org.mockito.Mockito.verifyNoInteractions(service);
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
         }
     }
 
