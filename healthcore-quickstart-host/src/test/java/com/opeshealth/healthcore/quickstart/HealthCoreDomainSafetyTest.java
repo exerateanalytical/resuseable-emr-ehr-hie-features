@@ -1707,7 +1707,15 @@ class HealthCoreDomainSafetyTest {
         UUID patId = UUID.randomUUID();
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken("nurse.biya", "n/a", List.of(new SimpleGrantedAuthority("ROLE_NURSE"))));
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
         try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> controller.createObservation(facId, null, "{}"));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
+            UUID foreignFacility = UUID.randomUUID();
+            assertThrows(AccessDeniedException.class, () -> controller.createObservation(foreignFacility, null, "{}"));
+            assertThrows(AccessDeniedException.class, () -> controller.createObservation(facId, foreignFacility, "{}"));
+            assertTrue(store.isEmpty(), "Denied requests must not persist observations");
             // Strict schema rejects unknown property, missing subject, and inverted referenceRange
             assertThrows(IllegalArgumentException.class, () -> controller.createObservation(facId, null,
                     "{\"resourceType\":\"Observation\",\"badField\":true,\"status\":\"final\",\"code\":{\"coding\":[{\"code\":\"8867-4\"}]},\"subject\":{\"reference\":\"Patient/" + patId + "\"}}"));
@@ -1808,6 +1816,11 @@ class HealthCoreDomainSafetyTest {
                             && "HIPAA_OBSERVATION_DEACTIVATE".equals(r.action())));
         } finally {
             SecurityContextHolder.clearContext();
+            if (previousFacility.isPresent()) {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(previousFacility.get());
+            } else {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            }
         }
     }
 
