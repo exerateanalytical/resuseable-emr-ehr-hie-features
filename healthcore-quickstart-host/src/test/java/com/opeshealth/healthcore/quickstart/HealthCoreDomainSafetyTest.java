@@ -3404,18 +3404,85 @@ class HealthCoreDomainSafetyTest {
             previousCrvsScope.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
         }
 
-        // 6. DeidentificationResearchStarter: HIPAA Safe Harbor & k-anonymity equivalence class suppression
-        DeidentificationResearchStarter.HipaaSafeHarborDeidentificationService deidService =
-                new DeidentificationResearchStarter.HipaaSafeHarborDeidentificationService(dummyOps);
-        var cohortRes = deidService.exportSafeHarborCohort(new DeidentificationResearchStarter.SafeHarborCohortExportRequest(
-                "PROTO-2026", "SALT-99", 2, List.of(
-                        new DeidentificationResearchStarter.ClinicalResearchSourceRow(UUID.randomUUID(), 1980, "female", "23701", "B50.9", "Call +237 699112233"),
-                        new DeidentificationResearchStarter.ClinicalResearchSourceRow(UUID.randomUUID(), 1980, "female", "23799", "B50.9", "Normal follow up"),
-                        new DeidentificationResearchStarter.ClinicalResearchSourceRow(UUID.randomUUID(), 1930, "male", "10100", "I10", "Unique outlier")
-                )));
-        assertEquals(2, cohortRes.exportedRecordCount());
-        assertEquals(1, cohortRes.suppressedForKAnonymityCount());
-        assertTrue(cohortRes.kAnonymitySatisfied());
+        // 6. DeidentificationResearchStarter: approved synthetic cohort and equivalence class suppression
+        var researchFacility = UUID.randomUUID();
+        var foreignResearchFacility = UUID.randomUUID();
+        String study = "SYNTHETIC-PROTOCOL";
+        int currentResearchYear = LocalDate.now(java.time.ZoneId.of("Africa/Douala")).getYear();
+        var approvedRows = new ArrayList<DeidentificationResearchStarter.ClinicalResearchSourceRow>();
+        for (int i = 0; i < 5; i++) {
+            approvedRows.add(new DeidentificationResearchStarter.ClinicalResearchSourceRow(
+                    UUID.randomUUID(), currentResearchYear - 45, "female", "SYNTHETIC-POSTAL",
+                    "B50.9", "Synthetic private note"));
+        }
+        approvedRows.add(new DeidentificationResearchStarter.ClinicalResearchSourceRow(
+                UUID.randomUUID(), currentResearchYear - 96, "male", "SYNTHETIC-OTHER", "I10", "Synthetic outlier"));
+        byte[] testKeyBytes = new byte[32];
+        new java.security.SecureRandom().nextBytes(testKeyBytes);
+        var studyKey = new javax.crypto.spec.SecretKeySpec(testKeyBytes, "HmacSHA256");
+        var actor = new UsernamePasswordAuthenticationToken("synthetic-researcher", null,
+                List.of(new SimpleGrantedAuthority("PERM_research:export")));
+        var authorityCalls = new java.util.concurrent.atomic.AtomicInteger();
+        DeidentificationResearchStarter.ResearchCohortAuthority syntheticAuthority = (authenticated, facility, protocol) -> {
+            authorityCalls.incrementAndGet();
+            assertSame(actor, authenticated);
+            if (!researchFacility.equals(facility) || !study.equals(protocol)) {
+                throw new AccessDeniedException("Synthetic fixture scope mismatch");
+            }
+            return new DeidentificationResearchStarter.AuthorizedCohort(
+                    researchFacility, study, List.copyOf(approvedRows), studyKey);
+        };
+        var deidService = new DeidentificationResearchStarter.HipaaSafeHarborDeidentificationService(
+                dummyOps, syntheticAuthority);
+        var validRequest = new DeidentificationResearchStarter.SafeHarborCohortExportRequest(
+                study, null, 5, List.of());
+        var previousResearchScope = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        var previousResearchSecurity = SecurityContextHolder.getContext();
+        try {
+            SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> deidService.exportSafeHarborCohort(validRequest));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(researchFacility);
+            assertThrows(AccessDeniedException.class, () -> deidService.exportSafeHarborCohort(validRequest));
+            SecurityContextHolder.getContext().setAuthentication(actor);
+            var unavailable = new DeidentificationResearchStarter.HipaaSafeHarborDeidentificationService(dummyOps);
+            assertThrows(AccessDeniedException.class, () -> unavailable.exportSafeHarborCohort(validRequest));
+            assertThrows(AccessDeniedException.class, () -> deidService.exportSafeHarborCohort(
+                    new DeidentificationResearchStarter.SafeHarborCohortExportRequest(study, null, 2, List.of())));
+            assertThrows(AccessDeniedException.class, () -> deidService.exportSafeHarborCohort(
+                    new DeidentificationResearchStarter.SafeHarborCohortExportRequest(study, null, 5, approvedRows)));
+            assertThrows(AccessDeniedException.class, () -> deidService.exportSafeHarborCohort(
+                    new DeidentificationResearchStarter.SafeHarborCohortExportRequest(study, "synthetic-caller-salt", 5, List.of())));
+            assertEquals(0, authorityCalls.get());
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignResearchFacility);
+            assertThrows(AccessDeniedException.class, () -> deidService.exportSafeHarborCohort(validRequest));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(researchFacility);
+            var cohortRes = deidService.exportSafeHarborCohort(validRequest);
+            assertEquals(study, cohortRes.studyProtocolId());
+            assertEquals(6, cohortRes.inputRecordCount());
+            assertEquals(5, cohortRes.exportedRecordCount());
+            assertEquals(1, cohortRes.suppressedForKAnonymityCount());
+            assertEquals(5, cohortRes.achievedMinEquivalenceClassSize());
+            assertTrue(cohortRes.kAnonymitySatisfied());
+            assertEquals(5, cohortRes.cohort().size());
+            assertEquals(5L, cohortRes.cohort().stream().map(
+                    DeidentificationResearchStarter.DeidentifiedResearchRecord::researchSubjectHash).distinct().count());
+            for (var row : cohortRes.cohort()) {
+                assertTrue(row.researchSubjectHash().matches("[0-9a-f]{64}"));
+                assertEquals("40-49", row.ageBracketOrYear());
+                assertEquals("female", row.gender());
+                assertEquals("SUPPRESSED", row.region3DigitPrefix());
+                assertEquals("", row.diagnosisIcd10());
+                assertEquals("", row.scrubbedClinicalSummary());
+            }
+            assertEquals(cohortRes.cohort(), deidService.exportSafeHarborCohort(validRequest).cohort());
+            assertEquals(3, authorityCalls.get());
+        } finally {
+            SecurityContextHolder.setContext(previousResearchSecurity);
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousResearchScope.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
 
         // 7. Hl7AstmDicomStarter & LisDiagnosticsStarter: ASTM E1394 checksum + Westgard Multi-Rule QC
         String checksum = Hl7AstmDicomStarter.ClinicalDeviceAndImagingGatewayService.computeAstmModulo256Checksum("1H|\\^&||| Mindray");
