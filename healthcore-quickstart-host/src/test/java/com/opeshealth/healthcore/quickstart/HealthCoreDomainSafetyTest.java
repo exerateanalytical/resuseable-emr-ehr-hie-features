@@ -4739,7 +4739,9 @@ class HealthCoreDomainSafetyTest {
                 });
 
         PatientService patientService = new PatientService(patRepo);
-        var ipsService = new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService(patientService);
+        var consentService = new com.opeshealth.healthcore.quickstart.service.FhirConsentEnforcementService();
+        var ipsService = new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService(
+                patientService, null, consentService, null);
         var ipsController = new com.opeshealth.healthcore.quickstart.web.InternationalPatientSummaryController(ipsService);
 
         UUID facilityId = UUID.randomUUID();
@@ -4747,17 +4749,15 @@ class HealthCoreDomainSafetyTest {
                 {
                   "resourceType": "Patient",
                   "identifier": [{"system": "urn:opes:mrn", "value": "MRN-IPS-888"}],
-                  "name": [{"family": "Eto'o", "given": ["David"]}],
+                  "name": [{"family": "Synthetic-IPS", "given": ["Test"]}],
                   "gender": "male",
-                  "birthDate": "1983-02-19",
-                  "telecom": [{"system": "phone", "value": "+237670112233"}]
+                  "birthDate": "1983-02-19"
                 }
                 """);
         UUID patientId = UUID.fromString(createdPatient.getIdElement().getIdPart());
 
-        // 1. Seed IPS clinical sections including active problems, allergies, medications, immunizations, and procedures
-        ipsController.seedPatientIpsData(
-                new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService.IpsSeedClinicalSummaryRequest(
+        // 1. Seed only under an explicit facility context.
+        var seed = new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService.IpsSeedClinicalSummaryRequest(
                         patientId,
                         List.of(new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService.IpsClinicalProblemItem(
                                 "44054006", "Type 2 diabetes mellitus", "active", null)),
@@ -4765,11 +4765,31 @@ class HealthCoreDomainSafetyTest {
                         List.of("Metformin 500 mg twice daily"),
                         List.of("Yellow Fever Vaccine — WHO ICVP"),
                         List.of("Laparoscopic appendectomy")
-                ));
+                );
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+        com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> ipsController.seedPatientIpsData(seed));
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> ipsController.generatePatientIpsSummary(patientId, "synthetic-ips-actor", null, null, "RS256", false));
+
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+        assertThrows(java.util.NoSuchElementException.class, () -> ipsController.seedPatientIpsData(seed));
+        assertThrows(java.util.NoSuchElementException.class,
+                () -> ipsController.generatePatientIpsSummary(patientId, "synthetic-ips-actor", null, null, "RS256", false));
+
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        // The legacy constructor must not silently bypass consent evaluation.
+        var noConsentService = new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService(patientService);
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> noConsentService.generateSignedPatientSummary(patientId, "synthetic-ips-actor", null, "RS256"));
+        assertTrue(ipsService.listPatientIpsBundles(patientId).isEmpty());
+        ipsController.seedPatientIpsData(seed);
 
         // 2. Generate Ed25519 (EdDSA) JWS-signed IPS Document Bundle with DEFLATE compression and QR code payloads
         var ed25519Ips = ipsController.generatePatientIpsSummary(
-                patientId, "dr.nshome", null, null, "Ed25519", true
+                patientId, "synthetic-ips-actor", null, null, "Ed25519", true
         ).getBody();
         assertNotNull(ed25519Ips);
         assertEquals("EdDSA", ed25519Ips.signingAlgorithm());
@@ -4783,7 +4803,7 @@ class HealthCoreDomainSafetyTest {
 
         // 3. Generate RS256 JWS-signed IPS Document Bundle
         var rs256Ips = ipsController.generatePatientIpsSummary(
-                patientId, "dr.nshome", null, null, "RS256", false
+                patientId, "synthetic-ips-actor", null, null, "RS256", false
         ).getBody();
         assertNotNull(rs256Ips);
         assertEquals("RS256", rs256Ips.signingAlgorithm());
@@ -4811,6 +4831,36 @@ class HealthCoreDomainSafetyTest {
         assertEquals(200, ipsController.getIpsBundleQrPng(ed25519Ips.documentBundleId()).getStatusCode().value());
         assertEquals(2, ipsController.listPatientIpsBundles(patientId).getBody().size());
         assertEquals(2, ((List<?>) ipsController.getPublicIpsJwks().getBody().get("keys")).size());
+
+        // A signed token does not authorize a different facility to retrieve decoded clinical data.
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+        assertThrows(java.util.NoSuchElementException.class,
+                () -> ipsController.getSignedIpsBundle(ed25519Ips.documentBundleId()));
+        assertThrows(java.util.NoSuchElementException.class,
+                () -> ipsController.getIpsBundleQrSvg(ed25519Ips.documentBundleId()));
+        assertThrows(java.util.NoSuchElementException.class,
+                () -> ipsController.getIpsBundleQrPng(ed25519Ips.documentBundleId()));
+        assertThrows(java.util.NoSuchElementException.class,
+                () -> ipsController.listPatientIpsBundles(patientId));
+        var foreign = ipsController.verifySignedIpsBundle(
+                Map.of("jwsCompactSignature", rs256Ips.jwsCompactSignature())).getBody();
+        assertNotNull(foreign);
+        assertFalse(foreign.signatureValid());
+        assertNull(foreign.patientId());
+        assertNull(foreign.documentBundleId());
+        assertNull(foreign.decodedIpsBundleJson());
+
+        com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> ipsController.verifySignedIpsBundle(
+                        Map.of("jwsCompactSignature", rs256Ips.jwsCompactSignature())));
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        assertEquals(2, ipsController.listPatientIpsBundles(patientId).getBody().size());
+        } finally {
+            priorFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
     }
 
     @Test
