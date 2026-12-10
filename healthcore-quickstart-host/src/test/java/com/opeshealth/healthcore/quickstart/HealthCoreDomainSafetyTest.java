@@ -4905,12 +4905,51 @@ class HealthCoreDomainSafetyTest {
         }
 
         // 2. FHIR Chart Portability (Patient/$everything & Compartment Search)
+        var chartPatients = org.mockito.Mockito.mock(PatientService.class);
+        var chartPatient = new Patient();
+        chartPatient.setId(patientId.toString());
+        var chartMatches = new Bundle().setTotal(1);
+        chartMatches.addEntry().setResource(chartPatient);
+        org.mockito.Mockito.when(chartPatients.searchFhirBundle(org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(invocation -> {
+                    PatientService.PatientSearchCriteria criteria = invocation.getArgument(0);
+                    return facilityId.equals(criteria.facilityId()) && patientId.equals(criteria.id())
+                            ? chartMatches : new Bundle().setTotal(0);
+                });
         var portabilityController = new com.opeshealth.healthcore.quickstart.web.FhirChartPortabilityController(
-                new com.opeshealth.healthcore.quickstart.service.FhirChartPortabilityService(null, null, null, consentService, auditLogging));
-        var everythingResp = portabilityController.exportPatientEverything(patientId, "dr.nshome", null, null, null, null).getBody();
-        assertNotNull(everythingResp);
-        assertEquals("Patient/$everything", everythingResp.scope());
-        assertTrue(everythingResp.fhirBundleJson().contains("\"resourceType\": \"Bundle\""));
+                new com.opeshealth.healthcore.quickstart.service.FhirChartPortabilityService(chartPatients, null, null, consentService, auditLogging));
+        var previousChartFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertEquals(403, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> portabilityController.exportPatientEverything(patientId, "dr.nshome", null, null, null, null))
+                    .getStatusCode().value());
+            org.mockito.Mockito.verifyNoInteractions(chartPatients);
+
+            UUID foreignChartFacility = UUID.randomUUID();
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignChartFacility);
+            assertThrows(java.util.NoSuchElementException.class,
+                    () -> portabilityController.exportPatientEverything(patientId, "dr.nshome", null, null, null, null));
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            var everythingResp = portabilityController.exportPatientEverything(patientId, "dr.nshome", null, null, null, null).getBody();
+            assertNotNull(everythingResp);
+            assertEquals("Patient/$everything", everythingResp.scope());
+            assertTrue(everythingResp.fhirBundleJson().contains("\"resourceType\": \"Bundle\""));
+            assertEquals(patientId, everythingResp.patientId());
+            assertEquals(1, everythingResp.totalResourcesExported());
+            assertEquals(1, everythingResp.resourceCountsByType().get("Patient").intValue());
+
+            var chartScope = org.mockito.ArgumentCaptor.forClass(PatientService.PatientSearchCriteria.class);
+            org.mockito.Mockito.verify(chartPatients, org.mockito.Mockito.times(2)).searchFhirBundle(chartScope.capture());
+            assertEquals(foreignChartFacility, chartScope.getAllValues().get(0).facilityId());
+            assertEquals(facilityId, chartScope.getAllValues().get(1).facilityId());
+            assertTrue(chartScope.getAllValues().stream().allMatch(criteria -> patientId.equals(criteria.id())));
+        } finally {
+            previousChartFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
 
         // 3. Federated HIE: an unconfigured transport must not fabricate clinical evidence.
         var hieController = new com.opeshealth.healthcore.quickstart.web.FederatedHieExchangeController(
