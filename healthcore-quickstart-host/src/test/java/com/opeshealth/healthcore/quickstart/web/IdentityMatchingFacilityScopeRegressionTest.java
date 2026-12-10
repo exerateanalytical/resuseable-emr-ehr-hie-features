@@ -1,5 +1,9 @@
 package com.opeshealth.healthcore.quickstart.web;
 
+import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientAggregateEntity;
+import com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientRepository;
+import com.opeshealth.healthcore.quickstart.service.IdentityMatchingService;
+import com.opeshealth.healthcore.service.PatientService;
 import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
 import org.junit.jupiter.api.AfterEach;
@@ -14,9 +18,12 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 
 class IdentityMatchingFacilityScopeRegressionTest {
     private static final UUID A = UUID.fromString("10000000-0000-4000-8000-000000000001");
@@ -78,6 +85,100 @@ class IdentityMatchingFacilityScopeRegressionTest {
                         IdentityMatchingController.requireMatchFacility(B, null)));
         assertEquals(HttpStatus.FORBIDDEN, error.getStatusCode());
         assertTrue(FacilityContext.getFacilityId().isEmpty());
+    }
+
+    @Test
+    void pairwiseComparisonWithoutFacilityCannotReadOrScore() {
+        var repo = mock(PatientRepository.class);
+        var patients = new PatientService(repo);
+        var matcher = mock(IdentityMatchingService.class);
+        var controller = new IdentityMatchingController(matcher, patients);
+        var error = assertThrows(ResponseStatusException.class,
+                () -> controller.compareTwoPatients(A, B));
+        assertEquals(HttpStatus.FORBIDDEN, error.getStatusCode());
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> patients.getPatientByIdInFacility(A, A));
+        verifyNoInteractions(repo, matcher);
+    }
+
+    @Test
+    void pairwiseComparisonOnlyReadsBothPatientsWithinFacility() {
+        FacilityContext.setFacilityId(A);
+        var repo = mock(PatientRepository.class);
+        var patients = new PatientService(repo);
+        var matcher = spy(new IdentityMatchingService(patients));
+        var controller = new IdentityMatchingController(matcher, patients);
+        var left = syntheticPatient(UUID.randomUUID(), A);
+        var right = syntheticPatient(UUID.randomUUID(), A);
+        when(repo.findByIdAndFacilityId(left.getId(), A)).thenReturn(Optional.of(left));
+        when(repo.findByIdAndFacilityId(right.getId(), A)).thenReturn(Optional.of(right));
+
+        assertNotNull(controller.compareTwoPatients(left.getId(), right.getId()).getBody());
+        verify(repo).findByIdAndFacilityId(left.getId(), A);
+        verify(repo).findByIdAndFacilityId(right.getId(), A);
+        verify(matcher).computeProbabilisticScore(left, right);
+        verifyNoMoreInteractions(repo);
+    }
+
+    @Test
+    void pairwiseComparisonRejectsForeignOrMissingRecordWithoutScoring() {
+        FacilityContext.setFacilityId(A);
+        var repo = mock(PatientRepository.class);
+        var patients = new PatientService(repo);
+        var matcher = mock(IdentityMatchingService.class);
+        var controller = new IdentityMatchingController(matcher, patients);
+        var local = syntheticPatient(UUID.randomUUID(), A);
+        var foreign = syntheticPatient(UUID.randomUUID(), B);
+        when(repo.findByIdAndFacilityId(local.getId(), A)).thenReturn(Optional.of(local));
+        when(repo.findByIdAndFacilityId(foreign.getId(), A)).thenReturn(Optional.empty());
+
+        assertThrows(NoSuchElementException.class,
+                () -> controller.compareTwoPatients(local.getId(), foreign.getId()));
+        assertThrows(NoSuchElementException.class,
+                () -> controller.compareTwoPatients(foreign.getId(), local.getId()));
+        // Even an incorrectly implemented repository must not expose a foreign record.
+        when(repo.findByIdAndFacilityId(foreign.getId(), A)).thenReturn(Optional.of(foreign));
+        assertThrows(NoSuchElementException.class,
+                () -> controller.compareTwoPatients(local.getId(), foreign.getId()));
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> patients.getPatientByIdInFacility(foreign.getId(), B));
+        verify(repo, times(2)).findByIdAndFacilityId(local.getId(), A);
+        verify(repo, times(3)).findByIdAndFacilityId(foreign.getId(), A);
+        verifyNoMoreInteractions(repo);
+        verifyNoInteractions(matcher);
+    }
+
+    @Test
+    void pairwiseComparisonCannotFollowMergePointerOutsideFacility() {
+        FacilityContext.setFacilityId(A);
+        var repo = mock(PatientRepository.class);
+        var patients = new PatientService(repo);
+        var matcher = mock(IdentityMatchingService.class);
+        var controller = new IdentityMatchingController(matcher, patients);
+        var alias = syntheticPatient(UUID.randomUUID(), A);
+        var foreign = syntheticPatient(UUID.randomUUID(), B);
+        alias.setGoldenRecord(false);
+        alias.setSurvivingPatientId(foreign.getId());
+        when(repo.findByIdAndFacilityId(alias.getId(), A)).thenReturn(Optional.of(alias));
+        when(repo.findByIdAndFacilityId(foreign.getId(), A)).thenReturn(Optional.empty());
+
+        assertThrows(NoSuchElementException.class,
+                () -> controller.compareTwoPatients(alias.getId(), UUID.randomUUID()));
+        verify(repo).findByIdAndFacilityId(alias.getId(), A);
+        verify(repo).findByIdAndFacilityId(foreign.getId(), A);
+        verifyNoMoreInteractions(repo);
+        verifyNoInteractions(matcher);
+    }
+
+    private static PatientAggregateEntity syntheticPatient(UUID id, UUID facility) {
+        var patient = new PatientAggregateEntity();
+        patient.setId(id);
+        patient.setFacilityId(facility);
+        patient.setGoldenRecord(true);
+        patient.setActive(true);
+        patient.setFamilyName("Synthetic");
+        patient.setGivenName("Patient");
+        return patient;
     }
 
     private static void denied(UUID body, UUID header) {

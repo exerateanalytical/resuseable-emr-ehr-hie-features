@@ -4074,6 +4074,8 @@ class HealthCoreDomainSafetyTest {
                         yield e;
                     }
                     case "findById" -> Optional.ofNullable(patStore.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(patStore.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
                     case "findByFacilityIdAndMrn" -> patStore.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && Objects.equals(e.getMrn(), a[1]))
                             .findFirst();

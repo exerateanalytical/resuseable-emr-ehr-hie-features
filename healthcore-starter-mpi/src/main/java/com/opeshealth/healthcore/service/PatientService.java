@@ -31,6 +31,8 @@ import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
 import com.opeshealth.healthcore.security.crypto.PiiVaultCrypto;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.hl7.fhir.r4.model.Address;
 import org.hl7.fhir.r4.model.Bundle;
 import org.hl7.fhir.r4.model.Coding;
@@ -456,6 +458,31 @@ public class PatientService {
         PatientAggregateEntity found = patientRepo.findById(id)
                 .orElseThrow(() -> new NoSuchElementException("Patient not found: " + id));
         return resolveSurviving(found);
+    }
+
+    /**
+     * Reads a patient within the authenticated facility, including one-hop surviving-record
+     * resolution. A missing or foreign record (including an invalid merge pointer) is not
+     * distinguishable to the caller.
+     */
+    @Transactional(readOnly = true)
+    @ClinicalAudit(action = "PATIENT_READ", resourceType = "Patient")
+    public PatientAggregateEntity getPatientByIdInFacility(UUID id, UUID facilityId) {
+        if (facilityId == null || !FacilityContext.getFacilityId().filter(facilityId::equals).isPresent()) {
+            throw new AccessDeniedException("Active facility scope required");
+        }
+        PatientAggregateEntity found = requireScopedPatient(id, facilityId);
+        UUID pointer = found.getSurvivingPatientId();
+        if (!found.isGoldenRecord() && pointer != null) {
+            return requireScopedPatient(pointer, facilityId);
+        }
+        return found;
+    }
+
+    private PatientAggregateEntity requireScopedPatient(UUID id, UUID facilityId) {
+        return patientRepo.findByIdAndFacilityId(id, facilityId)
+                .filter(patient -> facilityId.equals(patient.getFacilityId()) && id.equals(patient.getId()))
+                .orElseThrow(() -> new NoSuchElementException("Patient not found"));
     }
 
     @Transactional(readOnly = true)

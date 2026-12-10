@@ -224,8 +224,9 @@ public class IdentityMatchingController {
             @RequestParam("leftPatientId") UUID leftPatientId,
             @RequestParam("rightPatientId") UUID rightPatientId) {
 
-        PatientAggregateEntity left = patientService.getPatientById(leftPatientId);
-        PatientAggregateEntity right = patientService.getPatientById(rightPatientId);
+        UUID facilityId = requireMatchFacility(null, null);
+        PatientAggregateEntity left = patientService.getPatientByIdInFacility(leftPatientId, facilityId);
+        PatientAggregateEntity right = patientService.getPatientByIdInFacility(rightPatientId, facilityId);
         return ResponseEntity.ok(identityMatchingService.computeProbabilisticScore(left, right));
     }
 
