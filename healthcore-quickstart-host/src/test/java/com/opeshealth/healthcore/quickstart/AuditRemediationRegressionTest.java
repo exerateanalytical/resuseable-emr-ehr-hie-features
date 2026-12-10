@@ -223,7 +223,7 @@ class AuditRemediationRegressionTest {
     // -------------------------------------------------------------------------
 
     @Test
-    void finding03_fhirTransactionPersistsRealPatientAndBatchRejectsUnsupportedEntries() {
+    void finding03_fhirTransactionPersistsRealPatientAndBatchRejectsUnsupportedEntries() throws Exception {
         UUID facId = UUID.randomUUID();
         FacilityContext.setFacilityId(facId);
 
@@ -260,7 +260,13 @@ class AuditRemediationRegressionTest {
                   "type": "batch",
                   "entry": [
                     {
-                      "resource": {"resourceType": "MedicationRequest"},
+                      "resource": {
+                        "resourceType": "MedicationRequest",
+                        "status": "active",
+                        "intent": "order",
+                        "medicationCodeableConcept": {"text": "Synthetic medication"},
+                        "subject": {"reference": "Patient/synthetic"}
+                      },
                       "request": {"method": "POST", "url": "MedicationRequest"}
                     }
                   ]
@@ -270,6 +276,30 @@ class AuditRemediationRegressionTest {
         assertTrue(batchResp.contains("501 Not Implemented"));
         assertTrue(batchResp.contains("OperationOutcome"));
         assertFalse(batchResp.contains("200 OK"));
+        var batch = new ObjectMapper().readTree(batchResp);
+        assertEquals("batch-response", batch.path("type").asText());
+        assertEquals(1, batch.path("entry").size());
+        var rejection = batch.path("entry").get(0).path("response");
+        assertEquals("501 Not Implemented", rejection.path("status").asText());
+        assertEquals("OperationOutcome", rejection.path("outcome").path("resourceType").asText());
+        assertEquals("not-supported", rejection.path("outcome").path("issue").get(0).path("code").asText());
+
+        // Missing payload is malformed, not an unsupported nonempty FHIR resource.
+        String missingPayloadBatch = """
+                {"resourceType":"Bundle","type":"batch","entry":[
+                  {"request":{"method":"POST","url":"MedicationRequest"}}
+                ]}
+                """;
+        var malformed = new ObjectMapper().readTree(service.processFhirTransactionBundle(missingPayloadBatch));
+        assertEquals(1, malformed.path("entry").size());
+        var malformedResponse = malformed.path("entry").get(0).path("response");
+        assertEquals("400 Bad Request", malformedResponse.path("status").asText());
+        assertEquals("OperationOutcome", malformedResponse.path("outcome").path("resourceType").asText());
+
+        assertThrows(UnsupportedOperationException.class, () ->
+                service.processFhirTransactionBundle(unsupportedBatch.replace("\"type\": \"batch\"", "\"type\": \"transaction\"")));
+        // Neither rejected batch nor unsupported transaction may add Patient writes.
+        verify(patientRepo, times(1)).save(any(PatientAggregateEntity.class));
     }
 
     // -------------------------------------------------------------------------
