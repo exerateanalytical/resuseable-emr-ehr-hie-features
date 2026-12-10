@@ -1320,6 +1320,9 @@ class HealthCoreDomainSafetyTest {
         PatientService service = new PatientService(patRepo, identRepo, demoRepo);
         PatientController controller = new PatientController(service);
         UUID facId = UUID.randomUUID();
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
 
         // Validation rejects missing HumanName, invalid email, and future birthDate
         assertThrows(IllegalArgumentException.class, () ->
@@ -1472,6 +1475,34 @@ class HealthCoreDomainSafetyTest {
         ResponseEntity<Void> deactivated = controller.deactivatePatient(judeId);
         assertEquals(204, deactivated.getStatusCode().value());
         assertFalse(service.getPatientById(judeId).isActive());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void patientCreateForwardsOnlyActiveFacilityToValidationService() {
+        var service = org.mockito.Mockito.mock(PatientService.class);
+        var controller = new PatientController(service);
+        UUID active = UUID.randomUUID();
+        var validationFailure = new IllegalArgumentException("synthetic validation rejection");
+        org.mockito.Mockito.when(service.createFromFhirJson(active, "{}")).thenThrow(validationFailure);
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(active);
+            for (UUID query : new UUID[]{null, active}) {
+                for (UUID header : new UUID[]{null, active}) {
+                    assertSame(validationFailure, assertThrows(IllegalArgumentException.class,
+                            () -> controller.createPatient(query, header, "{}")));
+                }
+            }
+            org.mockito.Mockito.verify(service, org.mockito.Mockito.times(4)).createFromFhirJson(active, "{}");
+            org.mockito.Mockito.verifyNoMoreInteractions(service);
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
     }
 
     @Test
