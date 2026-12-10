@@ -4080,7 +4080,7 @@ class HealthCoreDomainSafetyTest {
                     case "findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc" -> patStore.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && e.isActive())
                             .toList();
-                    default -> new ArrayList<>(patStore.values());
+                    default -> throw new UnsupportedOperationException(m.getName());
                 });
 
         PatientService patientService = new PatientService(patRepo);
@@ -4091,18 +4091,18 @@ class HealthCoreDomainSafetyTest {
 
         UUID facilityId = UUID.randomUUID();
 
-        // 1. Seed three patients: two near-duplicate records for the same patient ("Nshome Jude" vs "Nshomé Jud")
-        //    and one distinct patient ("Mbarga Clarisse")
+        // 1. Seed three patients: two near-duplicate records for the same patient ("Tavero Luma" vs "Taveró Lum")
+        //    and one distinct patient ("Zelqua Fiona")
         Patient p1 = patientService.createFromFhirJson(facilityId, """
                 {
                   "resourceType": "Patient",
                   "identifier": [{"system": "urn:opes:mrn", "value": "MRN-DUP-101"}],
-                  "name": [{"family": "Nshome", "given": ["Jude", "Emmanuel"]}],
+                  "name": [{"family": "Tavero", "given": ["Luma", "Example"]}],
                   "gender": "male",
                   "birthDate": "1988-04-11",
                   "telecom": [
-                    {"system": "phone", "value": "+237 677-11-22-33"},
-                    {"system": "email", "value": "jude.nshome@opeshealthsystems.com"}
+                    {"system": "phone", "value": "+1 202-555-0101"},
+                    {"system": "email", "value": "duplicate@example.invalid"}
                   ]
                 }
                 """);
@@ -4112,12 +4112,12 @@ class HealthCoreDomainSafetyTest {
                 {
                   "resourceType": "Patient",
                   "identifier": [{"system": "urn:opes:mrn", "value": "MRN-DUP-102"}],
-                  "name": [{"family": "Nshomé", "given": ["Jud", "E"]}],
+                  "name": [{"family": "Taveró", "given": ["Lum", "E"]}],
                   "gender": "male",
                   "birthDate": "1988-04-11",
                   "telecom": [
-                    {"system": "phone", "value": "677112233"},
-                    {"system": "email", "value": "jude.nshome@opeshealthsystems.com"}
+                    {"system": "phone", "value": "2025550101"},
+                    {"system": "email", "value": "duplicate@example.invalid"}
                   ]
                 }
                 """);
@@ -4127,90 +4127,125 @@ class HealthCoreDomainSafetyTest {
                 {
                   "resourceType": "Patient",
                   "identifier": [{"system": "urn:opes:mrn", "value": "MRN-DIST-201"}],
-                  "name": [{"family": "Mbarga", "given": ["Clarisse"]}],
+                  "name": [{"family": "Zelqua", "given": ["Fiona"]}],
                   "gender": "female",
                   "birthDate": "1995-09-23",
-                  "telecom": [{"system": "phone", "value": "+237699887766"}]
+                  "telecom": [{"system": "phone", "value": "+1 202-555-0199"}]
                 }
                 """);
         UUID p3Id = UUID.fromString(p3.getIdElement().getIdPart());
 
-        // 2. Verify Jaro-Winkler and Damerau-Levenshtein string similarity & pairwise score
-        assertTrue(com.opeshealth.healthcore.quickstart.service.IdentityMatchingService
-                .jaroWinklerSimilarity("Nshome", "Nshomé") >= 0.99);
-        assertTrue(com.opeshealth.healthcore.quickstart.service.IdentityMatchingService
-                .damerauLevenshteinSimilarity("Nshome", "Nshoeme") > 0.80);
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        var foreignFacility = UUID.randomUUID();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertEquals(403, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> controller.scanDatabaseForDuplicates(facilityId, facilityId, false, 0.65, null))
+                    .getStatusCode().value());
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            assertEquals(403, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> controller.scanDatabaseForDuplicates(foreignFacility, foreignFacility, false, 0.65, null))
+                    .getStatusCode().value());
+            assertEquals(403, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> controller.scanDatabaseForDuplicates(facilityId, facilityId, true, 0.65, null))
+                    .getStatusCode().value());
+            assertTrue(matchingService.listDuplicateFlags(facilityId, null).isEmpty());
+            assertEquals(3, patStore.size());
+            assertTrue(patStore.values().stream().allMatch(PatientAggregateEntity::isActive));
 
-        var pairwise = controller.compareTwoPatients(p1Id, p2Id).getBody();
-        assertNotNull(pairwise);
-        assertTrue(pairwise.compositeProbability() >= 0.85);
-        assertFalse(pairwise.fieldBreakdown().isEmpty());
+            // 2. Verify Jaro-Winkler and Damerau-Levenshtein string similarity & pairwise score
+            assertTrue(com.opeshealth.healthcore.quickstart.service.IdentityMatchingService
+                    .jaroWinklerSimilarity("Tavero", "Taveró") >= 0.99);
+            assertTrue(com.opeshealth.healthcore.quickstart.service.IdentityMatchingService
+                    .damerauLevenshteinSimilarity("Tavero", "Taveero") > 0.80);
 
-        var distinctPairwise = controller.compareTwoPatients(p1Id, p3Id).getBody();
-        assertNotNull(distinctPairwise);
-        assertTrue(distinctPairwise.compositeProbability() < 0.35);
+            var pairwise = controller.compareTwoPatients(p1Id, p2Id).getBody();
+            assertNotNull(pairwise);
+            assertTrue(pairwise.compositeProbability() >= 0.85);
+            assertFalse(pairwise.fieldBreakdown().isEmpty());
 
-        // 3. Execute HL7 FHIR R4 POST /api/v1/fhir/Patient/$match operation
-        MockHttpServletRequest matchReq = new MockHttpServletRequest("POST", "/api/v1/fhir/Patient/$match");
-        ResponseEntity<String> fhirMatchBundleResp = controller.fhirPatientMatchOperation(
-                facilityId,
-                false,
-                10,
-                true,
-                """
-                {
-                  "resourceType": "Parameters",
-                  "parameter": [
+            var distinctPairwise = controller.compareTwoPatients(p1Id, p3Id).getBody();
+            assertNotNull(distinctPairwise);
+            assertTrue(distinctPairwise.compositeProbability() < 0.35);
+
+            // 3. Execute HL7 FHIR R4 POST /api/v1/fhir/Patient/$match operation
+            MockHttpServletRequest matchReq = new MockHttpServletRequest("POST", "/api/v1/fhir/Patient/$match");
+            ResponseEntity<String> fhirMatchBundleResp = controller.fhirPatientMatchOperation(
+                    facilityId,
+                    false,
+                    10,
+                    true,
+                    """
                     {
-                      "name": "resource",
-                      "resource": {
-                        "resourceType": "Patient",
-                        "name": [{"family": "Nshome", "given": ["Jude"]}],
-                        "gender": "male",
-                        "birthDate": "1988-04-11",
-                        "telecom": [{"system": "phone", "value": "677112233"}]
-                      }
-                    },
-                    {"name": "count", "valueInteger": 5}
-                  ]
-                }
-                """,
-                matchReq
-        );
-        assertEquals(200, fhirMatchBundleResp.getStatusCode().value());
-        String matchBundleJson = Objects.requireNonNull(fhirMatchBundleResp.getBody());
-        assertTrue(matchBundleJson.contains("\"type\": \"searchset\""));
-        assertTrue(matchBundleJson.contains("http://hl7.org/fhir/StructureDefinition/match-grade"));
+                      "resourceType": "Parameters",
+                      "parameter": [
+                        {
+                          "name": "resource",
+                          "resource": {
+                            "resourceType": "Patient",
+                            "name": [{"family": "Tavero", "given": ["Luma"]}],
+                            "gender": "male",
+                            "birthDate": "1988-04-11",
+                            "telecom": [{"system": "phone", "value": "2025550101"}]
+                          }
+                        },
+                        {"name": "count", "valueInteger": 5}
+                      ]
+                    }
+                    """,
+                    matchReq
+            );
+            assertEquals(200, fhirMatchBundleResp.getStatusCode().value());
+            String matchBundleJson = Objects.requireNonNull(fhirMatchBundleResp.getBody());
+            assertTrue(matchBundleJson.contains("\"type\": \"searchset\""));
+            assertTrue(matchBundleJson.contains("http://hl7.org/fhir/StructureDefinition/match-grade"));
 
-        // 4. Scan the FHIR database for duplicate patient records and verify p1 <-> p2 is flagged for manual resolution
-        ResponseEntity<com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateDatabaseScanSummary> scanResp =
-                controller.scanDatabaseForDuplicates(facilityId, facilityId, true, 0.65, matchReq);
-        assertEquals(200, scanResp.getStatusCode().value());
-        var scanSummary = Objects.requireNonNull(scanResp.getBody());
-        assertEquals(3, scanSummary.totalActivePatientsScanned());
-        assertEquals(1, scanSummary.flaggedPairs().size());
+            // 4. Scan the FHIR database for duplicate patient records and verify p1 <-> p2 is flagged for manual resolution
+            ResponseEntity<com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateDatabaseScanSummary> scanResp =
+                    controller.scanDatabaseForDuplicates(facilityId, facilityId, false, 0.65, matchReq);
+            assertEquals(200, scanResp.getStatusCode().value());
+            var scanSummary = Objects.requireNonNull(scanResp.getBody());
+            assertEquals(facilityId, scanSummary.facilityId());
+            assertFalse(scanSummary.crossFacilityScan());
+            assertEquals(3, scanSummary.totalActivePatientsScanned());
+            assertEquals(1, scanSummary.flaggedPairs().size());
 
-        var flaggedPair = scanSummary.flaggedPairs().get(0);
-        assertEquals(
-                com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateFlagStatus.PENDING_MANUAL_RESOLUTION,
-                flaggedPair.status());
-        assertTrue(flaggedPair.compositeProbability() >= 0.85);
+            var flaggedPair = scanSummary.flaggedPairs().get(0);
+            assertEquals(
+                    com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateFlagStatus.PENDING_MANUAL_RESOLUTION,
+                    flaggedPair.status());
+            assertTrue(flaggedPair.compositeProbability() >= 0.85);
 
-        // 5. Resolve the flagged duplicate manually via CONFIRM_DUPLICATE_AND_MERGE (surviving = p1Id, retired = p2Id)
-        var resolveMergeReq = new com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.ManualResolutionRequest(
-                com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.ManualResolutionAction.CONFIRM_DUPLICATE_AND_MERGE,
-                p1Id,
-                "steward.douala@opeshealthsystems.com",
-                "Verified identical national ID and subscriber phone number; merged MRN-DUP-102 into MRN-DUP-101"
-        );
-        var resolvedFlag = controller.resolveDuplicateFlag(flaggedPair.flagId(), resolveMergeReq, matchReq).getBody();
-        assertNotNull(resolvedFlag);
-        assertEquals(
-                com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateFlagStatus.RESOLVED_MERGED,
-                resolvedFlag.status());
-        assertEquals(p1Id, resolvedFlag.survivingPatientId());
-        assertEquals(p2Id, resolvedFlag.retiredDuplicatePatientId());
-        assertFalse(patientService.getPatientById(p2Id).isActive());
+            // 5. Resolve the flagged duplicate manually via CONFIRM_DUPLICATE_AND_MERGE (surviving = p1Id, retired = p2Id)
+            var resolveMergeReq = new com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.ManualResolutionRequest(
+                    com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.ManualResolutionAction.CONFIRM_DUPLICATE_AND_MERGE,
+                    p1Id,
+                    "steward@example.invalid",
+                    "Synthetic steward reviewed matching demographics and test telephone; merged MRN-DUP-102 into MRN-DUP-101"
+            );
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignFacility);
+            assertThrows(java.util.NoSuchElementException.class, () -> controller.getDuplicateFlag(flaggedPair.flagId()));
+            assertThrows(java.util.NoSuchElementException.class,
+                    () -> controller.resolveDuplicateFlag(flaggedPair.flagId(), resolveMergeReq, matchReq));
+            assertTrue(patStore.get(p1Id).isActive());
+            assertTrue(patStore.get(p2Id).isActive());
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            assertEquals(com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateFlagStatus.PENDING_MANUAL_RESOLUTION,
+                    matchingService.getDuplicateFlag(flaggedPair.flagId()).status());
+            var resolvedFlag = controller.resolveDuplicateFlag(flaggedPair.flagId(), resolveMergeReq, matchReq).getBody();
+            assertNotNull(resolvedFlag);
+            assertEquals(
+                    com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateFlagStatus.RESOLVED_MERGED,
+                    resolvedFlag.status());
+            assertEquals(p1Id, resolvedFlag.survivingPatientId());
+            assertEquals(p2Id, resolvedFlag.retiredDuplicatePatientId());
+            assertFalse(patientService.getPatientById(p2Id).isActive());
+            assertTrue(patientService.getPatientById(p1Id).isActive());
+            assertTrue(patientService.getPatientById(p3Id).isActive());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            priorFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
     }
 
     @Test
