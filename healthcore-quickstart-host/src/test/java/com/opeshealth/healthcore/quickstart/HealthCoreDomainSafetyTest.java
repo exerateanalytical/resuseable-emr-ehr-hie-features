@@ -3850,7 +3850,8 @@ class HealthCoreDomainSafetyTest {
                         practitioners.put(e.getId(), e);
                         yield e;
                     }
-                    case "findById" -> Optional.ofNullable(practitioners.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(practitioners.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
                     default -> throw new UnsupportedOperationException(m.getName());
                 });
         Map<UUID, EncounterEntity> encounters = new LinkedHashMap<>();
@@ -3912,6 +3913,23 @@ class HealthCoreDomainSafetyTest {
             pract.setGender("male");
             pract.setActive(true);
             PractitionerEntity savedPract = practitionerService.createPractitioner(pract);
+
+            // A practitioner ID from another facility must not resolve or initiate a cohort export.
+            UUID foreignFacility = UUID.randomUUID();
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignFacility);
+            try {
+                assertThrows(NoSuchElementException.class,
+                        () -> practitionerService.getPractitionerById(savedPract.getId()));
+                assertThrows(NoSuchElementException.class,
+                        () -> controller.kickOffPractitionerCohortExport(
+                                savedPract.getId(), "Patient", null, "application/fhir+ndjson",
+                                null, false, foreignFacility, foreignFacility, "respond-async",
+                                new MockHttpServletResponse()));
+            } finally {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            }
+            assertEquals(savedPract.getId(), practitionerService.getPractitionerById(savedPract.getId()).getId());
+
 
             Patient pat1 = patientService.createFromFhirJson(facilityId, """
                     {"resourceType":"Patient","active":true,"name":[{"family":"Ekambi","given":["Marie"]}],"gender":"female","birthDate":"1988-04-12"}
