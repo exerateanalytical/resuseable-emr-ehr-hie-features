@@ -313,7 +313,8 @@ public class FhirGraphQlController {
     @MutationMapping
     @PreAuthorize("hasAuthority('PERM_patient:write') or hasAuthority('PERM_facility:manage')")
     public GqlDeactivationResult deactivatePatient(@Argument UUID id) {
-        PatientAggregateEntity saved = patientService.deactivatePatient(id);
+        UUID facility = requireFacility(null);
+        PatientAggregateEntity saved = patientService.deactivatePatientInFacility(id, facility);
         return new GqlDeactivationResult(
                 saved.getId().toString(),
                 "Patient",

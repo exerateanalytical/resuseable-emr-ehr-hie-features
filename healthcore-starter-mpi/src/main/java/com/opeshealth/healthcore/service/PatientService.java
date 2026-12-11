@@ -634,7 +634,17 @@ public class PatientService {
     @Transactional
     @ClinicalAudit(action = "PATIENT_DEACTIVATE", resourceType = "Patient")
     public PatientAggregateEntity deactivatePatient(UUID id) {
-        PatientAggregateEntity existing = getPatientById(id);
+        return deactivateResolvedPatient(getPatientById(id));
+    }
+
+    /** Deactivates only a patient resolved within the trusted active facility. */
+    @Transactional
+    @ClinicalAudit(action = "PATIENT_DEACTIVATE", resourceType = "Patient")
+    public PatientAggregateEntity deactivatePatientInFacility(UUID id, UUID facilityId) {
+        return deactivateResolvedPatient(getPatientByIdInFacility(id, facilityId));
+    }
+
+    private PatientAggregateEntity deactivateResolvedPatient(PatientAggregateEntity existing) {
         existing.setActive(false);
         existing.setUpdatedAt(Instant.now());
         PatientAggregateEntity saved = patientRepo.save(existing);

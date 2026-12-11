@@ -350,6 +350,75 @@ class FhirGraphQlFacilityScopeRegressionTest {
         verifyNoMoreInteractions(repo, identifiers);
     }
 
+    @Test void patientDeactivationRequiresTrustedFacilityBeforeAnyRepositoryAccess() {
+        var repo = mock(PatientRepository.class);
+        var service = new PatientService(repo);
+        var realController = new FhirGraphQlController(service, practitioners, encounters, observations, cds);
+        assertThrows(AccessDeniedException.class, () -> realController.deactivatePatient(PATIENT));
+        assertThrows(AccessDeniedException.class, () -> service.deactivatePatientInFacility(PATIENT, ACTIVE));
+        FacilityContext.setFacilityId(ACTIVE);
+        assertThrows(AccessDeniedException.class, () -> service.deactivatePatientInFacility(PATIENT, FOREIGN));
+        verifyNoInteractions(repo);
+    }
+
+    @Test void patientDeactivationRejectsForeignMissingAndIncorrectRepositoryResponse() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var repo = mock(PatientRepository.class);
+        var realController = new FhirGraphQlController(
+                new PatientService(repo), practitioners, encounters, observations, cds);
+        var foreign = syntheticPatient(PATIENT, FOREIGN);
+        when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.empty(), Optional.of(foreign));
+        assertThrows(NoSuchElementException.class, () -> realController.deactivatePatient(PATIENT));
+        assertThrows(NoSuchElementException.class, () -> realController.deactivatePatient(PATIENT));
+        assertTrue(foreign.isActive());
+        verify(repo, times(2)).findByIdAndFacilityId(PATIENT, ACTIVE);
+        verifyNoMoreInteractions(repo);
+    }
+
+    @Test void patientDeactivationRejectsForeignSurvivorWithoutMutation() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var repo = mock(PatientRepository.class);
+        var realController = new FhirGraphQlController(
+                new PatientService(repo), practitioners, encounters, observations, cds);
+        UUID survivorId = new UUID(0, 301);
+        var alias = syntheticPatient(PATIENT, ACTIVE);
+        alias.setGoldenRecord(false);
+        alias.setSurvivingPatientId(survivorId);
+        var foreign = syntheticPatient(survivorId, FOREIGN);
+        when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.of(alias));
+        when(repo.findByIdAndFacilityId(survivorId, ACTIVE)).thenReturn(Optional.of(foreign));
+        assertThrows(NoSuchElementException.class, () -> realController.deactivatePatient(PATIENT));
+        assertTrue(alias.isActive());
+        assertTrue(foreign.isActive());
+        verify(repo).findByIdAndFacilityId(PATIENT, ACTIVE);
+        verify(repo).findByIdAndFacilityId(survivorId, ACTIVE);
+        verifyNoMoreInteractions(repo);
+    }
+
+    @Test void patientDeactivationUpdatesOnlyAuthorizedLocalSurvivor() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var repo = mock(PatientRepository.class);
+        var realController = new FhirGraphQlController(
+                new PatientService(repo), practitioners, encounters, observations, cds);
+        UUID survivorId = new UUID(0, 302);
+        var alias = syntheticPatient(PATIENT, ACTIVE);
+        alias.setGoldenRecord(false);
+        alias.setSurvivingPatientId(survivorId);
+        var survivor = syntheticPatient(survivorId, ACTIVE);
+        when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.of(alias));
+        when(repo.findByIdAndFacilityId(survivorId, ACTIVE)).thenReturn(Optional.of(survivor));
+        when(repo.save(survivor)).thenReturn(survivor);
+        var result = realController.deactivatePatient(PATIENT);
+        assertEquals(survivorId.toString(), result.id());
+        assertEquals("inactive", result.status());
+        assertTrue(alias.isActive());
+        assertFalse(survivor.isActive());
+        verify(repo).findByIdAndFacilityId(PATIENT, ACTIVE);
+        verify(repo).findByIdAndFacilityId(survivorId, ACTIVE);
+        verify(repo).save(survivor);
+        verifyNoMoreInteractions(repo);
+    }
+
     private static PatientAggregateEntity syntheticPatient(UUID id, UUID facility) {
         var patient = new PatientAggregateEntity();
         patient.setId(id);
