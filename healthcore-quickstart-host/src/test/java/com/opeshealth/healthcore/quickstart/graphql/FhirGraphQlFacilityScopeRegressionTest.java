@@ -419,6 +419,82 @@ class FhirGraphQlFacilityScopeRegressionTest {
         verifyNoMoreInteractions(repo);
     }
 
+    private static PatientUpdateInput patientUpdate(UUID facility) {
+        return new PatientUpdateInput(facility, "Updated", null, null, null, null, null, null, null);
+    }
+
+    @Test void patientUpdateRejectsMissingOrConflictingFacilityBeforeServiceAccess() {
+        assertThrows(AccessDeniedException.class, () -> controller.updatePatient(PATIENT, patientUpdate(ACTIVE), null));
+        FacilityContext.setFacilityId(ACTIVE);
+        assertThrows(AccessDeniedException.class, () -> controller.updatePatient(PATIENT, patientUpdate(FOREIGN), null));
+        verifyNoInteractions(patients);
+    }
+
+    @Test void scopedPatientPatchRejectsForeignAndMissingRecordsBeforePatchOrMutation() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var repo = mock(PatientRepository.class);
+        var service = new PatientService(repo);
+        java.util.function.Function<org.hl7.fhir.r4.model.Patient, String> patch = p -> {
+            fail("Unauthorized patch must not execute");
+            return null;
+        };
+        assertThrows(AccessDeniedException.class, () -> service.patchFhirPatientInFacility(PATIENT, FOREIGN, null, patch));
+        var foreign = syntheticPatient(PATIENT, FOREIGN);
+        when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.empty(), Optional.of(foreign));
+        assertThrows(NoSuchElementException.class, () -> service.patchFhirPatientInFacility(PATIENT, ACTIVE, null, patch));
+        assertThrows(NoSuchElementException.class, () -> service.patchFhirPatientInFacility(PATIENT, ACTIVE, null, patch));
+        assertEquals("Synthetic", foreign.getFamilyName());
+        verify(repo, times(2)).findByIdAndFacilityId(PATIENT, ACTIVE);
+        verifyNoMoreInteractions(repo);
+    }
+
+    @Test void scopedPatientPatchRejectsForeignSurvivorAndStaleVersionBeforePatch() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var repo = mock(PatientRepository.class);
+        var service = new PatientService(repo);
+        UUID survivorId = new UUID(0, 303);
+        var alias = syntheticPatient(PATIENT, ACTIVE);
+        alias.setGoldenRecord(false);
+        alias.setSurvivingPatientId(survivorId);
+        var foreign = syntheticPatient(survivorId, FOREIGN);
+        var local = syntheticPatient(survivorId, ACTIVE);
+        when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.of(alias));
+        when(repo.findByIdAndFacilityId(survivorId, ACTIVE)).thenReturn(Optional.of(foreign), Optional.of(local));
+        java.util.function.Function<org.hl7.fhir.r4.model.Patient, String> patch = p -> {
+            fail("Rejected patch must not execute");
+            return null;
+        };
+        assertThrows(NoSuchElementException.class, () -> service.patchFhirPatientInFacility(PATIENT, ACTIVE, null, patch));
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> service.patchFhirPatientInFacility(PATIENT, ACTIVE, Long.toString(local.getVersion() + 1), patch));
+        assertEquals("Synthetic", local.getFamilyName());
+        verify(repo, times(2)).findByIdAndFacilityId(PATIENT, ACTIVE);
+        verify(repo, times(2)).findByIdAndFacilityId(survivorId, ACTIVE);
+        verifyNoMoreInteractions(repo);
+    }
+
+    @Test void patientUpdateDelegatesPartialChangeAndVersionToScopedService() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var existing = new org.hl7.fhir.r4.model.Patient();
+        existing.setId(PATIENT.toString());
+        existing.setActive(true);
+        existing.addName().setFamily("Synthetic").addGiven("Patient");
+        when(patients.patchFhirPatientInFacility(eq(PATIENT), eq(ACTIVE), eq("0"), any()))
+                .thenAnswer(invocation -> {
+                    java.util.function.Function<org.hl7.fhir.r4.model.Patient, String> patch = invocation.getArgument(3);
+                    var updated = ca.uhn.fhir.context.FhirContext.forR4().newJsonParser()
+                            .parseResource(org.hl7.fhir.r4.model.Patient.class, patch.apply(existing));
+                    assertEquals("Updated", updated.getNameFirstRep().getFamily());
+                    assertEquals("Patient", updated.getNameFirstRep().getGivenAsSingleString());
+                    assertTrue(updated.getActive());
+                    return updated;
+                });
+        var result = controller.updatePatient(PATIENT, patientUpdate(null), "0");
+        assertEquals(ACTIVE.toString(), result.facilityId());
+        verify(patients).patchFhirPatientInFacility(eq(PATIENT), eq(ACTIVE), eq("0"), any());
+        verifyNoMoreInteractions(patients);
+    }
+
     private static PatientAggregateEntity syntheticPatient(UUID id, UUID facility) {
         var patient = new PatientAggregateEntity();
         patient.setId(id);

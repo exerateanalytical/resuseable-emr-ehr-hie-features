@@ -612,7 +612,22 @@ public class PatientService {
     @Transactional
     @ClinicalAudit(action = "PATIENT_UPDATE_FHIR", resourceType = "Patient")
     public Patient updateFromFhirJson(UUID id, String fhirPatientJson, String ifMatchHeader) {
-        PatientAggregateEntity existing = getPatientById(id);
+        return updateResolvedFhirPatient(getPatientById(id), fhirPatientJson, ifMatchHeader);
+    }
+
+    /** Applies a partial FHIR update to the same facility-authorized aggregate that was hydrated. */
+    @Transactional
+    @ClinicalAudit(action = "PATIENT_UPDATE_FHIR", resourceType = "Patient")
+    public Patient patchFhirPatientInFacility(UUID id, UUID facilityId, String ifMatchHeader,
+            java.util.function.Function<Patient, String> patch) {
+        PatientAggregateEntity existing = getPatientByIdInFacility(id, facilityId);
+        enforceIfMatch(existing, ifMatchHeader);
+        String json = Objects.requireNonNull(patch, "patch").apply(hydrateFhirPatient(existing, null));
+        return updateResolvedFhirPatient(existing, json, ifMatchHeader);
+    }
+
+    private Patient updateResolvedFhirPatient(PatientAggregateEntity existing, String fhirPatientJson,
+            String ifMatchHeader) {
         enforceIfMatch(existing, ifMatchHeader);
 
         Patient incoming = parseFhirPatient(fhirPatientJson);

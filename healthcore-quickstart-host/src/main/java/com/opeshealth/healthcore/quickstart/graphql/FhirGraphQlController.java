@@ -303,11 +303,10 @@ public class FhirGraphQlController {
         if (input == null) {
             throw new IllegalArgumentException("PatientUpdateInput must not be null");
         }
-        PatientAggregateEntity entity = patientService.getPatientById(id);
-        Patient existingFhir = patientService.getFhirPatientById(id);
-        String json = FhirGraphQlTypes.toFhirPatientUpdateJson(existingFhir, input);
-        Patient updated = patientService.updateFromFhirJson(id, json, expectedVersion);
-        return FhirGraphQlTypes.fromFhirPatient(updated, entity.getFacilityId());
+        UUID facility = requireFacility(input.facilityId());
+        Patient updated = patientService.patchFhirPatientInFacility(id, facility, expectedVersion,
+                existing -> FhirGraphQlTypes.toFhirPatientUpdateJson(existing, input));
+        return FhirGraphQlTypes.fromFhirPatient(updated, facility);
     }
 
     @MutationMapping
