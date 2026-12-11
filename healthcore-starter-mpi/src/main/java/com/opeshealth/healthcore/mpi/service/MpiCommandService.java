@@ -388,6 +388,33 @@ public class MpiCommandService {
         PatientAggregateEntity survivor = patientRepo.findById(survivingId)
                 .orElseThrow(() -> new NoSuchElementException("Surviving patient not found: " + survivingId));
 
+        return persistMerge(facilityId, sourceId, survivingId, source, survivor, mergedBy, reason);
+    }
+
+    /** Facility-authorized merge for the REST boundary. Both records must be authorized before any mutation. */
+    @Transactional
+    @ClinicalAudit(action = "MPI_MERGE_PATIENT", resourceType = "Patient")
+    public PatientMergeHistoryEntity mergePatientsInFacility(
+            UUID facilityId, UUID sourceId, UUID survivingId, String mergedBy, String reason) {
+        if (facilityId == null || !FacilityContext.getFacilityId().filter(facilityId::equals).isPresent()) {
+            throw new SecurityException("Facility scope required");
+        }
+        if (sourceId == null || survivingId == null || Objects.equals(sourceId, survivingId)) {
+            throw new IllegalArgumentException("Distinct source and surviving patient IDs are required");
+        }
+        PatientAggregateEntity source = requireMergePatient(facilityId, sourceId);
+        PatientAggregateEntity survivor = requireMergePatient(facilityId, survivingId);
+        return persistMerge(facilityId, sourceId, survivingId, source, survivor, mergedBy, reason);
+    }
+
+    private PatientAggregateEntity requireMergePatient(UUID facilityId, UUID patientId) {
+        return patientRepo.findByIdAndFacilityId(patientId, facilityId)
+                .filter(patient -> facilityId.equals(patient.getFacilityId()) && patientId.equals(patient.getId()))
+                .orElseThrow(() -> new NoSuchElementException("Patient not found in facility"));
+    }
+
+    private PatientMergeHistoryEntity persistMerge(UUID facilityId, UUID sourceId, UUID survivingId,
+            PatientAggregateEntity source, PatientAggregateEntity survivor, String mergedBy, String reason) {
         source.setGoldenRecord(false);
         source.setActive(false);
         source.setSurvivingPatientId(survivor.getId());

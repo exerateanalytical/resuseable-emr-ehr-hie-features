@@ -134,7 +134,11 @@ public class FhirPatientController {
             @RequestParam UUID survivingId,
             @RequestParam String mergedBy,
             @RequestParam(defaultValue = "Duplicate registration") String reason) {
-        return mpiService.mergePatients(facilityId, sourceId, survivingId, mergedBy, reason);
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility == null || !activeFacility.equals(facilityId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Facility scope required");
+        }
+        return mpiService.mergePatientsInFacility(activeFacility, sourceId, survivingId, mergedBy, reason);
     }
 
     @PostMapping("/api/v1/mpi/patients/unmerge")
