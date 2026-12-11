@@ -165,11 +165,22 @@ public class FhirPatientController {
     }
 
     @GetMapping(value = "/fhir/r4/Patient/{id}", produces = "application/fhir+json")
+    @PreAuthorize("hasAuthority('PERM_patient:read')")
     @Operation(summary = "Read HL7 FHIR R4 Patient resource with ETag")
     public ResponseEntity<String> readFhirPatient(@PathVariable UUID id) {
-        PatientAggregateEntity entity = patientRepository.findById(id)
-                .map(mpiService::resolveSurviving)
+        UUID facilityId = FacilityContext.getFacilityId().orElse(null);
+        if (facilityId == null) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        PatientAggregateEntity entity = patientRepository.findByIdAndFacilityId(id, facilityId)
+                .filter(patient -> facilityId.equals(patient.getFacilityId()) && id.equals(patient.getId()))
                 .orElse(null);
+        if (entity != null && !entity.isGoldenRecord() && entity.getSurvivingPatientId() != null) {
+            UUID pointer = entity.getSurvivingPatientId();
+            entity = patientRepository.findByIdAndFacilityId(pointer, facilityId)
+                    .filter(patient -> facilityId.equals(patient.getFacilityId()) && pointer.equals(patient.getId()))
+                    .orElse(null);
+        }
         if (entity == null) {
             return ResponseEntity.notFound().build();
         }
