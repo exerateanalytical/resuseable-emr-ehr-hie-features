@@ -183,6 +183,54 @@ class FhirGraphQlFacilityScopeRegressionTest {
         verifyNoMoreInteractions(repo);
     }
 
+    @Test void patientPageHydratesOnlyWithinTrustedFacilityAndPreservesPagination() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var row = syntheticPatient(PATIENT, ACTIVE);
+        var fhir = new org.hl7.fhir.r4.model.Patient();
+        fhir.setId("Patient/" + PATIENT);
+        fhir.addName().setFamily("Synthetic");
+        when(patients.searchPatients(any())).thenReturn(
+                new PatientService.PatientSearchResult(List.of(row), 7, 2, 1));
+        when(patients.getFhirPatientByIdInFacility(PATIENT, ACTIVE)).thenReturn(fhir);
+
+        GqlPatientConnection page = controller.patients(null, 2, 1);
+        assertEquals(7, page.total());
+        assertEquals(2, page.offset());
+        assertEquals(1, page.count());
+        assertEquals(1, page.items().size());
+        assertEquals(PATIENT.toString(), page.items().get(0).id());
+        assertEquals(ACTIVE.toString(), page.items().get(0).facilityId());
+        verify(patients).searchPatients(argThat(c -> ACTIVE.equals(c.facilityId())));
+        verify(patients).getFhirPatientByIdInFacility(PATIENT, ACTIVE);
+        verifyNoMoreInteractions(patients);
+    }
+
+    @Test void patientPageRejectsForeignOrUnownedRowsBeforeAnyHydration() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var local = syntheticPatient(PATIENT, ACTIVE);
+        var foreign = syntheticPatient(new UUID(0, 106), FOREIGN);
+        var unowned = syntheticPatient(new UUID(0, 107), null);
+        for (var invalid : List.of(foreign, unowned)) {
+            when(patients.searchPatients(any())).thenReturn(
+                    new PatientService.PatientSearchResult(List.of(local, invalid), 2, 0, 20));
+            assertThrows(AccessDeniedException.class, () -> controller.patients(null, 0, 20));
+        }
+        verify(patients, times(2)).searchPatients(argThat(c -> ACTIVE.equals(c.facilityId())));
+        verifyNoMoreInteractions(patients);
+    }
+
+    @Test void patientPageFailsClosedWhenScopedHydrationCannotResolveRecord() {
+        FacilityContext.setFacilityId(ACTIVE);
+        when(patients.searchPatients(any())).thenReturn(
+                new PatientService.PatientSearchResult(List.of(syntheticPatient(PATIENT, ACTIVE)), 1, 0, 20));
+        when(patients.getFhirPatientByIdInFacility(PATIENT, ACTIVE))
+                .thenThrow(new NoSuchElementException("Patient not found"));
+        assertThrows(NoSuchElementException.class, () -> controller.patients(null, 0, 20));
+        verify(patients).searchPatients(argThat(c -> ACTIVE.equals(c.facilityId())));
+        verify(patients).getFhirPatientByIdInFacility(PATIENT, ACTIVE);
+        verifyNoMoreInteractions(patients);
+    }
+
     private static PatientAggregateEntity syntheticPatient(UUID id, UUID facility) {
         var patient = new PatientAggregateEntity();
         patient.setId(id);

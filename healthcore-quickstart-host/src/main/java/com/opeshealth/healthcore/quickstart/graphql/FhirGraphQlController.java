@@ -143,9 +143,17 @@ public class FhirGraphQlController {
                 count != null ? count : 20
         );
         PatientSearchResult result = patientService.searchPatients(criteria);
+        // Validate the entire page before hydrating any record. A mismatched
+        // repository result must not become a partial cross-facility response.
+        for (PatientAggregateEntity patient : result.patients()) {
+            if (patient == null || patient.getId() == null
+                    || !scopedFacility.equals(patient.getFacilityId())) {
+                throw new AccessDeniedException("Patient search result does not match active facility context");
+            }
+        }
         List<GqlPatient> items = result.patients().stream()
                 .map(p -> FhirGraphQlTypes.fromFhirPatient(
-                        patientService.getFhirPatientById(p.getId()), p.getFacilityId()))
+                        patientService.getFhirPatientByIdInFacility(p.getId(), scopedFacility), scopedFacility))
                 .toList();
         return new GqlPatientConnection(result.total(), result.offset(), result.count(), items);
     }
