@@ -497,6 +497,15 @@ public class PatientService {
         return hydrateFhirPatient(entity, null);
     }
 
+    /**
+     * Hydrates the same facility-authorized aggregate without a second unscoped lookup.
+     */
+    @Transactional(readOnly = true)
+    @ClinicalAudit(action = "PATIENT_READ_FHIR", resourceType = "Patient")
+    public Patient getFhirPatientByIdInFacility(UUID id, UUID facilityId) {
+        return hydrateFhirPatient(getPatientByIdInFacility(id, facilityId), null);
+    }
+
     @Transactional(readOnly = true)
     @ClinicalAudit(action = "PATIENT_SEARCH", resourceType = "Patient")
     public PatientSearchResult searchPatients(PatientSearchCriteria criteria) {

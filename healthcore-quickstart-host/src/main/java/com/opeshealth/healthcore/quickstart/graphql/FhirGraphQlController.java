@@ -46,6 +46,7 @@ import org.springframework.stereotype.Controller;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -107,9 +108,7 @@ public class FhirGraphQlController {
     @QueryMapping
     @PreAuthorize("hasAuthority('PERM_patient:read')")
     public GqlPatient patient(@Argument UUID id) {
-        PatientAggregateEntity entity = patientService.getPatientById(id);
-        Patient fhir = patientService.getFhirPatientById(entity.getId());
-        return FhirGraphQlTypes.fromFhirPatient(fhir, entity.getFacilityId());
+        return patientInActiveFacility(id);
     }
 
     @QueryMapping
@@ -508,10 +507,7 @@ public class FhirGraphQlController {
         if (encounter == null || encounter.subject() == null) return null;
         UUID patId = parseReferenceUuid(encounter.subject().reference());
         if (patId == null) return null;
-        return patientService.findPatientById(patId)
-                .map(p -> FhirGraphQlTypes.fromFhirPatient(
-                        patientService.getFhirPatientById(p.getId()), p.getFacilityId()))
-                .orElse(null);
+        return referencedPatientInActiveFacility(patId);
     }
 
     @SchemaMapping(typeName = "FhirEncounter", field = "attendingPractitioner")
@@ -567,10 +563,7 @@ public class FhirGraphQlController {
         if (observation == null || observation.subject() == null) return null;
         UUID patId = parseReferenceUuid(observation.subject().reference());
         if (patId == null) return null;
-        return patientService.findPatientById(patId)
-                .map(p -> FhirGraphQlTypes.fromFhirPatient(
-                        patientService.getFhirPatientById(p.getId()), p.getFacilityId()))
-                .orElse(null);
+        return referencedPatientInActiveFacility(patId);
     }
 
     @SchemaMapping(typeName = "FhirObservation", field = "encounter")
@@ -582,6 +575,21 @@ public class FhirGraphQlController {
         return encounterService.findEncounterById(encId)
                 .map(FhirGraphQlTypes::fromEncounterEntity)
                 .orElse(null);
+    }
+
+    private GqlPatient patientInActiveFacility(UUID id) {
+        UUID facility = requireFacility(null);
+        Patient fhir = patientService.getFhirPatientByIdInFacility(id, facility);
+        return FhirGraphQlTypes.fromFhirPatient(fhir, facility);
+    }
+
+    private GqlPatient referencedPatientInActiveFacility(UUID id) {
+        try {
+            return patientInActiveFacility(id);
+        } catch (NoSuchElementException ex) {
+            // Foreign and missing patient references have the same nullable result.
+            return null;
+        }
     }
 
     private static UUID requirePatientParentFacility(GqlPatient patient) {

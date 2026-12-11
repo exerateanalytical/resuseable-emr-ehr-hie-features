@@ -1,5 +1,7 @@
 package com.opeshealth.healthcore.quickstart.graphql;
 
+import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientAggregateEntity;
+import com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientRepository;
 import com.opeshealth.healthcore.quickstart.graphql.FhirGraphQlTypes.*;
 import com.opeshealth.healthcore.quickstart.service.*;
 import com.opeshealth.healthcore.security.tenant.FacilityContext;
@@ -8,6 +10,8 @@ import org.junit.jupiter.api.*;
 import org.springframework.security.access.AccessDeniedException;
 
 import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -125,5 +129,69 @@ class FhirGraphQlFacilityScopeRegressionTest {
         verify(observations).searchObservations(argThat(c -> ACTIVE.equals(c.facilityId())
                 && ("Patient/" + PATIENT).equals(c.patient())));
         verifyNoInteractions(patients, practitioners, cds);
+    }
+
+    @Test void patientReadRequiresActiveFacilityBeforeAnyRepositoryAccess() {
+        var repo = mock(PatientRepository.class);
+        var realController = new FhirGraphQlController(
+                new PatientService(repo), practitioners, encounters, observations, cds);
+        assertThrows(AccessDeniedException.class, () -> realController.patient(PATIENT));
+        verifyNoInteractions(repo);
+    }
+
+    @Test void patientReadHydratesOnlyTheAuthorizedAggregateIncludingLocalMergePointer() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var repo = mock(PatientRepository.class);
+        var realController = new FhirGraphQlController(
+                new PatientService(repo), practitioners, encounters, observations, cds);
+        UUID survivorId = new UUID(0, 104);
+        var alias = syntheticPatient(PATIENT, ACTIVE);
+        alias.setGoldenRecord(false);
+        alias.setSurvivingPatientId(survivorId);
+        var survivor = syntheticPatient(survivorId, ACTIVE);
+        when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.of(alias));
+        when(repo.findByIdAndFacilityId(survivorId, ACTIVE)).thenReturn(Optional.of(survivor));
+
+        GqlPatient result = realController.patient(PATIENT);
+        assertEquals(survivorId.toString(), result.id());
+        assertEquals(ACTIVE.toString(), result.facilityId());
+        assertEquals("Synthetic", result.name().get(0).family());
+        verify(repo).findByIdAndFacilityId(PATIENT, ACTIVE);
+        verify(repo).findByIdAndFacilityId(survivorId, ACTIVE);
+        verifyNoMoreInteractions(repo);
+    }
+
+    @Test void patientReadRejectsMissingForeignAndForeignMergeTarget() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var repo = mock(PatientRepository.class);
+        var realController = new FhirGraphQlController(
+                new PatientService(repo), practitioners, encounters, observations, cds);
+        UUID foreignId = new UUID(0, 105);
+        var foreign = syntheticPatient(foreignId, FOREIGN);
+        when(repo.findByIdAndFacilityId(foreignId, ACTIVE)).thenReturn(Optional.empty());
+        assertThrows(NoSuchElementException.class, () -> realController.patient(foreignId));
+        // Defend against an incorrectly scoped repository response as well.
+        when(repo.findByIdAndFacilityId(foreignId, ACTIVE)).thenReturn(Optional.of(foreign));
+        assertThrows(NoSuchElementException.class, () -> realController.patient(foreignId));
+        var alias = syntheticPatient(PATIENT, ACTIVE);
+        alias.setGoldenRecord(false);
+        alias.setSurvivingPatientId(foreignId);
+        when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.of(alias));
+        assertThrows(NoSuchElementException.class, () -> realController.patient(PATIENT));
+        verify(repo, times(3)).findByIdAndFacilityId(foreignId, ACTIVE);
+        verify(repo).findByIdAndFacilityId(PATIENT, ACTIVE);
+        verifyNoMoreInteractions(repo);
+    }
+
+    private static PatientAggregateEntity syntheticPatient(UUID id, UUID facility) {
+        var patient = new PatientAggregateEntity();
+        patient.setId(id);
+        patient.setFacilityId(facility);
+        patient.setGoldenRecord(true);
+        patient.setActive(true);
+        patient.setMrn("SYN-" + id);
+        patient.setFamilyName("Synthetic");
+        patient.setGivenName("Patient");
+        return patient;
     }
 }
