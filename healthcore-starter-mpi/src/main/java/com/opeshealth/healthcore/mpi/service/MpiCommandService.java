@@ -41,6 +41,7 @@ public class MpiCommandService {
 
     public interface PatientRepository extends JpaRepository<PatientAggregateEntity, UUID> {
         Optional<PatientAggregateEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+        boolean existsByFacilityIdAndSurvivingPatientId(UUID facilityId, UUID survivingPatientId);
         List<PatientAggregateEntity> findByFacilityId(UUID facilityId);
         Optional<PatientAggregateEntity> findByFacilityIdAndMrn(UUID facilityId, String mrn);
         List<PatientAggregateEntity> findByIdIn(Collection<UUID> ids);
@@ -412,6 +413,10 @@ public class MpiCommandService {
         PatientAggregateEntity survivor = requireMergePatient(facilityId, survivingId);
         requireActiveGoldenMergeParticipant(source);
         requireActiveGoldenMergeParticipant(survivor);
+        // Existing readers resolve a single surviving pointer; never create a second hop.
+        if (patientRepo.existsByFacilityIdAndSurvivingPatientId(facilityId, sourceId)) {
+            throw new IllegalStateException("Merge source already has linked patient aliases");
+        }
         return persistMerge(facilityId, sourceId, survivingId, source, survivor, actor, reason);
     }
 

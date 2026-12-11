@@ -162,6 +162,27 @@ class FhirPatientRestMergeFacilityScopeRegressionTest {
         verifyNoInteractions(histories, outbox, publisher);
     }
 
+    @Test void incomingLocalAliasPreventsCreatingAnotherSurvivingHop() {
+        FacilityContext.setFacilityId(LOCAL);
+        var source = patient(SOURCE, LOCAL);
+        var survivor = patient(SURVIVOR, LOCAL);
+        when(patients.findByIdAndFacilityId(SOURCE, LOCAL)).thenReturn(Optional.of(source));
+        when(patients.findByIdAndFacilityId(SURVIVOR, LOCAL)).thenReturn(Optional.of(survivor));
+        when(patients.existsByFacilityIdAndSurvivingPatientId(LOCAL, SOURCE)).thenReturn(true);
+
+        assertThrows(IllegalStateException.class,
+                () -> controller.merge(LOCAL, SOURCE, SURVIVOR, "synthetic", "duplicate"));
+        assertThrows(IllegalStateException.class,
+                () -> service.mergePatientsInFacility(LOCAL, SOURCE, SURVIVOR, "synthetic", "duplicate"));
+        assertUnchanged(source);
+        assertUnchanged(survivor);
+        verify(patients, times(2)).findByIdAndFacilityId(SOURCE, LOCAL);
+        verify(patients, times(2)).findByIdAndFacilityId(SURVIVOR, LOCAL);
+        verify(patients, times(2)).existsByFacilityIdAndSurvivingPatientId(LOCAL, SOURCE);
+        verifyNoMoreInteractions(patients);
+        verifyNoInteractions(histories, outbox, publisher);
+    }
+
     @Test void authorizedMergePersistsHistoryAndEvents() {
         FacilityContext.setFacilityId(LOCAL);
         var source = patient(SOURCE, LOCAL);
@@ -180,6 +201,7 @@ class FhirPatientRestMergeFacilityScopeRegressionTest {
         assertEquals("synthetic", history.getMergedBy());
         verify(patients).findByIdAndFacilityId(SOURCE, LOCAL);
         verify(patients).findByIdAndFacilityId(SURVIVOR, LOCAL);
+        verify(patients).existsByFacilityIdAndSurvivingPatientId(LOCAL, SOURCE);
         verify(patients).save(source);
         verifyNoMoreInteractions(patients);
         verify(histories).save(history);
