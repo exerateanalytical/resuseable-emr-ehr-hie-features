@@ -106,6 +106,62 @@ class FhirPatientRestMergeFacilityScopeRegressionTest {
         verifyNoInteractions(patients, histories, outbox, publisher);
     }
 
+    @Test void invalidSourceStateCannotCreateAnotherMerge() {
+        FacilityContext.setFacilityId(LOCAL);
+        var source = patient(SOURCE, LOCAL);
+        var survivor = patient(SURVIVOR, LOCAL);
+        when(patients.findByIdAndFacilityId(SOURCE, LOCAL)).thenReturn(Optional.of(source));
+        when(patients.findByIdAndFacilityId(SURVIVOR, LOCAL)).thenReturn(Optional.of(survivor));
+
+        source.setActive(false);
+        assertThrows(IllegalStateException.class,
+                () -> controller.merge(LOCAL, SOURCE, SURVIVOR, "synthetic", "duplicate"));
+        source.setActive(true);
+        source.setGoldenRecord(false);
+        assertThrows(IllegalStateException.class,
+                () -> controller.merge(LOCAL, SOURCE, SURVIVOR, "synthetic", "duplicate"));
+        source.setGoldenRecord(true);
+        source.setSurvivingPatientId(SURVIVOR);
+        assertThrows(IllegalStateException.class,
+                () -> controller.merge(LOCAL, SOURCE, SURVIVOR, "synthetic", "duplicate"));
+        assertTrue(source.isActive());
+        assertTrue(source.isGoldenRecord());
+        assertEquals(SURVIVOR, source.getSurvivingPatientId());
+        assertUnchanged(survivor);
+        verify(patients, times(3)).findByIdAndFacilityId(SOURCE, LOCAL);
+        verify(patients, times(3)).findByIdAndFacilityId(SURVIVOR, LOCAL);
+        verifyNoMoreInteractions(patients);
+        verifyNoInteractions(histories, outbox, publisher);
+    }
+
+    @Test void invalidSurvivorStateCannotMutateLocalSource() {
+        FacilityContext.setFacilityId(LOCAL);
+        var source = patient(SOURCE, LOCAL);
+        var survivor = patient(SURVIVOR, LOCAL);
+        when(patients.findByIdAndFacilityId(SOURCE, LOCAL)).thenReturn(Optional.of(source));
+        when(patients.findByIdAndFacilityId(SURVIVOR, LOCAL)).thenReturn(Optional.of(survivor));
+
+        survivor.setActive(false);
+        assertThrows(IllegalStateException.class,
+                () -> service.mergePatientsInFacility(LOCAL, SOURCE, SURVIVOR, "synthetic", "duplicate"));
+        survivor.setActive(true);
+        survivor.setGoldenRecord(false);
+        assertThrows(IllegalStateException.class,
+                () -> service.mergePatientsInFacility(LOCAL, SOURCE, SURVIVOR, "synthetic", "duplicate"));
+        survivor.setGoldenRecord(true);
+        survivor.setSurvivingPatientId(SOURCE);
+        assertThrows(IllegalStateException.class,
+                () -> service.mergePatientsInFacility(LOCAL, SOURCE, SURVIVOR, "synthetic", "duplicate"));
+        assertUnchanged(source);
+        assertTrue(survivor.isActive());
+        assertTrue(survivor.isGoldenRecord());
+        assertEquals(SOURCE, survivor.getSurvivingPatientId());
+        verify(patients, times(3)).findByIdAndFacilityId(SOURCE, LOCAL);
+        verify(patients, times(3)).findByIdAndFacilityId(SURVIVOR, LOCAL);
+        verifyNoMoreInteractions(patients);
+        verifyNoInteractions(histories, outbox, publisher);
+    }
+
     @Test void authorizedMergePersistsHistoryAndEvents() {
         FacilityContext.setFacilityId(LOCAL);
         var source = patient(SOURCE, LOCAL);

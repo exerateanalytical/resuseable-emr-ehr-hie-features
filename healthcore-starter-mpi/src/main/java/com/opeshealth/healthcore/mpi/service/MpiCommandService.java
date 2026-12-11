@@ -410,6 +410,8 @@ public class MpiCommandService {
         String actor = requireAuthenticatedMergeActor(mergedBy);
         PatientAggregateEntity source = requireMergePatient(facilityId, sourceId);
         PatientAggregateEntity survivor = requireMergePatient(facilityId, survivingId);
+        requireActiveGoldenMergeParticipant(source);
+        requireActiveGoldenMergeParticipant(survivor);
         return persistMerge(facilityId, sourceId, survivingId, source, survivor, actor, reason);
     }
 
@@ -431,6 +433,12 @@ public class MpiCommandService {
         return patientRepo.findByIdAndFacilityId(patientId, facilityId)
                 .filter(patient -> facilityId.equals(patient.getFacilityId()) && patientId.equals(patient.getId()))
                 .orElseThrow(() -> new NoSuchElementException("Patient not found in facility"));
+    }
+
+    private static void requireActiveGoldenMergeParticipant(PatientAggregateEntity patient) {
+        if (!patient.isActive() || !patient.isGoldenRecord() || patient.getSurvivingPatientId() != null) {
+            throw new IllegalStateException("Merge requires active golden patient records without surviving pointers");
+        }
     }
 
     private PatientMergeHistoryEntity persistMerge(UUID facilityId, UUID sourceId, UUID survivingId,
