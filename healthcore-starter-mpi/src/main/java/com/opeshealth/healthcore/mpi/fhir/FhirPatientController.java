@@ -88,6 +88,10 @@ public class FhirPatientController {
     @PreAuthorize("hasAuthority('PERM_patient:write') or hasAuthority('PERM_facility:manage')")
     @Operation(summary = "Register a new patient Golden Record with encrypted National ID blind index")
     public PatientAggregateEntity register(@RequestBody RegisterPatientCommand cmd) {
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility == null || cmd == null || !activeFacility.equals(cmd.facilityId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Facility scope required");
+        }
         return mpiService.registerPatient(cmd);
     }
 
