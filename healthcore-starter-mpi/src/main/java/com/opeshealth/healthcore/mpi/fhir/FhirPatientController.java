@@ -37,6 +37,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.net.URI;
 import java.time.Instant;
@@ -109,7 +110,11 @@ public class FhirPatientController {
             @RequestParam UUID facilityId,
             @RequestParam String query,
             @RequestParam(defaultValue = "20") int limit) {
-        return mpiService.findByFacilityAndFuzzyName(facilityId, query, limit);
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility == null || !activeFacility.equals(facilityId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Facility scope required");
+        }
+        return mpiService.findByFacilityAndFuzzyName(activeFacility, query, limit);
     }
 
     @PostMapping("/api/v1/mpi/patients/merge")

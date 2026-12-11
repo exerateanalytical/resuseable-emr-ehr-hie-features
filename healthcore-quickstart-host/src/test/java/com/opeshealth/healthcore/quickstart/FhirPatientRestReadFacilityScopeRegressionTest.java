@@ -13,6 +13,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.util.List;
 import java.util.Optional;
@@ -118,6 +119,31 @@ class FhirPatientRestReadFacilityScopeRegressionTest {
         var permission = method.getAnnotation(PreAuthorize.class);
         assertNotNull(permission);
         assertEquals("hasAuthority('PERM_patient:read')", permission.value());
+    }
+
+    @Test void fuzzySearchWithoutTrustedFacilityIsDeniedBeforeServiceAccess() {
+        var error = assertThrows(ResponseStatusException.class,
+                () -> controller.fuzzySearch(ACTIVE, "Synthetic", 20));
+        assertEquals(403, error.getStatusCode().value());
+        verifyNoInteractions(mpi, repo, identifiers, demographics);
+    }
+
+    @Test void fuzzySearchWithConflictingFacilityIsDeniedBeforeServiceAccess() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var error = assertThrows(ResponseStatusException.class,
+                () -> controller.fuzzySearch(FOREIGN, "Synthetic", 20));
+        assertEquals(403, error.getStatusCode().value());
+        verifyNoInteractions(mpi, repo, identifiers, demographics);
+    }
+
+    @Test void fuzzySearchWithAuthorizedFacilityPreservesQueryLimitAndResults() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var local = patient(PATIENT, ACTIVE);
+        when(mpi.findByFacilityAndFuzzyName(ACTIVE, "Synthetic", 12)).thenReturn(List.of(local));
+        assertEquals(List.of(local), controller.fuzzySearch(ACTIVE, "Synthetic", 12));
+        verify(mpi).findByFacilityAndFuzzyName(ACTIVE, "Synthetic", 12);
+        verifyNoMoreInteractions(mpi);
+        verifyNoInteractions(repo, identifiers, demographics);
     }
 
     private static PatientAggregateEntity patient(UUID id, UUID facility) {
