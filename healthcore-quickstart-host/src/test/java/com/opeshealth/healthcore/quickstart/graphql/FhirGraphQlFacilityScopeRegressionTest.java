@@ -281,6 +281,75 @@ class FhirGraphQlFacilityScopeRegressionTest {
         verifyNoMoreInteractions(repo);
     }
 
+    @Test void nonIdSearchUsesTrustedScopeAndExcludesForeignCandidatesBeforeResolvingAliases() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var repo = mock(PatientRepository.class);
+        var service = new PatientService(repo);
+        var local = syntheticPatient(PATIENT, ACTIVE);
+        var foreign = syntheticPatient(new UUID(0, 109), FOREIGN);
+        foreign.setGoldenRecord(false);
+        foreign.setSurvivingPatientId(PATIENT);
+        var unowned = syntheticPatient(new UUID(0, 110), null);
+        when(repo.findByFacilityId(ACTIVE)).thenReturn(List.of(local, foreign, unowned));
+        var result = service.searchPatients(exactPatientSearch(null, null));
+        assertEquals(List.of(local), result.patients());
+        assertEquals(1, result.total());
+        verify(repo).findByFacilityId(ACTIVE);
+        verifyNoMoreInteractions(repo);
+    }
+
+    @Test void nonIdSearchRejectsConflictingScopeBeforeRepositoryAccess() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var repo = mock(PatientRepository.class);
+        var service = new PatientService(repo);
+        assertThrows(AccessDeniedException.class,
+                () -> service.searchPatients(exactPatientSearch(null, FOREIGN)));
+        verifyNoInteractions(repo);
+    }
+
+    @Test void nonIdSearchResolvesOnlyLocalSurvivorAndNeverFallsBackToAlias() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var repo = mock(PatientRepository.class);
+        var service = new PatientService(repo);
+        UUID survivorId = new UUID(0, 111);
+        var alias = syntheticPatient(PATIENT, ACTIVE);
+        alias.setGoldenRecord(false);
+        alias.setSurvivingPatientId(survivorId);
+        when(repo.findByFacilityId(ACTIVE)).thenReturn(List.of(alias));
+        when(repo.findByIdAndFacilityId(survivorId, ACTIVE)).thenReturn(Optional.empty());
+        var criteria = exactPatientSearch(null, ACTIVE);
+        assertEquals(0, service.searchPatients(criteria).total());
+        when(repo.findByIdAndFacilityId(survivorId, ACTIVE))
+                .thenReturn(Optional.of(syntheticPatient(survivorId, FOREIGN)));
+        assertTrue(service.searchPatients(criteria).patients().isEmpty());
+        var survivor = syntheticPatient(survivorId, ACTIVE);
+        when(repo.findByIdAndFacilityId(survivorId, ACTIVE)).thenReturn(Optional.of(survivor));
+        assertEquals(List.of(survivor), service.searchPatients(criteria).patients());
+        verify(repo, times(3)).findByFacilityId(ACTIVE);
+        verify(repo, times(3)).findByIdAndFacilityId(survivorId, ACTIVE);
+        verifyNoMoreInteractions(repo);
+    }
+
+    @Test void nonIdSearchRejectsForeignBlindIndexPatientBeforeIdentifierHydration() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var repo = mock(PatientRepository.class);
+        var identifiers = mock(com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientIdentifierRepository.class);
+        var service = new PatientService(repo, identifiers, null);
+        var indexed = new com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientIdentifierEntity();
+        UUID foreignId = new UUID(0, 112);
+        indexed.setPatientId(foreignId);
+        when(identifiers.findByIdentifierSystemAndBlindIndex(eq("urn:synthetic:test"), anyString()))
+                .thenReturn(Optional.of(indexed));
+        when(repo.findByIdAndFacilityId(foreignId, ACTIVE))
+                .thenReturn(Optional.of(syntheticPatient(foreignId, FOREIGN)));
+        var criteria = new PatientService.PatientSearchCriteria(null, null, "urn:synthetic:test|SYN-ONLY",
+                null, null, null, null, null, null, null, null, 0, 20);
+        assertEquals(0, service.searchPatients(criteria).total());
+        verify(repo).findByIdAndFacilityId(foreignId, ACTIVE);
+        verify(identifiers).findByIdentifierSystemAndBlindIndex(eq("urn:synthetic:test"), anyString());
+        verifyNoMoreInteractions(repo, identifiers);
+    }
+
     private static PatientAggregateEntity syntheticPatient(UUID id, UUID facility) {
         var patient = new PatientAggregateEntity();
         patient.setId(id);

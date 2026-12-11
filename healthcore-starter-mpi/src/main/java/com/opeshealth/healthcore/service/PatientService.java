@@ -517,14 +517,14 @@ public class PatientService {
         for (String expr : criteria.birthdateExpressions()) {
             parseBirthDatePredicate(expr);
         }
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        UUID requestedFacility = criteria.facilityId();
+        if (activeFacility != null && requestedFacility != null
+                && !activeFacility.equals(requestedFacility)) {
+            throw new AccessDeniedException("Patient search facility does not match active facility context");
+        }
+        UUID scopedFacility = activeFacility != null ? activeFacility : requestedFacility;
         if (criteria.id() != null) {
-            UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
-            UUID requestedFacility = criteria.facilityId();
-            if (activeFacility != null && requestedFacility != null
-                    && !activeFacility.equals(requestedFacility)) {
-                throw new AccessDeniedException("Patient search facility does not match active facility context");
-            }
-            UUID scopedFacility = activeFacility != null ? activeFacility : requestedFacility;
             Optional<PatientAggregateEntity> one;
             if (scopedFacility != null) {
                 // Resolve both the requested ID and any surviving-record pointer
@@ -543,9 +543,11 @@ public class PatientService {
             return new PatientSearchResult(list, list.size(), criteria.offset(), criteria.count());
         }
 
-        List<PatientAggregateEntity> candidates = resolveCandidatePool(criteria);
+        List<PatientAggregateEntity> candidates = resolveCandidatePool(criteria, scopedFacility);
         List<PatientAggregateEntity> matched = candidates.stream()
-                .map(this::resolveSurviving)
+                .flatMap(candidate -> scopedFacility == null
+                        ? java.util.stream.Stream.of(resolveSurviving(candidate))
+                        : resolveScopedSearchCandidate(candidate, scopedFacility).stream())
                 .distinct()
                 .filter(p -> matchesCriteria(p, criteria))
                 .sorted(Comparator.comparing(PatientAggregateEntity::getFamilyName, Comparator.nullsLast(String::compareToIgnoreCase))
@@ -672,15 +674,31 @@ public class PatientService {
         return FhirPatientController.toFhirPatient(entity, idents, demo);
     }
 
-    private List<PatientAggregateEntity> resolveCandidatePool(PatientSearchCriteria c) {
+    private Optional<PatientAggregateEntity> resolveScopedSearchCandidate(
+            PatientAggregateEntity candidate, UUID facilityId) {
+        if (candidate == null || candidate.getId() == null || !facilityId.equals(candidate.getFacilityId())) {
+            return Optional.empty();
+        }
+        UUID pointer = candidate.getSurvivingPatientId();
+        if (!candidate.isGoldenRecord() && pointer != null) {
+            try {
+                return Optional.of(requireScopedPatient(pointer, facilityId));
+            } catch (NoSuchElementException notFound) {
+                return Optional.empty();
+            }
+        }
+        return Optional.of(candidate);
+    }
+
+    private List<PatientAggregateEntity> resolveCandidatePool(PatientSearchCriteria c, UUID facilityId) {
         if (!isBlank(c.identifier())) {
             String raw = c.identifier().trim();
             int pipe = raw.indexOf('|');
             String sys = pipe >= 0 ? raw.substring(0, pipe) : null;
             String val = pipe >= 0 ? raw.substring(pipe + 1) : raw;
 
-            if (c.facilityId() != null && (sys == null || MRN_SYSTEM.equals(sys))) {
-                Optional<PatientAggregateEntity> byMrn = patientRepo.findByFacilityIdAndMrn(c.facilityId(), val);
+            if (facilityId != null && (sys == null || MRN_SYSTEM.equals(sys))) {
+                Optional<PatientAggregateEntity> byMrn = patientRepo.findByFacilityIdAndMrn(facilityId, val);
                 if (byMrn.isPresent()) {
                     return List.of(byMrn.get());
                 }
@@ -690,26 +708,35 @@ public class PatientService {
                 Optional<PatientIdentifierEntity> byBlind = identifierRepo
                         .findByIdentifierSystemAndBlindIndex(lookupSystem, PiiVaultCrypto.blindIndex(val));
                 if (byBlind.isPresent()) {
-                    return patientRepo.findById(byBlind.get().getPatientId()).map(List::of).orElseGet(List::of);
+                    UUID candidateId = byBlind.get().getPatientId();
+                    if (candidateId == null) return List.of();
+                    if (facilityId != null) {
+                        try {
+                            return List.of(requireScopedPatient(candidateId, facilityId));
+                        } catch (NoSuchElementException notFound) {
+                            return List.of();
+                        }
+                    }
+                    return patientRepo.findById(candidateId).map(List::of).orElseGet(List::of);
                 }
             }
         }
-        if (c.facilityId() != null && !isBlank(c.email()) && !Boolean.FALSE.equals(c.active())) {
-            Optional<PatientAggregateEntity> byEmail = patientRepo.findByFacilityIdAndEmailIgnoreCase(c.facilityId(), c.email().trim());
+        if (facilityId != null && !isBlank(c.email()) && !Boolean.FALSE.equals(c.active())) {
+            Optional<PatientAggregateEntity> byEmail = patientRepo.findByFacilityIdAndEmailIgnoreCase(facilityId, c.email().trim());
             if (byEmail.isPresent()) {
                 return List.of(byEmail.get());
             }
         }
-        if (c.facilityId() != null && !isBlank(c.phone()) && !Boolean.FALSE.equals(c.active())) {
-            List<PatientAggregateEntity> byPhone = patientRepo.findByFacilityIdAndPrimaryPhone(c.facilityId(), c.phone().trim());
+        if (facilityId != null && !isBlank(c.phone()) && !Boolean.FALSE.equals(c.active())) {
+            List<PatientAggregateEntity> byPhone = patientRepo.findByFacilityIdAndPrimaryPhone(facilityId, c.phone().trim());
             if (!byPhone.isEmpty()) {
                 return byPhone;
             }
         }
-        if (c.facilityId() != null && Boolean.TRUE.equals(c.active())) {
-            return patientRepo.findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(c.facilityId());
+        if (facilityId != null && Boolean.TRUE.equals(c.active())) {
+            return patientRepo.findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(facilityId);
         }
-        return patientRepo.findAll();
+        return facilityId != null ? patientRepo.findByFacilityId(facilityId) : patientRepo.findAll();
     }
 
     private boolean matchesCriteria(PatientAggregateEntity p, PatientSearchCriteria c) {
