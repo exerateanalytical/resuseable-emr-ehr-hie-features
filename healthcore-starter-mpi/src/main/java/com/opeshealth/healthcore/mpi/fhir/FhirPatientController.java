@@ -194,7 +194,13 @@ public class FhirPatientController {
             @PathVariable UUID id,
             @RequestHeader(value = "If-Match", required = false) String ifMatch,
             @RequestBody String fhirPatientJson) {
-        PatientAggregateEntity entity = patientRepository.findById(id).orElse(null);
+        UUID facilityId = FacilityContext.getFacilityId().orElse(null);
+        if (facilityId == null) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        PatientAggregateEntity entity = patientRepository.findByIdAndFacilityId(id, facilityId)
+                .filter(patient -> facilityId.equals(patient.getFacilityId()) && id.equals(patient.getId()))
+                .orElse(null);
         if (entity == null) {
             return ResponseEntity.notFound().build();
         }
