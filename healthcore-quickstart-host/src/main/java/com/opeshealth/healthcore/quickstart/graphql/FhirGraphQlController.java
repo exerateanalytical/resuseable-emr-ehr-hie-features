@@ -422,7 +422,7 @@ public class FhirGraphQlController {
             @Argument String status,
             @Argument Integer count) {
         if (patient == null || patient.id() == null) return List.of();
-        UUID facilityId = parseUuid(patient.facilityId());
+        UUID facilityId = requirePatientParentFacility(patient);
         EncounterSearchResult result = encounterService.searchEncounters(new EncounterSearchCriteria(
                 null,
                 facilityId,
@@ -451,7 +451,7 @@ public class FhirGraphQlController {
             @Argument String category,
             @Argument Integer count) {
         if (patient == null || patient.id() == null) return List.of();
-        UUID facilityId = parseUuid(patient.facilityId());
+        UUID facilityId = requirePatientParentFacility(patient);
         ObservationSearchResult result = observationService.searchObservations(new ObservationSearchCriteria(
                 null,
                 facilityId,
@@ -582,6 +582,15 @@ public class FhirGraphQlController {
         return encounterService.findEncounterById(encId)
                 .map(FhirGraphQlTypes::fromEncounterEntity)
                 .orElse(null);
+    }
+
+    private static UUID requirePatientParentFacility(GqlPatient patient) {
+        UUID active = requireFacility(null);
+        UUID parentFacility = parseUuid(patient.facilityId());
+        if (!active.equals(parentFacility)) {
+            throw new AccessDeniedException("Patient facility does not match active facility context");
+        }
+        return active;
     }
 
     private static UUID requireFacility(UUID requested) {

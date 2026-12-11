@@ -82,4 +82,48 @@ class FhirGraphQlFacilityScopeRegressionTest {
         verify(encounters).searchEncounters(argThat(c -> ACTIVE.equals(c.facilityId())));
         verify(observations).searchObservations(argThat(c -> ACTIVE.equals(c.facilityId())));
     }
+
+    private static final UUID PATIENT = new UUID(0, 103);
+
+    private static GqlPatient patientParent(String facility) {
+        return new GqlPatient(PATIENT.toString(), "Patient", null, List.of(), true,
+                List.of(), List.of(), List.of(), null, null, null, null, facility);
+    }
+
+    private void rejectPatientChildren(String facility) {
+        GqlPatient parent = patientParent(facility);
+        assertThrows(AccessDeniedException.class,
+                () -> controller.patientEncounters(parent, null, 20));
+        assertThrows(AccessDeniedException.class,
+                () -> controller.patientObservations(parent, null, null, 20));
+    }
+
+    @Test void patientChildrenRequireTrustedFacilityEvenWithValidParent() {
+        rejectPatientChildren(ACTIVE.toString());
+        verifyNoInteractions(patients, practitioners, encounters, observations, cds);
+    }
+
+    @Test void patientChildrenRejectForeignMissingAndMalformedParentScope() {
+        FacilityContext.setFacilityId(ACTIVE);
+        rejectPatientChildren(FOREIGN.toString());
+        rejectPatientChildren(null);
+        rejectPatientChildren("invalid-facility");
+        verifyNoInteractions(patients, practitioners, encounters, observations, cds);
+    }
+
+    @Test void patientChildrenUseTrustedFacilityAndPatientReference() {
+        FacilityContext.setFacilityId(ACTIVE);
+        when(encounters.searchEncounters(any())).thenReturn(
+                new EncounterService.EncounterSearchResult(List.of(), 0, 0, 20));
+        when(observations.searchObservations(any())).thenReturn(
+                new ObservationService.ObservationSearchResult(List.of(), 0, 0, 20));
+        GqlPatient parent = patientParent(ACTIVE.toString());
+        assertEquals(List.of(), controller.patientEncounters(parent, null, 20));
+        assertEquals(List.of(), controller.patientObservations(parent, null, null, 20));
+        verify(encounters).searchEncounters(argThat(c -> ACTIVE.equals(c.facilityId())
+                && ("Patient/" + PATIENT).equals(c.patient())));
+        verify(observations).searchObservations(argThat(c -> ACTIVE.equals(c.facilityId())
+                && ("Patient/" + PATIENT).equals(c.patient())));
+        verifyNoInteractions(patients, practitioners, cds);
+    }
 }
