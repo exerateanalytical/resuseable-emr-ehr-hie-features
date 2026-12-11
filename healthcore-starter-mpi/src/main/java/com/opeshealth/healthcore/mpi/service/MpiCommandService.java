@@ -516,10 +516,11 @@ public class MpiCommandService {
             throw new IllegalStateException("Invalid merge history patient identifiers");
         }
         PatientAggregateEntity source = requireMergePatient(facilityId, sourceId);
-        requireMergePatient(facilityId, survivorId);
-        if (source.isGoldenRecord() || !survivorId.equals(source.getSurvivingPatientId())) {
+        PatientAggregateEntity survivor = requireMergePatient(facilityId, survivorId);
+        if (source.isActive() || source.isGoldenRecord() || !survivorId.equals(source.getSurvivingPatientId())) {
             throw new IllegalStateException("Merge history does not match current source state");
         }
+        requireActiveGoldenMergeParticipant(survivor);
         return persistUnmerge(history, source, actor, reason);
     }
 

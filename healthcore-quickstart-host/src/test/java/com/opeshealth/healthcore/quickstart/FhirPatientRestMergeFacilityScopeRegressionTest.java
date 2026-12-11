@@ -301,6 +301,63 @@ class FhirPatientRestMergeFacilityScopeRegressionTest {
         verifyNoInteractions(outbox, publisher);
     }
 
+    @Test void unmergeRejectsAlreadyActiveSourceBeforeMutation() {
+        FacilityContext.setFacilityId(LOCAL);
+        var history = mergeHistory(LOCAL);
+        var source = mergedSource(LOCAL);
+        source.setActive(true);
+        var survivor = patient(SURVIVOR, LOCAL);
+        when(histories.findByIdAndFacilityId(history.getId(), LOCAL)).thenReturn(Optional.of(history));
+        when(patients.findByIdAndFacilityId(SOURCE, LOCAL)).thenReturn(Optional.of(source));
+        when(patients.findByIdAndFacilityId(SURVIVOR, LOCAL)).thenReturn(Optional.of(survivor));
+
+        assertThrows(IllegalStateException.class,
+                () -> controller.unmerge(history.getId(), "synthetic", "correction"));
+        assertTrue(source.isActive());
+        assertFalse(source.isGoldenRecord());
+        assertEquals(SURVIVOR, source.getSurvivingPatientId());
+        assertFalse(history.isReversed());
+        assertUnchanged(survivor);
+        verify(patients).findByIdAndFacilityId(SOURCE, LOCAL);
+        verify(patients).findByIdAndFacilityId(SURVIVOR, LOCAL);
+        verifyNoMoreInteractions(patients);
+        verify(histories).findByIdAndFacilityId(history.getId(), LOCAL);
+        verifyNoMoreInteractions(histories);
+        verifyNoInteractions(outbox, publisher);
+    }
+
+    @Test void unmergeRejectsInvalidSurvivorStateBeforeMutation() {
+        FacilityContext.setFacilityId(LOCAL);
+        var history = mergeHistory(LOCAL);
+        var source = mergedSource(LOCAL);
+        var inactive = patient(SURVIVOR, LOCAL);
+        inactive.setActive(false);
+        var nonGolden = patient(SURVIVOR, LOCAL);
+        nonGolden.setGoldenRecord(false);
+        var linked = patient(SURVIVOR, LOCAL);
+        UUID nextSurvivor = new UUID(0, 708);
+        linked.setSurvivingPatientId(nextSurvivor);
+        when(histories.findByIdAndFacilityId(history.getId(), LOCAL)).thenReturn(Optional.of(history));
+        when(patients.findByIdAndFacilityId(SOURCE, LOCAL)).thenReturn(Optional.of(source));
+        when(patients.findByIdAndFacilityId(SURVIVOR, LOCAL))
+                .thenReturn(Optional.of(inactive), Optional.of(nonGolden), Optional.of(linked));
+
+        for (int i = 0; i < 3; i++) {
+            assertThrows(IllegalStateException.class,
+                    () -> service.unmergePatientsInFacility(LOCAL, history.getId(), "synthetic", "correction"));
+            assertStillMerged(source, history);
+        }
+        assertFalse(inactive.isActive());
+        assertFalse(nonGolden.isGoldenRecord());
+        assertEquals(nextSurvivor, linked.getSurvivingPatientId());
+        verify(patients, times(3)).findByIdAndFacilityId(SOURCE, LOCAL);
+        verify(patients, times(3)).findByIdAndFacilityId(SURVIVOR, LOCAL);
+        verifyNoMoreInteractions(patients);
+        verify(histories, times(3)).findByIdAndFacilityId(history.getId(), LOCAL);
+        verifyNoMoreInteractions(histories);
+        verifyNoInteractions(outbox, publisher);
+    }
+
     @Test void authorizedUnmergeRestoresSourceAndEmitsEvent() {
         FacilityContext.setFacilityId(LOCAL);
         var history = mergeHistory(LOCAL);
