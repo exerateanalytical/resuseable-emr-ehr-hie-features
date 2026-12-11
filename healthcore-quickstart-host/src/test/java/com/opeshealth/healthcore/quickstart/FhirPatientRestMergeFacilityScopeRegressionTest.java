@@ -13,6 +13,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
+import java.util.List;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.util.NoSuchElementException;
@@ -34,8 +40,17 @@ class FhirPatientRestMergeFacilityScopeRegressionTest {
     private final MpiCommandService service = new MpiCommandService(patients, null, null, null, histories, outbox, publisher);
     private final FhirPatientController controller = new FhirPatientController(service, patients);
 
-    @BeforeEach void reset() { FacilityContext.clear(); }
-    @AfterEach void clear() { FacilityContext.clear(); }
+    @BeforeEach void reset() {
+        FacilityContext.clear();
+        SecurityContextHolder.clearContext();
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("synthetic", null,
+                        List.of(new SimpleGrantedAuthority("PERM_patient:write"))));
+    }
+    @AfterEach void clear() {
+        FacilityContext.clear();
+        SecurityContextHolder.clearContext();
+    }
 
     @Test void missingAndConflictingRequestScopeDeniedBeforeLookup() {
         assertEquals(403, assertThrows(ResponseStatusException.class,
@@ -106,6 +121,7 @@ class FhirPatientRestMergeFacilityScopeRegressionTest {
         assertEquals(LOCAL, history.getFacilityId());
         assertEquals(SOURCE, history.getSourcePatientId());
         assertEquals(SURVIVOR, history.getSurvivingPatientId());
+        assertEquals("synthetic", history.getMergedBy());
         verify(patients).findByIdAndFacilityId(SOURCE, LOCAL);
         verify(patients).findByIdAndFacilityId(SURVIVOR, LOCAL);
         verify(patients).save(source);
@@ -220,6 +236,7 @@ class FhirPatientRestMergeFacilityScopeRegressionTest {
         assertUnchanged(source);
         assertUnchanged(survivor);
         assertTrue(history.isReversed());
+        assertEquals("REVERSED by synthetic: correction", history.getReason());
         verify(patients).findByIdAndFacilityId(SOURCE, LOCAL);
         verify(patients).findByIdAndFacilityId(SURVIVOR, LOCAL);
         verify(patients).save(source);
@@ -230,6 +247,46 @@ class FhirPatientRestMergeFacilityScopeRegressionTest {
         verify(outbox).save(any(TransactionalOutboxEntity.class));
         verify(publisher).publishEvent(new MpiCommandService.PatientUnmergedApplicationEvent(
                 LOCAL, SOURCE, SURVIVOR, history.getId()));
+    }
+
+    @Test void spoofedActorRejectedByControllerAndDirectServiceBeforeLookup() {
+        FacilityContext.setFacilityId(LOCAL);
+        UUID historyId = new UUID(0, 706);
+        assertThrows(AccessDeniedException.class,
+                () -> controller.merge(LOCAL, SOURCE, SURVIVOR, "forged", "duplicate"));
+        assertThrows(AccessDeniedException.class,
+                () -> controller.unmerge(historyId, "forged", "correction"));
+        assertThrows(AccessDeniedException.class,
+                () -> service.mergePatientsInFacility(LOCAL, SOURCE, SURVIVOR, "forged", "duplicate"));
+        assertThrows(AccessDeniedException.class,
+                () -> service.unmergePatientsInFacility(LOCAL, historyId, "forged", "correction"));
+        verifyNoInteractions(patients, histories, outbox, publisher);
+    }
+
+    @Test void missingAnonymousUnauthenticatedAndBlankActorsDeniedBeforeLookup() {
+        FacilityContext.setFacilityId(LOCAL);
+        UUID historyId = new UUID(0, 706);
+        SecurityContextHolder.clearContext();
+        assertActorsDenied(historyId, "synthetic");
+        SecurityContextHolder.getContext().setAuthentication(
+                new AnonymousAuthenticationToken("test-key", "synthetic",
+                        List.of(new SimpleGrantedAuthority("ROLE_ANONYMOUS"))));
+        assertActorsDenied(historyId, "synthetic");
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("synthetic", null));
+        assertActorsDenied(historyId, "synthetic");
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(" ", null,
+                        List.of(new SimpleGrantedAuthority("PERM_patient:write"))));
+        assertActorsDenied(historyId, " ");
+        verifyNoInteractions(patients, histories, outbox, publisher);
+    }
+
+    private void assertActorsDenied(UUID historyId, String actor) {
+        assertThrows(AccessDeniedException.class,
+                () -> controller.merge(LOCAL, SOURCE, SURVIVOR, actor, "duplicate"));
+        assertThrows(AccessDeniedException.class,
+                () -> controller.unmerge(historyId, actor, "correction"));
     }
 
     private static PatientMergeHistoryEntity mergeHistory(UUID facility) {

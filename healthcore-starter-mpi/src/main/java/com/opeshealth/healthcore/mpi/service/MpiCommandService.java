@@ -23,6 +23,9 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -404,9 +407,24 @@ public class MpiCommandService {
         if (sourceId == null || survivingId == null || Objects.equals(sourceId, survivingId)) {
             throw new IllegalArgumentException("Distinct source and surviving patient IDs are required");
         }
+        String actor = requireAuthenticatedMergeActor(mergedBy);
         PatientAggregateEntity source = requireMergePatient(facilityId, sourceId);
         PatientAggregateEntity survivor = requireMergePatient(facilityId, survivingId);
-        return persistMerge(facilityId, sourceId, survivingId, source, survivor, mergedBy, reason);
+        return persistMerge(facilityId, sourceId, survivingId, source, survivor, actor, reason);
+    }
+
+    /** A caller-provided actor is only a compatibility assertion, never an identity source. */
+    private static String requireAuthenticatedMergeActor(String claimedActor) {
+        var authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication == null || !authentication.isAuthenticated()
+                || authentication instanceof AnonymousAuthenticationToken) {
+            throw new AccessDeniedException("Authenticated merge actor required");
+        }
+        String actor = authentication.getName();
+        if (actor == null || actor.isBlank() || !actor.equals(claimedActor)) {
+            throw new AccessDeniedException("Authenticated merge actor required");
+        }
+        return actor;
     }
 
     private PatientAggregateEntity requireMergePatient(UUID facilityId, UUID patientId) {
@@ -465,6 +483,7 @@ public class MpiCommandService {
         if (mergeHistoryId == null) {
             throw new IllegalArgumentException("Merge history ID required");
         }
+        String actor = requireAuthenticatedMergeActor(reversedBy);
         PatientMergeHistoryEntity history = mergeRepo.findByIdAndFacilityId(mergeHistoryId, facilityId)
                 .filter(record -> facilityId.equals(record.getFacilityId()) && mergeHistoryId.equals(record.getId()))
                 .orElseThrow(() -> new NoSuchElementException("Merge history not found in facility"));
@@ -481,7 +500,7 @@ public class MpiCommandService {
         if (source.isGoldenRecord() || !survivorId.equals(source.getSurvivingPatientId())) {
             throw new IllegalStateException("Merge history does not match current source state");
         }
-        return persistUnmerge(history, source, reversedBy, reason);
+        return persistUnmerge(history, source, actor, reason);
     }
 
     private PatientMergeHistoryEntity persistUnmerge(
