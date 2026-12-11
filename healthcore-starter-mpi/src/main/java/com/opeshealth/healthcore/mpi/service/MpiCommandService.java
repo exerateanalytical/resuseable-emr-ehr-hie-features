@@ -422,6 +422,13 @@ public class MpiCommandService {
                 || authentication instanceof AnonymousAuthenticationToken) {
             throw new AccessDeniedException("Authenticated merge actor required");
         }
+        // Enforce the same permissions as the REST boundary for direct scoped-service callers.
+        boolean mayMerge = authentication.getAuthorities().stream()
+                .anyMatch(authority -> "PERM_patient:write".equals(authority.getAuthority())
+                        || "PERM_facility:manage".equals(authority.getAuthority()));
+        if (!mayMerge) {
+            throw new AccessDeniedException("Patient merge permission required");
+        }
         String actor = authentication.getName();
         if (actor == null || actor.isBlank() || !actor.equals(claimedActor)) {
             throw new AccessDeniedException("Authenticated merge actor required");

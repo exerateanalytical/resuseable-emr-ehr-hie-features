@@ -338,6 +338,52 @@ class FhirPatientRestMergeFacilityScopeRegressionTest {
         verifyNoInteractions(patients, histories, outbox, publisher);
     }
 
+    @Test void readOnlyAndUnprivilegedActorsCannotMergeOrReverse() {
+        FacilityContext.setFacilityId(LOCAL);
+        UUID historyId = new UUID(0, 706);
+        for (var authorities : List.of(
+                List.of(new SimpleGrantedAuthority("PERM_patient:read")),
+                List.<SimpleGrantedAuthority>of())) {
+            SecurityContextHolder.getContext().setAuthentication(
+                    new UsernamePasswordAuthenticationToken("synthetic", null, authorities));
+            assertThrows(AccessDeniedException.class,
+                    () -> service.mergePatientsInFacility(LOCAL, SOURCE, SURVIVOR, "synthetic", "duplicate"));
+            assertThrows(AccessDeniedException.class,
+                    () -> service.unmergePatientsInFacility(LOCAL, historyId, "synthetic", "correction"));
+            assertActorsDenied(historyId, "synthetic");
+        }
+        verifyNoInteractions(patients, histories, outbox, publisher);
+    }
+
+    @Test void facilityManagerRetainsAuthorizedMergeAndReversal() {
+        FacilityContext.setFacilityId(LOCAL);
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("synthetic", null,
+                        List.of(new SimpleGrantedAuthority("PERM_facility:manage"))));
+        var source = patient(SOURCE, LOCAL);
+        var survivor = patient(SURVIVOR, LOCAL);
+        when(patients.findByIdAndFacilityId(SOURCE, LOCAL)).thenReturn(Optional.of(source));
+        when(patients.findByIdAndFacilityId(SURVIVOR, LOCAL)).thenReturn(Optional.of(survivor));
+        when(histories.save(any(PatientMergeHistoryEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
+
+        var history = service.mergePatientsInFacility(LOCAL, SOURCE, SURVIVOR, "synthetic", "duplicate");
+        assertStillMerged(source, history);
+        assertEquals("synthetic", history.getMergedBy());
+        when(histories.findByIdAndFacilityId(history.getId(), LOCAL)).thenReturn(Optional.of(history));
+
+        assertSame(history, service.unmergePatientsInFacility(LOCAL, history.getId(), "synthetic", "correction"));
+        assertUnchanged(source);
+        assertUnchanged(survivor);
+        assertTrue(history.isReversed());
+        verify(patients, times(2)).save(source);
+        verify(histories, times(2)).save(history);
+        verify(outbox, times(2)).save(any(TransactionalOutboxEntity.class));
+        verify(publisher).publishEvent(new MpiCommandService.PatientMergedApplicationEvent(
+                LOCAL, SOURCE, SURVIVOR, history.getId()));
+        verify(publisher).publishEvent(new MpiCommandService.PatientUnmergedApplicationEvent(
+                LOCAL, SOURCE, SURVIVOR, history.getId()));
+    }
+
     private void assertActorsDenied(UUID historyId, String actor) {
         assertThrows(AccessDeniedException.class,
                 () -> controller.merge(LOCAL, SOURCE, SURVIVOR, actor, "duplicate"));
