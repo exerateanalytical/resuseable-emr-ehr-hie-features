@@ -2647,7 +2647,9 @@ class HealthCoreDomainSafetyTest {
                         practitioners.put(e.getId(), e);
                         yield e;
                     }
-                    case "findById" -> Optional.ofNullable(practitioners.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(practitioners.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
+                    case "findById" -> throw new AssertionError("GraphQL must not perform an unscoped practitioner lookup");
                     case "findByFacilityIdAndIdentifierSystemAndIdentifierValue" -> Optional.empty();
                     default -> new ArrayList<>(practitioners.values());
                 });
@@ -2855,6 +2857,27 @@ class HealthCoreDomainSafetyTest {
                     .path("patient.encounters[0].attendingPractitioner.name[0].family").entity(String.class).isEqualTo("Tchinda")
                     .path("patient.encounters[0].observations[0].id").entity(String.class).isEqualTo(obsId)
                     .path("patient.encounters[0].observations[0].component[0].valueQuantity.value").entity(Double.class).isEqualTo(186.0);
+
+            // A nested reference must not disclose a practitioner outside the active facility.
+            var encounterReference = com.opeshealth.healthcore.quickstart.graphql.FhirGraphQlTypes
+                    .fromEncounterEntity(encounters.get(UUID.fromString(encId)));
+            assertNotNull(rawController.encounterAttendingPractitioner(encounterReference));
+            try {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+                assertNull(rawController.encounterAttendingPractitioner(encounterReference));
+                tester.document("query($id: ID!) { practitioner(id: $id) { id } }")
+                        .variable("id", pracId)
+                        .execute()
+                        .errors()
+                        .expect(err -> "NOT_FOUND".equals(err.getErrorType().toString())
+                                && "RESOURCE_NOT_FOUND".equals(err.getExtensions().get("errorCode")));
+                com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+                assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                        () -> rawController.encounterAttendingPractitioner(encounterReference));
+            } finally {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
+            }
+            assertNotNull(rawController.encounterAttendingPractitioner(encounterReference));
 
             // 3. Paged search query & ExceptionResolver error translation (NOT_FOUND & BAD_REQUEST)
             tester.document("""
