@@ -78,7 +78,9 @@ public class MpiCommandService {
                 String familyMetaphone, int minYear, int maxYear);
     }
 
-    public interface PatientMergeRepository extends JpaRepository<PatientMergeHistoryEntity, UUID> {}
+    public interface PatientMergeRepository extends JpaRepository<PatientMergeHistoryEntity, UUID> {
+        Optional<PatientMergeHistoryEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+    }
 
     public record RegisterPatientCommand(
             UUID facilityId,
@@ -449,6 +451,41 @@ public class MpiCommandService {
         }
         PatientAggregateEntity source = patientRepo.findById(history.getSourcePatientId())
                 .orElseThrow(() -> new NoSuchElementException("Merged source patient not found"));
+        return persistUnmerge(history, source, reversedBy, reason);
+    }
+
+    /** Facility-authorized reversal: validate the history and both linked records before any mutation. */
+    @Transactional
+    @ClinicalAudit(action = "MPI_UNMERGE_PATIENT", resourceType = "Patient")
+    public PatientMergeHistoryEntity unmergePatientsInFacility(
+            UUID facilityId, UUID mergeHistoryId, String reversedBy, String reason) {
+        if (facilityId == null || !FacilityContext.getFacilityId().filter(facilityId::equals).isPresent()) {
+            throw new SecurityException("Facility scope required");
+        }
+        if (mergeHistoryId == null) {
+            throw new IllegalArgumentException("Merge history ID required");
+        }
+        PatientMergeHistoryEntity history = mergeRepo.findByIdAndFacilityId(mergeHistoryId, facilityId)
+                .filter(record -> facilityId.equals(record.getFacilityId()) && mergeHistoryId.equals(record.getId()))
+                .orElseThrow(() -> new NoSuchElementException("Merge history not found in facility"));
+        if (history.isReversed()) {
+            throw new IllegalStateException("Merge was already reversed");
+        }
+        UUID sourceId = history.getSourcePatientId();
+        UUID survivorId = history.getSurvivingPatientId();
+        if (sourceId == null || survivorId == null || sourceId.equals(survivorId)) {
+            throw new IllegalStateException("Invalid merge history patient identifiers");
+        }
+        PatientAggregateEntity source = requireMergePatient(facilityId, sourceId);
+        requireMergePatient(facilityId, survivorId);
+        if (source.isGoldenRecord() || !survivorId.equals(source.getSurvivingPatientId())) {
+            throw new IllegalStateException("Merge history does not match current source state");
+        }
+        return persistUnmerge(history, source, reversedBy, reason);
+    }
+
+    private PatientMergeHistoryEntity persistUnmerge(
+            PatientMergeHistoryEntity history, PatientAggregateEntity source, String reversedBy, String reason) {
         source.setGoldenRecord(true);
         source.setActive(true);
         source.setSurvivingPatientId(null);

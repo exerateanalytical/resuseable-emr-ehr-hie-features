@@ -148,7 +148,11 @@ public class FhirPatientController {
             @RequestParam UUID mergeHistoryId,
             @RequestParam String reversedBy,
             @RequestParam(defaultValue = "False positive merge") String reason) {
-        return mpiService.unmergePatients(mergeHistoryId, reversedBy, reason);
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility == null) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Facility scope required");
+        }
+        return mpiService.unmergePatientsInFacility(activeFacility, mergeHistoryId, reversedBy, reason);
     }
 
     @PostMapping(value = "/fhir/r4/Patient", consumes = {"application/fhir+json", "application/json"}, produces = "application/fhir+json")

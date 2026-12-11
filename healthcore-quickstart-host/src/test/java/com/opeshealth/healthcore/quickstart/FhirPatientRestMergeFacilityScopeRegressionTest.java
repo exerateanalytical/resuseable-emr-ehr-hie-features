@@ -115,6 +115,147 @@ class FhirPatientRestMergeFacilityScopeRegressionTest {
         verify(publisher).publishEvent(new MpiCommandService.PatientMergedApplicationEvent(LOCAL, SOURCE, SURVIVOR, history.getId()));
     }
 
+    @Test void unmergeMissingContextAndDirectConflictingScopeDenied() {
+        UUID historyId = new UUID(0, 706);
+        assertEquals(403, assertThrows(ResponseStatusException.class,
+                () -> controller.unmerge(historyId, "synthetic", "correction")).getStatusCode().value());
+        assertThrows(SecurityException.class,
+                () -> service.unmergePatientsInFacility(LOCAL, historyId, "synthetic", "correction"));
+        FacilityContext.setFacilityId(LOCAL);
+        assertThrows(SecurityException.class,
+                () -> service.unmergePatientsInFacility(FOREIGN, historyId, "synthetic", "correction"));
+        verifyNoInteractions(patients, histories, outbox, publisher);
+    }
+
+    @Test void unmergeRejectsForeignMissingAndWrongIdentityHistory() {
+        FacilityContext.setFacilityId(LOCAL);
+        var foreign = mergeHistory(FOREIGN);
+        var wrong = mergeHistory(LOCAL);
+        UUID requested = foreign.getId();
+        when(histories.findByIdAndFacilityId(requested, LOCAL))
+                .thenReturn(Optional.of(foreign), Optional.of(wrong), Optional.empty());
+        for (int i = 0; i < 3; i++) {
+            assertThrows(NoSuchElementException.class,
+                    () -> controller.unmerge(requested, "synthetic", "correction"));
+        }
+        assertFalse(foreign.isReversed());
+        assertFalse(wrong.isReversed());
+        verify(histories, times(3)).findByIdAndFacilityId(requested, LOCAL);
+        verifyNoMoreInteractions(histories);
+        verifyNoInteractions(patients, outbox, publisher);
+    }
+
+    @Test void unmergeRejectsForeignSourceBeforeMutation() {
+        FacilityContext.setFacilityId(LOCAL);
+        var history = mergeHistory(LOCAL);
+        var source = mergedSource(FOREIGN);
+        when(histories.findByIdAndFacilityId(history.getId(), LOCAL)).thenReturn(Optional.of(history));
+        when(patients.findByIdAndFacilityId(SOURCE, LOCAL)).thenReturn(Optional.of(source));
+        assertThrows(NoSuchElementException.class,
+                () -> controller.unmerge(history.getId(), "synthetic", "correction"));
+        assertStillMerged(source, history);
+        verify(patients).findByIdAndFacilityId(SOURCE, LOCAL);
+        verifyNoMoreInteractions(patients);
+        verify(histories).findByIdAndFacilityId(history.getId(), LOCAL);
+        verifyNoMoreInteractions(histories);
+        verifyNoInteractions(outbox, publisher);
+    }
+
+    @Test void unmergeRejectsForeignOrMissingSurvivorBeforeMutation() {
+        FacilityContext.setFacilityId(LOCAL);
+        var history = mergeHistory(LOCAL);
+        var source = mergedSource(LOCAL);
+        when(histories.findByIdAndFacilityId(history.getId(), LOCAL)).thenReturn(Optional.of(history));
+        when(patients.findByIdAndFacilityId(SOURCE, LOCAL)).thenReturn(Optional.of(source));
+        when(patients.findByIdAndFacilityId(SURVIVOR, LOCAL))
+                .thenReturn(Optional.of(patient(SURVIVOR, FOREIGN)), Optional.empty());
+        for (int i = 0; i < 2; i++) {
+            assertThrows(NoSuchElementException.class,
+                    () -> controller.unmerge(history.getId(), "synthetic", "correction"));
+            assertStillMerged(source, history);
+        }
+        verify(patients, times(2)).findByIdAndFacilityId(SOURCE, LOCAL);
+        verify(patients, times(2)).findByIdAndFacilityId(SURVIVOR, LOCAL);
+        verifyNoMoreInteractions(patients);
+        verify(histories, times(2)).findByIdAndFacilityId(history.getId(), LOCAL);
+        verifyNoMoreInteractions(histories);
+        verifyNoInteractions(outbox, publisher);
+    }
+
+    @Test void unmergeRejectsStaleHistoryAndAlreadyReversedHistory() {
+        FacilityContext.setFacilityId(LOCAL);
+        var history = mergeHistory(LOCAL);
+        var source = mergedSource(LOCAL);
+        UUID newPointer = new UUID(0, 707);
+        source.setSurvivingPatientId(newPointer);
+        when(histories.findByIdAndFacilityId(history.getId(), LOCAL)).thenReturn(Optional.of(history));
+        when(patients.findByIdAndFacilityId(SOURCE, LOCAL)).thenReturn(Optional.of(source));
+        when(patients.findByIdAndFacilityId(SURVIVOR, LOCAL)).thenReturn(Optional.of(patient(SURVIVOR, LOCAL)));
+        assertThrows(IllegalStateException.class,
+                () -> controller.unmerge(history.getId(), "synthetic", "correction"));
+        assertEquals(newPointer, source.getSurvivingPatientId());
+        assertFalse(source.isActive());
+        assertFalse(history.isReversed());
+        history.setReversed(true);
+        assertThrows(IllegalStateException.class,
+                () -> controller.unmerge(history.getId(), "synthetic", "correction"));
+        verify(patients).findByIdAndFacilityId(SOURCE, LOCAL);
+        verify(patients).findByIdAndFacilityId(SURVIVOR, LOCAL);
+        verifyNoMoreInteractions(patients);
+        verify(histories, times(2)).findByIdAndFacilityId(history.getId(), LOCAL);
+        verifyNoMoreInteractions(histories);
+        verifyNoInteractions(outbox, publisher);
+    }
+
+    @Test void authorizedUnmergeRestoresSourceAndEmitsEvent() {
+        FacilityContext.setFacilityId(LOCAL);
+        var history = mergeHistory(LOCAL);
+        var source = mergedSource(LOCAL);
+        var survivor = patient(SURVIVOR, LOCAL);
+        when(histories.findByIdAndFacilityId(history.getId(), LOCAL)).thenReturn(Optional.of(history));
+        when(patients.findByIdAndFacilityId(SOURCE, LOCAL)).thenReturn(Optional.of(source));
+        when(patients.findByIdAndFacilityId(SURVIVOR, LOCAL)).thenReturn(Optional.of(survivor));
+        when(histories.save(history)).thenReturn(history);
+        assertSame(history, controller.unmerge(history.getId(), "synthetic", "correction"));
+        assertUnchanged(source);
+        assertUnchanged(survivor);
+        assertTrue(history.isReversed());
+        verify(patients).findByIdAndFacilityId(SOURCE, LOCAL);
+        verify(patients).findByIdAndFacilityId(SURVIVOR, LOCAL);
+        verify(patients).save(source);
+        verifyNoMoreInteractions(patients);
+        verify(histories).findByIdAndFacilityId(history.getId(), LOCAL);
+        verify(histories).save(history);
+        verifyNoMoreInteractions(histories);
+        verify(outbox).save(any(TransactionalOutboxEntity.class));
+        verify(publisher).publishEvent(new MpiCommandService.PatientUnmergedApplicationEvent(
+                LOCAL, SOURCE, SURVIVOR, history.getId()));
+    }
+
+    private static PatientMergeHistoryEntity mergeHistory(UUID facility) {
+        var history = new PatientMergeHistoryEntity();
+        history.setFacilityId(facility);
+        history.setSourcePatientId(SOURCE);
+        history.setSurvivingPatientId(SURVIVOR);
+        history.setMergedBy("synthetic");
+        return history;
+    }
+
+    private static PatientAggregateEntity mergedSource(UUID facility) {
+        var source = patient(SOURCE, facility);
+        source.setGoldenRecord(false);
+        source.setActive(false);
+        source.setSurvivingPatientId(SURVIVOR);
+        return source;
+    }
+
+    private static void assertStillMerged(PatientAggregateEntity source, PatientMergeHistoryEntity history) {
+        assertFalse(source.isGoldenRecord());
+        assertFalse(source.isActive());
+        assertEquals(SURVIVOR, source.getSurvivingPatientId());
+        assertFalse(history.isReversed());
+    }
+
     private static PatientAggregateEntity patient(UUID id, UUID facility) {
         var p = new PatientAggregateEntity();
         p.setId(id);
