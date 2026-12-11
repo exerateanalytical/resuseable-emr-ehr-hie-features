@@ -16,6 +16,7 @@ import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
 import com.opeshealth.healthcore.security.crypto.PiiVaultCrypto;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Query;
@@ -261,6 +262,35 @@ public class MpiCommandService {
 
         return patientRepo.findByIdIn(blockIds).stream()
                 .filter(PatientAggregateEntity::isGoldenRecord)
+                .map(c -> {
+                    double score = FellegiSunterMatcher.score(familyName, givenName, birthDate, gender, phone, c);
+                    return new MatchCandidate(c, score, FellegiSunterMatcher.classify(score));
+                })
+                .filter(mc -> mc.score() >= 0.50)
+                .sorted(Comparator.comparingDouble(MatchCandidate::score).reversed())
+                .toList();
+    }
+
+    /** Facility-authorized duplicate matching for the REST boundary. */
+    @Transactional(readOnly = true)
+    public List<MatchCandidate> findProbabilisticMatchesInFacility(
+            UUID facilityId, String familyName, String givenName, LocalDate birthDate, String gender, String phone) {
+        if (facilityId == null || !FacilityContext.getFacilityId().filter(facilityId::equals).isPresent()) {
+            throw new SecurityException("Facility scope required");
+        }
+        String blockKey = FellegiSunterMatcher.phoneticKey(familyName);
+        int year = birthDate.getYear();
+        List<UUID> blockIds = phoneticRepo
+                .findByFamilyMetaphoneAndBirthYearBetween(blockKey, year - 2, year + 2)
+                .stream().map(PatientPhoneticIndexEntity::getPatientId)
+                .filter(Objects::nonNull).distinct().toList();
+        if (blockIds.isEmpty()) return List.of();
+        Set<UUID> authorizedIds = new HashSet<>(blockIds);
+
+        return patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(facilityId, blockIds)
+                .stream()
+                .filter(c -> c != null && facilityId.equals(c.getFacilityId())
+                        && authorizedIds.contains(c.getId()) && c.isActive() && c.isGoldenRecord())
                 .map(c -> {
                     double score = FellegiSunterMatcher.score(familyName, givenName, birthDate, gender, phone, c);
                     return new MatchCandidate(c, score, FellegiSunterMatcher.classify(score));

@@ -100,7 +100,11 @@ public class FhirPatientController {
             @RequestParam LocalDate birthDate,
             @RequestParam String gender,
             @RequestParam(required = false) String phone) {
-        return mpiService.findProbabilisticMatches(familyName, givenName, birthDate, gender, phone);
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility == null) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Facility scope required");
+        }
+        return mpiService.findProbabilisticMatchesInFacility(activeFacility, familyName, givenName, birthDate, gender, phone);
     }
 
     @GetMapping("/api/v1/mpi/patients/fuzzy-search")
