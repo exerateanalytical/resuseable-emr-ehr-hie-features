@@ -4319,7 +4319,34 @@ class HealthCoreDomainSafetyTest {
         UUID patientId = UUID.fromString(createdPatient.getIdElement().getIdPart());
 
         // Capability 4: Register R5-Backport Topic Subscriptions
-        assertEquals(6, controller.listSubscriptionTopics().getBody().size());
+        // Assert the actual canonical contract, not a stale count. The medication
+        // safety alert is part of the same default catalog as the original six.
+        var canonicalTopics = controller.listSubscriptionTopics().getBody();
+        assertNotNull(canonicalTopics);
+        var expectedTopicResources = Map.of(
+                "encounter-admit", "Encounter",
+                "critical-observation-alert", "Observation",
+                "critical-radiology-finding", "DiagnosticReport",
+                "break-the-glass-invoked", "AuditEvent",
+                "mdro-outbreak-detected", "DiagnosticReport",
+                "prom-suicide-risk-alert", "QuestionnaireResponse",
+                "bcma-adverse-medication-alert", "MedicationAdministration");
+        assertEquals(expectedTopicResources.size(), canonicalTopics.size());
+        var actualTopicResources = canonicalTopics.stream().collect(
+                java.util.stream.Collectors.toMap(
+                        topic -> topic.code(), topic -> topic.triggerResourceType()));
+        assertEquals(expectedTopicResources, actualTopicResources);
+        for (var topic : canonicalTopics) {
+            assertEquals("https://opeshealthsystems.com/fhir/SubscriptionTopic/" + topic.code(),
+                    topic.topicUrl());
+            assertEquals("active", topic.status());
+            assertTrue(topic.supportedFilterParameters().containsAll(List.of("facilityId", "patientId")));
+        }
+        var medicationSafetyTopic = canonicalTopics.stream()
+                .filter(topic -> "bcma-adverse-medication-alert".equals(topic.code()))
+                .findFirst().orElseThrow();
+        assertEquals(Set.of("facilityId", "patientId", "violationType"),
+                Set.copyOf(medicationSafetyTopic.supportedFilterParameters()));
         controller.createSubscription(new com.opeshealth.healthcore.quickstart.service.FhirSubscriptionTopicService.SubscriptionRegistrationRequest(
                 facilityId,
                 com.opeshealth.healthcore.quickstart.service.FhirSubscriptionTopicService.TOPIC_CRITICAL_OBSERVATION_ALERT,
