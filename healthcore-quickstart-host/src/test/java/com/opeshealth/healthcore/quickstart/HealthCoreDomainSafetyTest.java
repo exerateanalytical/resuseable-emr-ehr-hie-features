@@ -3877,7 +3877,8 @@ class HealthCoreDomainSafetyTest {
                         patients.put(e.getId(), e);
                         yield e;
                     }
-                    case "findById" -> Optional.ofNullable(patients.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(patients.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
                     case "findByFacilityIdAndMrn" -> patients.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && Objects.equals(e.getMrn(), a[1]))
                             .findFirst();
@@ -4063,6 +4064,23 @@ class HealthCoreDomainSafetyTest {
             ResponseEntity<Map<String, Object>> deleteResp = controller.deleteExportJob(jobId);
             assertEquals(202, deleteResp.getStatusCode().value());
             assertThrows(NoSuchElementException.class, () -> controller.getExportJobStatus(jobId, httpResp));
+
+            // A local encounter with a corrupt cross-facility patient reference must fail closed.
+            // Simulate this inconsistent persisted association only in the in-memory fixture.
+            PatientAggregateEntity foreignPatient = patients.get(pat2Id);
+            assertNotNull(foreignPatient);
+            foreignPatient.setFacilityId(foreignFacility);
+            savedEnc1.setPatientId(pat2Id);
+            try {
+                assertThrows(NoSuchElementException.class,
+                        () -> controller.kickOffPractitionerCohortExport(
+                                savedPract.getId(), "Patient", null, "application/fhir+ndjson",
+                                null, false, facilityId, facilityId, "respond-async",
+                                new MockHttpServletResponse()));
+            } finally {
+                savedEnc1.setPatientId(pat1Id);
+                foreignPatient.setFacilityId(facilityId);
+            }
 
             // 5. Verify PatientAuditAspect captured all Bulk Data Export actions with actor & jobId
             assertTrue(auditTrail.stream().anyMatch(r ->
