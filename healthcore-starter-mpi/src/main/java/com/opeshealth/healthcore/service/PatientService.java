@@ -471,6 +471,10 @@ public class PatientService {
         if (facilityId == null || !FacilityContext.getFacilityId().filter(facilityId::equals).isPresent()) {
             throw new AccessDeniedException("Active facility scope required");
         }
+        return resolvePatientInFacility(id, facilityId);
+    }
+
+    private PatientAggregateEntity resolvePatientInFacility(UUID id, UUID facilityId) {
         PatientAggregateEntity found = requireScopedPatient(id, facilityId);
         UUID pointer = found.getSurvivingPatientId();
         if (!found.isGoldenRecord() && pointer != null) {
@@ -514,8 +518,27 @@ public class PatientService {
             parseBirthDatePredicate(expr);
         }
         if (criteria.id() != null) {
-            Optional<PatientAggregateEntity> one = findPatientById(criteria.id())
-                    .filter(p -> matchesCriteria(p, criteria));
+            UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+            UUID requestedFacility = criteria.facilityId();
+            if (activeFacility != null && requestedFacility != null
+                    && !activeFacility.equals(requestedFacility)) {
+                throw new AccessDeniedException("Patient search facility does not match active facility context");
+            }
+            UUID scopedFacility = activeFacility != null ? activeFacility : requestedFacility;
+            Optional<PatientAggregateEntity> one;
+            if (scopedFacility != null) {
+                // Resolve both the requested ID and any surviving-record pointer
+                // within the same scope, before evaluating other search filters.
+                try {
+                    one = Optional.of(resolvePatientInFacility(criteria.id(), scopedFacility));
+                } catch (NoSuchElementException notFound) {
+                    one = Optional.empty();
+                }
+            } else {
+                // Preserve the existing unscoped internal SDK contract.
+                one = findPatientById(criteria.id());
+            }
+            one = one.filter(p -> matchesCriteria(p, criteria));
             List<PatientAggregateEntity> list = one.map(List::of).orElseGet(List::of);
             return new PatientSearchResult(list, list.size(), criteria.offset(), criteria.count());
         }
