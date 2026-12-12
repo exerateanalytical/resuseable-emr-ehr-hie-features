@@ -138,8 +138,15 @@ jobs:
       - name: Skip non-matching pack when workflow_dispatch filter is set
         id: filter
         shell: bash
+        env:
+          PACK_FILTER: ${{ inputs.pack_filter || '' }}
+          PACK_NAME: ${{ matrix.pack }}
         run: |
-          if [ -n "${{ github.event.inputs.pack_filter }}" ] && [ "${{ github.event.inputs.pack_filter }}" != "${{ matrix.pack }}" ]; then
+          case "$PACK_FILTER" in
+            ""|healthcore-pack-pharmacy|healthcore-pack-diagnostics|healthcore-pack-pharma-manufacturing|healthcore-pack-life-sciences|healthcore-pack-emr|healthcore-pack-ehr|healthcore-pack-his|healthcore-pack-hie) ;;
+            *) echo "Invalid pack selection" >&2; exit 1 ;;
+          esac
+          if [ -n "$PACK_FILTER" ] && [ "$PACK_FILTER" != "$PACK_NAME" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -285,6 +292,14 @@ jobs:
     needs: [ run-22-test-suites, verify-8-industry-packs-isolation ]
     if: always()
     steps:
+      - name: Checkout evidence reporting code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify pack evidence reporting regressions
+        run: python3 -m unittest discover -s scripts -p test_pack_isolation_evidence.py -v
+
       - name: Download Surefire 22-suite XML reports
         uses: actions/download-artifact@v4
         with:
@@ -305,9 +320,11 @@ jobs:
         env:
           SUITE_JOB_STATUS: ${{ needs.run-22-test-suites.result }}
           PACK_JOB_STATUS: ${{ needs.verify-8-industry-packs-isolation.result }}
+          PACK_FILTER: ${{ inputs.pack_filter || '' }}
         run: |
           python3 - <<'PY'
           import os, pathlib, xml.etree.ElementTree as ET
+          from scripts.pack_isolation_evidence import pack_evidence
 
           MODULES_22 = [
               "healthcore-starter-scheduling",
@@ -410,6 +427,7 @@ jobs:
 
           suite_status = os.environ.get("SUITE_JOB_STATUS", "unknown")
           pack_status = os.environ.get("PACK_JOB_STATUS", "unknown")
+          pack_result = pack_evidence(suite_status, pack_status, os.environ.get("PACK_FILTER", ""))
 
           md_lines = [
               "<!-- healthcore-jacoco-coverage-report -->",
@@ -420,7 +438,7 @@ jobs:
               "| Gate | Status | Aggregate Metric |",
               "|---|---|---|",
               f"| 22 Module Test Suites (`run-22-test-suites`) | `{suite_status}` | **{total_tests}** tests executed ({total_fail} failures, {total_err} errors) |",
-              f"| 8 Industry Packs Isolated (`verify-8-industry-packs-isolation`) | `{pack_status}` | All 8 packs verified with `HealthCoreDataFixture` |",
+              f"| Industry pack isolation (`verify-8-industry-packs-isolation`) | `{pack_status}` | {pack_result} |",
               f"| Aggregate JaCoCo Line Coverage | `{bar(agg_line)}` | **{agg_line:.1f}%** ({tot_line_cov}/{tot_line_cov + tot_line_miss} lines) |",
               f"| Aggregate JaCoCo Instruction / Branch Coverage | `{bar(agg_inst)}` | **{agg_inst:.1f}%** instructions · **{agg_br:.1f}%** branches |",
               "",
@@ -431,7 +449,7 @@ jobs:
               *rows,
               "",
               "<details>",
-              "<summary>Verified Industry Capability Packs (8/8 Isolated with HealthCoreDataFixture)</summary>",
+              "<summary>Configured industry capability packs (not individual job results)</summary>",
               "",
               "1. `healthcore-pack-pharmacy`",
               "2. `healthcore-pack-diagnostics`",
