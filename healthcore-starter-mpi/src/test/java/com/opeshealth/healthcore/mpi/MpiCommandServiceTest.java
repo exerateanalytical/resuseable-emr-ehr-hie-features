@@ -17,6 +17,10 @@ import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.time.LocalDate;
 import java.util.List;
@@ -249,6 +253,49 @@ class MpiCommandServiceTest {
         }
     }
 
+    private static void authenticate(String actor, String permission) {
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(actor, null,
+                        List.of(new SimpleGrantedAuthority(permission))));
+    }
+
+    @Test
+    void legacyMergeAndUnmergeRejectUnauthorizedCallersBeforeRepositoryAccess() {
+        UUID source = UUID.randomUUID(), survivor = UUID.randomUUID(), history = UUID.randomUUID();
+        var previousFacility = FacilityContext.getFacilityId();
+        var previousSecurity = SecurityContextHolder.getContext();
+        try {
+            FacilityContext.clear();
+            SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+            assertThrows(SecurityException.class,
+                    () -> service.mergePatients(facilityId, source, survivor, "synthetic-actor", "test"));
+            assertThrows(SecurityException.class,
+                    () -> service.unmergePatients(history, "synthetic-actor", "test"));
+            FacilityContext.setFacilityId(facilityId);
+            assertThrows(AccessDeniedException.class,
+                    () -> service.mergePatients(facilityId, source, survivor, "synthetic-actor", "test"));
+            assertThrows(AccessDeniedException.class,
+                    () -> service.unmergePatients(history, "synthetic-actor", "test"));
+            authenticate("synthetic-actor", "PERM_patient:read");
+            assertThrows(AccessDeniedException.class,
+                    () -> service.mergePatients(facilityId, source, survivor, "synthetic-actor", "test"));
+            assertThrows(AccessDeniedException.class,
+                    () -> service.unmergePatients(history, "synthetic-actor", "test"));
+            authenticate("synthetic-actor", "PERM_patient:write");
+            assertThrows(SecurityException.class,
+                    () -> service.mergePatients(UUID.randomUUID(), source, survivor, "synthetic-actor", "test"));
+            assertThrows(AccessDeniedException.class,
+                    () -> service.mergePatients(facilityId, source, survivor, "spoofed", "test"));
+            assertThrows(AccessDeniedException.class,
+                    () -> service.unmergePatients(history, "spoofed", "test"));
+            verifyNoInteractions(patientRepo, mergeRepo, outboxRepo, eventPublisher);
+        } finally {
+            FacilityContext.clear();
+            previousFacility.ifPresent(FacilityContext::setFacilityId);
+            SecurityContextHolder.setContext(previousSecurity);
+        }
+    }
+
     @Test
     void mergeAndUnmergeLifecycleUpdatesGoldenPointersAndPublishesEvents() {
         PatientAggregateEntity source = new PatientAggregateEntity();
@@ -267,33 +314,47 @@ class MpiCommandServiceTest {
         survivor.setBirthDate(LocalDate.of(1985, 1, 10));
         survivor.setGender("male");
 
-        when(patientRepo.findById(source.getId())).thenReturn(Optional.of(source));
-        when(patientRepo.findById(survivor.getId())).thenReturn(Optional.of(survivor));
+        when(patientRepo.findByIdAndFacilityId(source.getId(), facilityId)).thenReturn(Optional.of(source));
+        when(patientRepo.findByIdAndFacilityId(survivor.getId(), facilityId)).thenReturn(Optional.of(survivor));
         when(patientRepo.save(any(PatientAggregateEntity.class))).thenAnswer(inv -> inv.getArgument(0));
         when(mergeRepo.save(any(PatientMergeHistoryEntity.class))).thenAnswer(inv -> inv.getArgument(0));
 
-        assertThrows(IllegalArgumentException.class, () ->
-                service.mergePatients(facilityId, source.getId(), source.getId(), "admin", "invalid"));
+        var previousFacility = FacilityContext.getFacilityId();
+        var previousSecurity = SecurityContextHolder.getContext();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+            authenticate("him-officer-1", "PERM_patient:write");
+            assertThrows(IllegalArgumentException.class, () ->
+                    service.mergePatients(facilityId, source.getId(), source.getId(), "him-officer-1", "invalid"));
 
-        PatientMergeHistoryEntity history = service.mergePatients(
-                facilityId, source.getId(), survivor.getId(), "him-officer-1", "Confirmed duplicate CNI");
+            PatientMergeHistoryEntity history = service.mergePatients(
+                    facilityId, source.getId(), survivor.getId(), "him-officer-1", "Confirmed duplicate CNI");
 
-        assertFalse(source.isGoldenRecord());
-        assertFalse(source.isActive());
-        assertEquals(survivor.getId(), source.getSurvivingPatientId());
-        verify(eventPublisher).publishEvent(any(PatientMergedApplicationEvent.class));
+            assertFalse(source.isGoldenRecord());
+            assertFalse(source.isActive());
+            assertEquals(survivor.getId(), source.getSurvivingPatientId());
+            verify(eventPublisher).publishEvent(any(PatientMergedApplicationEvent.class));
 
-        when(mergeRepo.findById(history.getId())).thenReturn(Optional.of(history));
-        PatientMergeHistoryEntity reversed = service.unmergePatients(
-                history.getId(), "him-supervisor-1", "Twins mistakenly merged");
+            when(mergeRepo.findByIdAndFacilityId(history.getId(), facilityId)).thenReturn(Optional.of(history));
+            authenticate("him-supervisor-1", "PERM_patient:write");
+            PatientMergeHistoryEntity reversed = service.unmergePatients(
+                    history.getId(), "him-supervisor-1", "Twins mistakenly merged");
 
-        assertTrue(reversed.isReversed());
-        assertTrue(source.isGoldenRecord());
-        assertTrue(source.isActive());
-        assertNull(source.getSurvivingPatientId());
-        verify(eventPublisher).publishEvent(any(PatientUnmergedApplicationEvent.class));
+            assertTrue(reversed.isReversed());
+            assertTrue(source.isGoldenRecord());
+            assertTrue(source.isActive());
+            assertNull(source.getSurvivingPatientId());
+            verify(eventPublisher).publishEvent(any(PatientUnmergedApplicationEvent.class));
 
-        assertThrows(IllegalStateException.class, () ->
-                service.unmergePatients(history.getId(), "him-supervisor-1", "Duplicate reversal"));
+            assertThrows(IllegalStateException.class, () ->
+                    service.unmergePatients(history.getId(), "him-supervisor-1", "Duplicate reversal"));
+            verify(patientRepo, never()).findById(any());
+            verify(mergeRepo, never()).findById(any());
+        } finally {
+            FacilityContext.clear();
+            previousFacility.ifPresent(FacilityContext::setFacilityId);
+            SecurityContextHolder.setContext(previousSecurity);
+        }
     }
 }

@@ -417,15 +417,7 @@ public class MpiCommandService {
     @ClinicalAudit(action = "MPI_MERGE_PATIENT", resourceType = "Patient")
     public PatientMergeHistoryEntity mergePatients(
             UUID facilityId, UUID sourceId, UUID survivingId, String mergedBy, String reason) {
-        if (Objects.equals(sourceId, survivingId)) {
-            throw new IllegalArgumentException("Source and surviving patient IDs cannot be identical");
-        }
-        PatientAggregateEntity source = patientRepo.findById(sourceId)
-                .orElseThrow(() -> new NoSuchElementException("Source patient not found: " + sourceId));
-        PatientAggregateEntity survivor = patientRepo.findById(survivingId)
-                .orElseThrow(() -> new NoSuchElementException("Surviving patient not found: " + survivingId));
-
-        return persistMerge(facilityId, sourceId, survivingId, source, survivor, mergedBy, reason);
+        return mergePatientsInFacility(facilityId, sourceId, survivingId, mergedBy, reason);
     }
 
     /** Facility-authorized merge for the REST boundary. Both records must be authorized before any mutation. */
@@ -517,14 +509,9 @@ public class MpiCommandService {
     @Transactional
     @ClinicalAudit(action = "MPI_UNMERGE_PATIENT", resourceType = "Patient")
     public PatientMergeHistoryEntity unmergePatients(UUID mergeHistoryId, String reversedBy, String reason) {
-        PatientMergeHistoryEntity history = mergeRepo.findById(mergeHistoryId)
-                .orElseThrow(() -> new NoSuchElementException("Merge history not found: " + mergeHistoryId));
-        if (history.isReversed()) {
-            throw new IllegalStateException("Merge " + mergeHistoryId + " was already reversed");
-        }
-        PatientAggregateEntity source = patientRepo.findById(history.getSourcePatientId())
-                .orElseThrow(() -> new NoSuchElementException("Merged source patient not found"));
-        return persistUnmerge(history, source, reversedBy, reason);
+        UUID facilityId = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new SecurityException("Facility scope required"));
+        return unmergePatientsInFacility(facilityId, mergeHistoryId, reversedBy, reason);
     }
 
     /** Facility-authorized reversal: validate the history and both linked records before any mutation. */

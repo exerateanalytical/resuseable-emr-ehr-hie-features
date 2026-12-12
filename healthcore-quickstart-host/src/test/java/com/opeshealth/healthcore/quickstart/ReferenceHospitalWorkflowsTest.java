@@ -463,8 +463,8 @@ class ReferenceHospitalWorkflowsTest {
                 facilityId, FellegiSunterMatcher.phoneticKey("Fotso"), 1973, 1977)).thenReturn(List.of(block));
         when(patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(
                 facilityId, List.of(p1.getId()))).thenReturn(List.of(p1));
-        when(patientRepo.findById(p1.getId())).thenReturn(Optional.of(p1));
-        when(patientRepo.findById(p2.getId())).thenReturn(Optional.of(p2));
+        when(patientRepo.findByIdAndFacilityId(p1.getId(), facilityId)).thenReturn(Optional.of(p1));
+        when(patientRepo.findByIdAndFacilityId(p2.getId(), facilityId)).thenReturn(Optional.of(p2));
         when(patientRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
         when(mergeRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
@@ -477,12 +477,16 @@ class ReferenceHospitalWorkflowsTest {
         assertEquals(1, candidates.size());
         assertTrue(candidates.getFirst().score() >= 0.85);
 
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                "him.officer", null, List.of(new SimpleGrantedAuthority("PERM_patient:write"))));
         PatientMergeHistoryEntity merged = mpi.mergePatients(facilityId, p2.getId(), p1.getId(), "him.officer", "Duplicate registration");
         assertFalse(p2.isGoldenRecord());
         assertEquals(p1.getId(), p2.getSurvivingPatientId());
         verify(publisher).publishEvent(any(PatientMergedApplicationEvent.class));
 
-        when(mergeRepo.findById(merged.getId())).thenReturn(Optional.of(merged));
+        when(mergeRepo.findByIdAndFacilityId(merged.getId(), facilityId)).thenReturn(Optional.of(merged));
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                "him.lead", null, List.of(new SimpleGrantedAuthority("PERM_patient:write"))));
         mpi.unmergePatients(merged.getId(), "him.lead", "Verified distinct patients");
         assertTrue(p2.isGoldenRecord());
         verify(publisher).publishEvent(any(PatientUnmergedApplicationEvent.class));
