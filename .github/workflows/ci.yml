@@ -31,7 +31,8 @@ jobs:
 
       - name: Verify Maven build, dependency convergence, and unit/regression test suite
         run: |
-          mvn -B -ntp dependency:tree -DoutputFile=target/dependency-tree.txt
+          python3 -m unittest discover -s scripts -p test_maven_dependency_tree_retry.py
+          python3 scripts/maven_dependency_tree_retry.py
           mvn -B -ntp clean verify -DskipITs=true
 
       - name: Generate release SHA-256 checksums and optional artifact signature
