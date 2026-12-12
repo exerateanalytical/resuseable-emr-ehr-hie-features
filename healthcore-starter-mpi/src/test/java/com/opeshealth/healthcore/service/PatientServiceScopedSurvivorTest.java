@@ -143,4 +143,26 @@ class PatientServiceScopedSurvivorTest {
         verify(repo, never()).findById(any());
         verify(repo, never()).findAll();
     }
+
+    @Test void legacyReadsHonorActiveFacilityAndRejectForeignRecords() {
+        var alias = patient(ALIAS, false, false, SURVIVOR);
+        var survivor = patient(SURVIVOR, true, true, null);
+        when(repo.findByIdAndFacilityId(ALIAS, FACILITY)).thenReturn(Optional.of(alias));
+        when(repo.findByIdAndFacilityId(SURVIVOR, FACILITY)).thenReturn(Optional.of(survivor));
+        assertSame(survivor, service.getPatientById(ALIAS));
+        assertSame(survivor, service.findPatientById(ALIAS).orElseThrow());
+
+        var foreign = patient(SURVIVOR, true, true, null);
+        when(foreign.getFacilityId()).thenReturn(new UUID(0, 999));
+        when(repo.findByIdAndFacilityId(SURVIVOR, FACILITY)).thenReturn(Optional.of(foreign));
+        assertThrows(NoSuchElementException.class, () -> service.getPatientById(ALIAS));
+        assertTrue(service.findPatientById(ALIAS).isEmpty());
+        assertThrows(NoSuchElementException.class, () -> service.getFhirPatientById(ALIAS));
+        assertThrows(NoSuchElementException.class, () -> service.deactivatePatient(ALIAS));
+        assertThrows(NoSuchElementException.class, () -> service.deletePatient(ALIAS));
+        verify(repo, never()).findById(any());
+        verify(repo, never()).save(any());
+        verify(repo, never()).deleteById(any());
+        verifyNoInteractions(identifiers, demographics);
+    }
 }
