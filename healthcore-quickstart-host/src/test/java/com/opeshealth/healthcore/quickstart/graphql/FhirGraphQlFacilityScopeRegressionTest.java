@@ -335,18 +335,22 @@ class FhirGraphQlFacilityScopeRegressionTest {
         var repo = mock(PatientRepository.class);
         var identifiers = mock(com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientIdentifierRepository.class);
         var service = new PatientService(repo, identifiers, null);
-        var indexed = new com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientIdentifierEntity();
         UUID foreignId = new UUID(0, 112);
-        indexed.setPatientId(foreignId);
-        when(identifiers.findByIdentifierSystemAndBlindIndex(eq("urn:synthetic:test"), anyString()))
-                .thenReturn(Optional.of(indexed));
+        String blind = com.opeshealth.healthcore.security.crypto.PiiVaultCrypto.blindIndex("SYN-ONLY");
+        // Simulate a stale or defective scoped projection returning a foreign ID.
+        when(identifiers.findPatientIdsByFacilityAndIdentifier(ACTIVE, "urn:synthetic:test", blind))
+                .thenReturn(List.of(foreignId));
         when(repo.findByIdAndFacilityId(foreignId, ACTIVE))
                 .thenReturn(Optional.of(syntheticPatient(foreignId, FOREIGN)));
         var criteria = new PatientService.PatientSearchCriteria(null, null, "urn:synthetic:test|SYN-ONLY",
                 null, null, null, null, null, null, null, null, 0, 20);
         assertEquals(0, service.searchPatients(criteria).total());
         verify(repo).findByIdAndFacilityId(foreignId, ACTIVE);
-        verify(identifiers).findByIdentifierSystemAndBlindIndex(eq("urn:synthetic:test"), anyString());
+        verify(identifiers).findPatientIdsByFacilityAndIdentifier(ACTIVE, "urn:synthetic:test", blind);
+        verify(identifiers, never()).findByIdentifierSystemAndBlindIndex(anyString(), anyString());
+        verify(identifiers, never()).findByPatientId(foreignId);
+        verify(repo, never()).findById(any());
+        verify(repo, never()).findAll();
         verifyNoMoreInteractions(repo, identifiers);
     }
 
