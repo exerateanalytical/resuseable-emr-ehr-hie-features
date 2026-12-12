@@ -475,12 +475,8 @@ public class PatientService {
     }
 
     private PatientAggregateEntity resolvePatientInFacility(UUID id, UUID facilityId) {
-        PatientAggregateEntity found = requireScopedPatient(id, facilityId);
-        UUID pointer = found.getSurvivingPatientId();
-        if (!found.isGoldenRecord() && pointer != null) {
-            return requireScopedPatient(pointer, facilityId);
-        }
-        return found;
+        return resolveScopedSearchCandidate(requireScopedPatient(id, facilityId), facilityId)
+                .orElseThrow(() -> new NoSuchElementException("Patient not found"));
     }
 
     private PatientAggregateEntity requireScopedPatient(UUID id, UUID facilityId) {
@@ -705,14 +701,20 @@ public class PatientService {
             return Optional.empty();
         }
         UUID pointer = candidate.getSurvivingPatientId();
-        if (!candidate.isGoldenRecord() && pointer != null) {
-            try {
-                return Optional.of(requireScopedPatient(pointer, facilityId));
-            } catch (NoSuchElementException notFound) {
-                return Optional.empty();
-            }
+        if (candidate.isGoldenRecord()) {
+            return pointer == null ? Optional.of(candidate) : Optional.empty();
         }
-        return Optional.of(candidate);
+        if (pointer == null || pointer.equals(candidate.getId())) {
+            return Optional.empty();
+        }
+        try {
+            PatientAggregateEntity survivor = requireScopedPatient(pointer, facilityId);
+            return survivor.isActive() && survivor.isGoldenRecord()
+                    && survivor.getSurvivingPatientId() == null
+                    ? Optional.of(survivor) : Optional.empty();
+        } catch (NoSuchElementException notFound) {
+            return Optional.empty();
+        }
     }
 
     private List<PatientAggregateEntity> resolveCandidatePool(PatientSearchCriteria c, UUID facilityId) {
