@@ -732,19 +732,32 @@ public class PatientService {
             }
             if (identifierRepo != null) {
                 String lookupSystem = !isBlank(sys) ? sys : NATIONAL_ID_SYSTEM;
-                Optional<PatientIdentifierEntity> byBlind = identifierRepo
-                        .findByIdentifierSystemAndBlindIndex(lookupSystem, PiiVaultCrypto.blindIndex(val));
-                if (byBlind.isPresent()) {
-                    UUID candidateId = byBlind.get().getPatientId();
-                    if (candidateId == null) return List.of();
-                    if (facilityId != null) {
-                        try {
-                            return List.of(requireScopedPatient(candidateId, facilityId));
-                        } catch (NoSuchElementException notFound) {
-                            return List.of();
+                String blind = PiiVaultCrypto.blindIndex(val);
+                if (facilityId != null) {
+                    // Scope the index projection itself, before hydrating any patient.
+                    List<UUID> candidateIds = identifierRepo
+                            .findPatientIdsByFacilityAndIdentifier(facilityId, lookupSystem, blind);
+                    if (!candidateIds.isEmpty()) {
+                        List<PatientAggregateEntity> scoped = new ArrayList<>();
+                        for (UUID candidateId : new LinkedHashSet<>(candidateIds)) {
+                            if (candidateId == null) continue;
+                            try {
+                                scoped.add(requireScopedPatient(candidateId, facilityId));
+                            } catch (NoSuchElementException notFound) {
+                                // A stale or foreign projection cannot authorize hydration.
+                            }
                         }
+                        return scoped;
                     }
-                    return patientRepo.findById(candidateId).map(List::of).orElseGet(List::of);
+                } else {
+                    // Preserve the legacy unscoped SDK contract for this increment.
+                    Optional<PatientIdentifierEntity> byBlind = identifierRepo
+                            .findByIdentifierSystemAndBlindIndex(lookupSystem, blind);
+                    if (byBlind.isPresent()) {
+                        UUID candidateId = byBlind.get().getPatientId();
+                        if (candidateId == null) return List.of();
+                        return patientRepo.findById(candidateId).map(List::of).orElseGet(List::of);
+                    }
                 }
             }
         }

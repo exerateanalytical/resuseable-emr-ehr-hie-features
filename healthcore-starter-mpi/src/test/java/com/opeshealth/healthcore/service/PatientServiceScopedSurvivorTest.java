@@ -99,4 +99,48 @@ class PatientServiceScopedSurvivorTest {
         assertSame(inactive, service.getPatientByIdInFacility(ALIAS, FACILITY));
         verify(repo, never()).findById(any());
     }
+
+    @Test void scopedIdentifierSearchUsesProjectionAndRechecksOwnership() {
+        String system = "urn:synthetic";
+        String value = "SYNTHETIC-IDENTIFIER";
+        String blind = com.opeshealth.healthcore.security.crypto.PiiVaultCrypto.blindIndex(value);
+        UUID foreignId = new UUID(0, 999);
+        var good = patient(SURVIVOR, true, true, null);
+        var foreign = patient(foreignId, true, true, null);
+        when(foreign.getFacilityId()).thenReturn(new UUID(0, 998));
+        var identifier = mock(com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientIdentifierEntity.class);
+        when(identifier.getIdentifierSystem()).thenReturn(system);
+        when(identifier.getBlindIndex()).thenReturn(blind);
+        when(identifiers.findPatientIdsByFacilityAndIdentifier(FACILITY, system, blind))
+                .thenReturn(List.of(foreignId, SURVIVOR, SURVIVOR));
+        when(repo.findByIdAndFacilityId(foreignId, FACILITY)).thenReturn(Optional.of(foreign));
+        when(repo.findByIdAndFacilityId(SURVIVOR, FACILITY)).thenReturn(Optional.of(good));
+        when(identifiers.findByPatientId(SURVIVOR)).thenReturn(List.of(identifier));
+        var query = new PatientService.PatientSearchCriteria(null, FACILITY, system + "|" + value,
+                null, null, null, null, null, null, null, null, 0, 20);
+
+        assertEquals(List.of(good), service.searchPatients(query).patients());
+        verify(identifiers, never()).findByIdentifierSystemAndBlindIndex(anyString(), anyString());
+        verify(identifiers, never()).findByPatientId(foreignId);
+        verify(repo, never()).findById(any());
+        verify(repo, never()).findAll();
+        verify(repo, never()).findByFacilityId(FACILITY);
+    }
+
+    @Test void scopedIdentifierSearchWithNoProjectionRetainsScopedFallback() {
+        String system = "urn:synthetic";
+        String value = "SYNTHETIC-IDENTIFIER";
+        String blind = com.opeshealth.healthcore.security.crypto.PiiVaultCrypto.blindIndex(value);
+        when(identifiers.findPatientIdsByFacilityAndIdentifier(FACILITY, system, blind))
+                .thenReturn(List.of());
+        when(repo.findByFacilityId(FACILITY)).thenReturn(List.of());
+        var query = new PatientService.PatientSearchCriteria(null, FACILITY, system + "|" + value,
+                null, null, null, null, null, null, null, null, 0, 20);
+
+        assertTrue(service.searchPatients(query).patients().isEmpty());
+        verify(repo).findByFacilityId(FACILITY);
+        verify(identifiers, never()).findByIdentifierSystemAndBlindIndex(anyString(), anyString());
+        verify(repo, never()).findById(any());
+        verify(repo, never()).findAll();
+    }
 }
