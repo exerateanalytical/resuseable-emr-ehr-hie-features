@@ -165,4 +165,52 @@ class PatientServiceScopedSurvivorTest {
         verify(repo, never()).deleteById(any());
         verifyNoInteractions(identifiers, demographics);
     }
+
+    @Test void registrationRejectsConflictingFacilityBeforeRepositoryAccess() {
+        UUID foreign = new UUID(0, 999);
+        var entity = new PatientAggregateEntity();
+        entity.setFacilityId(foreign);
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> service.createPatient(entity));
+        assertEquals(foreign, entity.getFacilityId());
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> service.createFromFhirJson(foreign, "{}"));
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> service.validateFhirPatient(null, foreign, true, null));
+        verifyNoInteractions(repo, identifiers, demographics);
+    }
+
+    @Test void registrationDefaultsToActiveFacilityBeforeDuplicateMrnCheck() {
+        var entity = new PatientAggregateEntity();
+        entity.setMrn("SYNTHETIC-MRN");
+        entity.setFamilyName("Synthetic");
+        entity.setGivenName("Fixture");
+        entity.setBirthDate(java.time.LocalDate.of(2000, 1, 1));
+        entity.setGender("male");
+        var duplicate = patient(ALIAS, true, true, null);
+        when(repo.findByFacilityIdAndMrn(FACILITY, "SYNTHETIC-MRN")).thenReturn(Optional.of(duplicate));
+
+        assertThrows(IllegalStateException.class, () -> service.createPatient(entity));
+        assertEquals(FACILITY, entity.getFacilityId());
+        verify(repo).findByFacilityIdAndMrn(FACILITY, "SYNTHETIC-MRN");
+        verify(repo, never()).save(any());
+        verifyNoMoreInteractions(repo);
+        verifyNoInteractions(identifiers, demographics);
+    }
+
+    @Test void fhirValidationDefaultsToActiveFacilityBeforeDuplicateMrnCheck() {
+        var incoming = new org.hl7.fhir.r4.model.Patient();
+        incoming.addName().setFamily("Synthetic").addGiven("Fixture");
+        incoming.setBirthDateElement(new org.hl7.fhir.r4.model.DateType("2000-01-01"));
+        incoming.setGender(org.hl7.fhir.r4.model.Enumerations.AdministrativeGender.MALE);
+        incoming.addIdentifier().setSystem("urn:opes:mrn").setValue("SYNTHETIC-MRN");
+        var duplicate = patient(ALIAS, true, true, null);
+        when(repo.findByFacilityIdAndMrn(FACILITY, "SYNTHETIC-MRN"))
+                .thenReturn(Optional.of(duplicate));
+        assertThrows(IllegalStateException.class,
+                () -> service.validateFhirPatient(incoming, null, true, null));
+        verify(repo).findByFacilityIdAndMrn(FACILITY, "SYNTHETIC-MRN");
+        verifyNoMoreInteractions(repo);
+        verifyNoInteractions(identifiers, demographics);
+    }
 }
