@@ -36,6 +36,9 @@ jobs:
           java-version: '25'
           cache: maven
 
+      - name: Verify fixture matrix scheduling policy
+        run: python3 -m unittest discover -s scripts -p test_fixture_matrix_policy.py -v
+
       - name: Run 22 core, platform, and specialty starter test suites with JaCoCo
         run: |
           MODULES=(
@@ -124,6 +127,8 @@ jobs:
     needs: run-22-test-suites
     strategy:
       fail-fast: false
+      # Bound simultaneous cold Maven downloads; still run every selected pack.
+      max-parallel: 2
       matrix:
         pack:
           - healthcore-pack-pharmacy
