@@ -338,6 +338,14 @@ jobs:
     needs: [ run-22-test-suites ]
     if: always()
     steps:
+      - name: Checkout evidence reporting code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify suite evidence reporting regressions
+        run: python3 -m unittest discover -s scripts -p test_suite_evidence.py -v
+
       - name: Download 22-suite Surefire XML reports
         uses: actions/download-artifact@v4
         with:
@@ -359,6 +367,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, pathlib, xml.etree.ElementTree as ET
+          from scripts.suite_evidence import suite_status as classify_suite
 
           MODULES_22 = [
               "healthcore-starter-scheduling",
@@ -422,13 +431,14 @@ jobs:
 
           rows = []
           completed = 0
-          total_tests = total_fail = total_err = 0
+          total_tests = total_fail = total_err = total_skipped = 0
           tot_lc = tot_lm = tot_ic = tot_im = tot_bc = tot_bm = 0
 
           for mod in MODULES_22:
-              t, f, e, _ = parse_surefire(surefire_root / mod / "target" / "surefire-reports")
-              total_tests += t; total_fail += f; total_err += e
-              passed = (t > 0 and f == 0 and e == 0)
+              t, f, e, s = parse_surefire(surefire_root / mod / "target" / "surefire-reports")
+              total_tests += t; total_fail += f; total_err += e; total_skipped += s
+              status = classify_suite(t, f, e, s)
+              passed = status == "PASS"
               if passed:
                   completed += 1
               counters = parse_jacoco(jacoco_root / mod / "target" / "site" / "jacoco" / "jacoco.xml")
@@ -437,8 +447,7 @@ jobs:
               bc, bm = counters.get("BRANCH", (0, 0))
               tot_lc += lc; tot_lm += lm; tot_ic += ic; tot_im += im; tot_bc += bc; tot_bm += bm
               lp, ip, bp = pct(lc, lm), pct(ic, im), pct(bc, bm)
-              status = "✅ PASS" if passed else ("❌ FAIL" if t > 0 else "⚠️ NO REPORT")
-              rows.append(f"| `{mod}` | {status} | {t} ({f}F/{e}E) | `{bar(lp)}` **{lp:.1f}%** | {ip:.1f}% | {bp:.1f}% |")
+              rows.append(f"| `{mod}` | {status} | {t} ({f}F/{e}E/{s}S) | `{bar(lp)}` **{lp:.1f}%** | {ip:.1f}% | {bp:.1f}% |")
 
           comp_pct = 100.0 * completed / len(MODULES_22)
           agg_l, agg_i, agg_b = pct(tot_lc, tot_lm), pct(tot_ic, tot_im), pct(tot_bc, tot_bm)
@@ -448,11 +457,11 @@ jobs:
               "<!-- healthcore-ci-jacoco-coverage-report -->",
               "## OPES HealthCore CI — 22-Module Test Suite & JaCoCo Coverage Summary",
               "",
-              f"**22-Module Suite Completion:** `{bar(comp_pct, 20)}` **{completed}/{len(MODULES_22)} ({comp_pct:.0f}%)**",
+              f"**Fully Passed Suites (22 Modules):** `{bar(comp_pct, 20)}` **{completed}/{len(MODULES_22)} ({comp_pct:.0f}%)**",
               "",
               "| Metric | Status / Bar | Value |",
               "|---|---|---|",
-              f"| 22 Module Test Suites (`run-22-test-suites`) | `{suite_status}` | **{total_tests}** tests ({total_fail} failures, {total_err} errors) |",
+              f"| 22 Module Test Suites (`run-22-test-suites`) | `{suite_status}` | **{total_tests}** reported tests ({total_fail} failures, {total_err} errors, {total_skipped} skipped) |",
               f"| Aggregate JaCoCo Line Coverage | `{bar(agg_l)}` | **{agg_l:.1f}%** ({tot_lc}/{tot_lc + tot_lm} lines) |",
               f"| Aggregate JaCoCo Instruction / Branch | `{bar(agg_i)}` | **{agg_i:.1f}%** instructions · **{agg_b:.1f}%** branches |",
               "",

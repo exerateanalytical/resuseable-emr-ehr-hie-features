@@ -300,6 +300,9 @@ jobs:
       - name: Verify pack evidence reporting regressions
         run: python3 -m unittest discover -s scripts -p test_pack_isolation_evidence.py -v
 
+      - name: Verify suite evidence reporting regressions
+        run: python3 -m unittest discover -s scripts -p test_suite_evidence.py -v
+
       - name: Download Surefire 22-suite XML reports
         uses: actions/download-artifact@v4
         with:
@@ -324,6 +327,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, pathlib, xml.etree.ElementTree as ET
+          from scripts.suite_evidence import suite_status as classify_suite
           from scripts.pack_isolation_evidence import pack_evidence
 
           MODULES_22 = [
@@ -388,7 +392,7 @@ jobs:
 
           rows = []
           completed_modules = 0
-          total_tests = total_fail = total_err = 0
+          total_tests = total_fail = total_err = total_skipped = 0
           tot_line_cov = tot_line_miss = 0
           tot_inst_cov = tot_inst_miss = 0
           tot_br_cov = tot_br_miss = 0
@@ -400,7 +404,9 @@ jobs:
               total_tests += t
               total_fail += f
               total_err += e
-              passed = (t > 0 and f == 0 and e == 0)
+              total_skipped += s
+              status = classify_suite(t, f, e, s)
+              passed = status == "PASS"
               if passed:
                   completed_modules += 1
 
@@ -415,9 +421,8 @@ jobs:
               line_p = pct(lc, lm)
               inst_p = pct(ic, im)
               br_p = pct(bc, bm)
-              status = "✅ PASS" if passed else ("❌ FAIL" if t > 0 else "⚠️ NO REPORT")
               rows.append(
-                  f"| `{mod}` | {status} | {t} ({f}F/{e}E) | `{bar(line_p)}` **{line_p:.1f}%** | {inst_p:.1f}% | {br_p:.1f}% |"
+                  f"| `{mod}` | {status} | {t} ({f}F/{e}E/{s}S) | `{bar(line_p)}` **{line_p:.1f}%** | {inst_p:.1f}% | {br_p:.1f}% |"
               )
 
           completion_pct = 100.0 * completed_modules / len(MODULES_22)
@@ -433,11 +438,11 @@ jobs:
               "<!-- healthcore-jacoco-coverage-report -->",
               "## OPES HealthCore — 22-Module JaCoCo Coverage & 8-Pack Isolation Report",
               "",
-              f"**Test Suite Completion (22 Modules):** `{bar(completion_pct, 20)}` **{completed_modules}/{len(MODULES_22)} ({completion_pct:.0f}%)**",
+              f"**Fully Passed Suites (22 Modules):** `{bar(completion_pct, 20)}` **{completed_modules}/{len(MODULES_22)} ({completion_pct:.0f}%)**",
               "",
               "| Gate | Status | Aggregate Metric |",
               "|---|---|---|",
-              f"| 22 Module Test Suites (`run-22-test-suites`) | `{suite_status}` | **{total_tests}** tests executed ({total_fail} failures, {total_err} errors) |",
+              f"| 22 Module Test Suites (`run-22-test-suites`) | `{suite_status}` | **{total_tests}** reported tests ({total_fail} failures, {total_err} errors, {total_skipped} skipped) |",
               f"| Industry pack isolation (`verify-8-industry-packs-isolation`) | `{pack_status}` | {pack_result} |",
               f"| Aggregate JaCoCo Line Coverage | `{bar(agg_line)}` | **{agg_line:.1f}%** ({tot_line_cov}/{tot_line_cov + tot_line_miss} lines) |",
               f"| Aggregate JaCoCo Instruction / Branch Coverage | `{bar(agg_inst)}` | **{agg_inst:.1f}%** instructions · **{agg_br:.1f}%** branches |",
