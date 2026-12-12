@@ -52,10 +52,13 @@ class FhirPatientRestMatchFacilityScopeRegressionTest {
 
     @Test void emptyBlockDoesNotHydratePatients() {
         FacilityContext.setFacilityId(LOCAL);
-        when(phonetics.findByFamilyMetaphoneAndBirthYearBetween(
-                FellegiSunterMatcher.phoneticKey(FAMILY), 1988, 1992)).thenReturn(List.of());
+        when(phonetics.findByFacilityAndFamilyMetaphoneAndBirthYearBetween(
+                LOCAL, FellegiSunterMatcher.phoneticKey(FAMILY), 1988, 1992)).thenReturn(List.of());
         assertTrue(controller.match(FAMILY, GIVEN, DOB, "FEMALE", null).isEmpty());
         verifyNoInteractions(patients);
+        verify(phonetics).findByFacilityAndFamilyMetaphoneAndBirthYearBetween(
+                LOCAL, FellegiSunterMatcher.phoneticKey(FAMILY), 1988, 1992);
+        verifyNoMoreInteractions(phonetics);
     }
 
     @Test void onlyAuthorizedActiveGoldenBlockedCandidateIsScored() {
@@ -69,8 +72,8 @@ class FhirPatientRestMatchFacilityScopeRegressionTest {
         var unexpected = patient(5, LOCAL);
         var unowned = patient(6, null);
         var ids = List.of(local.getId(), foreign.getId(), inactive.getId(), alias.getId(), unowned.getId());
-        when(phonetics.findByFamilyMetaphoneAndBirthYearBetween(
-                FellegiSunterMatcher.phoneticKey(FAMILY), 1988, 1992))
+        when(phonetics.findByFacilityAndFamilyMetaphoneAndBirthYearBetween(
+                LOCAL, FellegiSunterMatcher.phoneticKey(FAMILY), 1988, 1992))
                 .thenReturn(ids.stream().map(FhirPatientRestMatchFacilityScopeRegressionTest::block).toList());
         when(patients.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(LOCAL, ids))
                 .thenReturn(List.of(local, foreign, inactive, alias, unexpected, unowned));
@@ -81,6 +84,26 @@ class FhirPatientRestMatchFacilityScopeRegressionTest {
                 results.getFirst().score(), 0.0001);
         assertEquals(FellegiSunterMatcher.classify(results.getFirst().score()), results.getFirst().classification());
         verify(patients).findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(LOCAL, ids);
+        verifyNoMoreInteractions(patients);
+        verify(phonetics).findByFacilityAndFamilyMetaphoneAndBirthYearBetween(
+                LOCAL, FellegiSunterMatcher.phoneticKey(FAMILY), 1988, 1992);
+        verifyNoMoreInteractions(phonetics);
+    }
+
+    @Test void scopedBlockDeduplicatesPatientIdsAndDiscardsNullIds() {
+        FacilityContext.setFacilityId(LOCAL);
+        var local = patient(7, LOCAL);
+        String key = FellegiSunterMatcher.phoneticKey(FAMILY);
+        when(phonetics.findByFacilityAndFamilyMetaphoneAndBirthYearBetween(LOCAL, key, 1988, 1992))
+                .thenReturn(List.of(block(local.getId()), block(null), block(local.getId())));
+        when(patients.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(LOCAL, List.of(local.getId())))
+                .thenReturn(List.of(local));
+        var results = service.findProbabilisticMatchesInFacility(LOCAL, FAMILY, GIVEN, DOB, "FEMALE", null);
+        assertEquals(1, results.size());
+        assertSame(local, results.getFirst().candidate());
+        verify(phonetics).findByFacilityAndFamilyMetaphoneAndBirthYearBetween(LOCAL, key, 1988, 1992);
+        verifyNoMoreInteractions(phonetics);
+        verify(patients).findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(LOCAL, List.of(local.getId()));
         verifyNoMoreInteractions(patients);
     }
 

@@ -80,6 +80,21 @@ public class MpiCommandService {
     public interface PatientPhoneticRepository extends JpaRepository<PatientPhoneticIndexEntity, UUID> {
         List<PatientPhoneticIndexEntity> findByFamilyMetaphoneAndBirthYearBetween(
                 String familyMetaphone, int minYear, int maxYear);
+
+        // Authorize the blocking index through its owning patient before returning any index rows.
+        @Query(value = """
+                SELECT ph.* FROM hc_patient_phonetics ph
+                WHERE ph.family_metaphone = :familyMetaphone
+                  AND ph.birth_year BETWEEN :minYear AND :maxYear
+                  AND EXISTS (
+                    SELECT 1 FROM hc_patients p
+                    WHERE p.id = ph.patient_id AND p.facility_id = :facilityId
+                  )
+                """, nativeQuery = true)
+        List<PatientPhoneticIndexEntity> findByFacilityAndFamilyMetaphoneAndBirthYearBetween(
+                @Param("facilityId") UUID facilityId,
+                @Param("familyMetaphone") String familyMetaphone,
+                @Param("minYear") int minYear, @Param("maxYear") int maxYear);
     }
 
     public interface PatientMergeRepository extends JpaRepository<PatientMergeHistoryEntity, UUID> {
@@ -287,7 +302,7 @@ public class MpiCommandService {
         String blockKey = FellegiSunterMatcher.phoneticKey(familyName);
         int year = birthDate.getYear();
         List<UUID> blockIds = phoneticRepo
-                .findByFamilyMetaphoneAndBirthYearBetween(blockKey, year - 2, year + 2)
+                .findByFacilityAndFamilyMetaphoneAndBirthYearBetween(facilityId, blockKey, year - 2, year + 2)
                 .stream().map(PatientPhoneticIndexEntity::getPatientId)
                 .filter(Objects::nonNull).distinct().toList();
         if (blockIds.isEmpty()) return List.of();
