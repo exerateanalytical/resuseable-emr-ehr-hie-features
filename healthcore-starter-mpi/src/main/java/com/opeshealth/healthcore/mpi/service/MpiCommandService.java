@@ -328,7 +328,9 @@ public class MpiCommandService {
      */
     @Transactional(readOnly = true)
     public List<PatientAggregateEntity> findByFacilityAndFuzzyName(UUID facilityId, String query, int limit) {
-        Objects.requireNonNull(facilityId, "facilityId is required");
+        if (facilityId == null || !FacilityContext.getFacilityId().filter(facilityId::equals).isPresent()) {
+            throw new SecurityException("Facility scope required");
+        }
         if (query == null || query.isBlank()) {
             return List.of();
         }

@@ -528,16 +528,29 @@ class HealthCoreDomainSafetyTest {
                 });
 
         MpiCommandService mpi = new MpiCommandService(patientRepo, null, null, null, null, null, null, null);
-        List<PatientAggregateEntity> found = mpi.findByFacilityAndFuzzyName(facId, " syntheticalp ", 10);
-        assertEquals(List.of(matching), found);
-        assertEquals("SYN-4001", found.getFirst().getMrn());
-        assertEquals(List.of(matching, other), mpi.findByFacilityAndFuzzyName(facId, "syn-400", 10));
-        assertEquals(List.of(matching), mpi.findByFacilityAndFuzzyName(facId, "syn-400", 1));
-        assertTrue(mpi.findByFacilityAndFuzzyName(facId, "no-match", 10).isEmpty());
-        assertEquals(4, scopedCalls.get());
-        assertTrue(mpi.findByFacilityAndFuzzyName(facId, "   ", 10).isEmpty());
-        assertTrue(mpi.findByFacilityAndFuzzyName(facId, null, 10).isEmpty());
-        assertEquals(4, scopedCalls.get(), "Blank queries must not access patient data");
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(SecurityException.class, () -> mpi.findByFacilityAndFuzzyName(facId, "syntheticalp", 10));
+            assertThrows(SecurityException.class, () -> mpi.findByFacilityAndFuzzyName(null, "syntheticalp", 10));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignFacility);
+            assertThrows(SecurityException.class, () -> mpi.findByFacilityAndFuzzyName(facId, "syntheticalp", 10));
+            assertThrows(SecurityException.class, () -> mpi.findByFacilityAndFuzzyName(facId, " ", 10));
+            assertEquals(0, scopedCalls.get(), "Unauthorized queries must not access patient data");
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
+            List<PatientAggregateEntity> found = mpi.findByFacilityAndFuzzyName(facId, " syntheticalp ", 10);
+            assertEquals(List.of(matching), found);
+            assertEquals("SYN-4001", found.getFirst().getMrn());
+            assertEquals(List.of(matching, other), mpi.findByFacilityAndFuzzyName(facId, "syn-400", 10));
+            assertEquals(List.of(matching), mpi.findByFacilityAndFuzzyName(facId, "syn-400", 1));
+            assertTrue(mpi.findByFacilityAndFuzzyName(facId, "no-match", 10).isEmpty());
+            assertEquals(4, scopedCalls.get());
+            assertTrue(mpi.findByFacilityAndFuzzyName(facId, "   ", 10).isEmpty());
+            assertTrue(mpi.findByFacilityAndFuzzyName(facId, null, 10).isEmpty());
+            assertEquals(4, scopedCalls.get(), "Blank queries must not access patient data");
+        } finally {
+            previousFacility.ifPresentOrElse(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId, com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
     }
 
     private static PatientAggregateEntity syntheticFuzzyPatient(UUID facilityId, String mrn, String familyName) {
