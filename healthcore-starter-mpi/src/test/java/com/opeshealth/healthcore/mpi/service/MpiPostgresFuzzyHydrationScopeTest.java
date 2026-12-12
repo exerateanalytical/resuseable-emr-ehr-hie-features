@@ -1,6 +1,9 @@
 package com.opeshealth.healthcore.mpi.service;
 
 import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientAggregateEntity;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 
@@ -8,6 +11,7 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -19,6 +23,19 @@ class MpiPostgresFuzzyHydrationScopeTest {
     private final MpiCommandService.PatientRepository repo = mock(MpiCommandService.PatientRepository.class);
     private final JdbcTemplate jdbc = mock(JdbcTemplate.class);
     private final MpiCommandService service = new MpiCommandService(repo, null, null, null, null, null, null, jdbc);
+
+    private Optional<UUID> previousFacility;
+
+    @BeforeEach
+    void isolateFacilityContext() {
+        previousFacility = FacilityContext.getFacilityId();
+        FacilityContext.clear();
+    }
+
+    @AfterEach
+    void restoreFacilityContext() {
+        previousFacility.ifPresentOrElse(FacilityContext::setFacilityId, FacilityContext::clear);
+    }
 
     private void postgres() throws Exception {
         DataSource ds = mock(DataSource.class);
@@ -48,6 +65,7 @@ class MpiPostgresFuzzyHydrationScopeTest {
 
     @Test
     void hydrationRechecksScopeAndEligibilityAndRetainsSqlRank() throws Exception {
+        FacilityContext.setFacilityId(facility);
         postgres();
         var first = patient(facility, true, true);
         var second = patient(facility, true, true);
@@ -68,6 +86,7 @@ class MpiPostgresFuzzyHydrationScopeTest {
 
     @Test
     void emptySqlSelectionDoesNotHydrateOrFallBack() throws Exception {
+        FacilityContext.setFacilityId(facility);
         postgres();
         selected(List.of(), 6);
         assertTrue(service.findByFacilityAndFuzzyName(facility, "Synthetic", 6).isEmpty());
@@ -76,7 +95,16 @@ class MpiPostgresFuzzyHydrationScopeTest {
 
     @Test
     void missingFacilityRejectedBeforeAnyLookup() {
-        assertThrows(NullPointerException.class, () -> service.findByFacilityAndFuzzyName(null, "Synthetic", 6));
+        assertThrows(SecurityException.class, () -> service.findByFacilityAndFuzzyName(null, "Synthetic", 6));
+        verifyNoInteractions(repo, jdbc);
+    }
+
+    @Test
+    void absentOrConflictingFacilityContextRejectedBeforeAnyLookup() {
+        assertThrows(SecurityException.class, () -> service.findByFacilityAndFuzzyName(facility, "Synthetic", 6));
+        FacilityContext.setFacilityId(UUID.randomUUID());
+        assertThrows(SecurityException.class, () -> service.findByFacilityAndFuzzyName(facility, "Synthetic", 6));
+        assertThrows(SecurityException.class, () -> service.findByFacilityAndFuzzyName(facility, " ", 6));
         verifyNoInteractions(repo, jdbc);
     }
 }
