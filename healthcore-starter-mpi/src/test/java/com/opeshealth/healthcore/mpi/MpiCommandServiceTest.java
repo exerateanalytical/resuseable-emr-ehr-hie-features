@@ -99,22 +99,89 @@ class MpiCommandServiceTest {
         survivor.setGoldenRecord(true);
         mergedSource.setSurvivingPatientId(survivor.getId());
 
-        PatientIdentifierEntity ident = new PatientIdentifierEntity();
-        ident.setPatientId(mergedSource.getId());
-        ident.setIdentifierSystem("urn:cm:cni");
-        ident.setEncryptedValue("CM-CNI-112233");
-
         String expectedBlind = PiiVaultCrypto.blindIndex("CM-CNI-112233");
-        when(identifierRepo.findByIdentifierSystemAndBlindIndex("urn:cm:cni", expectedBlind))
-                .thenReturn(Optional.of(ident));
-        when(patientRepo.findById(mergedSource.getId())).thenReturn(Optional.of(mergedSource));
-        when(patientRepo.findById(survivor.getId())).thenReturn(Optional.of(survivor));
+        when(identifierRepo.findPatientIdsByFacilityAndIdentifier(facilityId, "urn:cm:cni", expectedBlind))
+                .thenReturn(List.of(mergedSource.getId()));
+        when(patientRepo.findByIdAndFacilityId(mergedSource.getId(), facilityId)).thenReturn(Optional.of(mergedSource));
+        when(patientRepo.findByIdAndFacilityId(survivor.getId(), facilityId)).thenReturn(Optional.of(survivor));
 
-        Optional<PatientAggregateEntity> found = service.findByEncryptedIdentifier("urn:cm:cni", "CM-CNI-112233");
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            Optional<PatientAggregateEntity> found = service.findByEncryptedIdentifier("urn:cm:cni", "CM-CNI-112233");
 
-        assertTrue(found.isPresent());
-        assertEquals(survivor.getId(), found.get().getId());
-        assertEquals("MRN-GOLDEN", found.get().getMrn());
+            assertTrue(found.isPresent());
+            assertEquals(survivor.getId(), found.get().getId());
+            assertEquals("MRN-GOLDEN", found.get().getMrn());
+            verify(identifierRepo, never()).findByIdentifierSystemAndBlindIndex(anyString(), anyString());
+            verify(patientRepo, never()).findById(any());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void encryptedIdentifierRequiresFacilityBeforeLookup() {
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.clear();
+            assertThrows(SecurityException.class,
+                    () -> service.findByEncryptedIdentifier("urn:synthetic", "TEST-ID"));
+            verifyNoInteractions(identifierRepo, patientRepo);
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void encryptedIdentifierRejectsAmbiguityAndForeignHydration() {
+        String blind = PiiVaultCrypto.blindIndex("TEST-ID");
+        var foreign = new PatientAggregateEntity();
+        foreign.setFacilityId(UUID.randomUUID());
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            when(identifierRepo.findPatientIdsByFacilityAndIdentifier(facilityId, "urn:synthetic", blind))
+                    .thenReturn(List.of(foreign.getId(), UUID.randomUUID()))
+                    .thenReturn(List.of(foreign.getId()));
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "TEST-ID").isEmpty());
+            verifyNoInteractions(patientRepo);
+            when(patientRepo.findByIdAndFacilityId(foreign.getId(), facilityId)).thenReturn(Optional.of(foreign));
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "TEST-ID").isEmpty());
+            verify(patientRepo, never()).findById(any());
+            verify(identifierRepo, never()).findByIdentifierSystemAndBlindIndex(anyString(), anyString());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void encryptedIdentifierRejectsForeignOrMissingSurvivor() {
+        String blind = PiiVaultCrypto.blindIndex("TEST-ID");
+        var source = new PatientAggregateEntity();
+        source.setFacilityId(facilityId);
+        source.setGoldenRecord(false);
+        var foreign = new PatientAggregateEntity();
+        foreign.setFacilityId(UUID.randomUUID());
+        source.setSurvivingPatientId(foreign.getId());
+        when(identifierRepo.findPatientIdsByFacilityAndIdentifier(facilityId, "urn:synthetic", blind))
+                .thenReturn(List.of(source.getId()));
+        when(patientRepo.findByIdAndFacilityId(source.getId(), facilityId)).thenReturn(Optional.of(source));
+        when(patientRepo.findByIdAndFacilityId(foreign.getId(), facilityId))
+                .thenReturn(Optional.empty()).thenReturn(Optional.of(foreign));
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "TEST-ID").isEmpty());
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "TEST-ID").isEmpty());
+            verify(patientRepo, never()).findById(any());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
     }
 
     @Test

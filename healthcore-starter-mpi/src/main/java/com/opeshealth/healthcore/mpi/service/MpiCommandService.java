@@ -67,6 +67,19 @@ public class MpiCommandService {
 
     public interface PatientIdentifierRepository extends JpaRepository<PatientIdentifierEntity, UUID> {
         Optional<PatientIdentifierEntity> findByIdentifierSystemAndBlindIndex(String system, String blindIndex);
+
+        // Project only the owning patient ID; do not hydrate the encrypted identifier.
+        @Query("""
+                SELECT DISTINCT i.patientId FROM PatientIdentifierEntity i
+                WHERE i.identifierSystem = :system AND i.blindIndex = :blindIndex
+                  AND EXISTS (
+                    SELECT p.id FROM PatientAggregateEntity p
+                    WHERE p.id = i.patientId AND p.facilityId = :facilityId
+                  )
+                """)
+        List<UUID> findPatientIdsByFacilityAndIdentifier(
+                @Param("facilityId") UUID facilityId, @Param("system") String system,
+                @Param("blindIndex") String blindIndex);
         List<PatientIdentifierEntity> findByPatientId(UUID patientId);
         List<PatientIdentifierEntity> findByPatientIdOrderByIdentifierSystemAsc(UUID patientId);
         Optional<PatientIdentifierEntity> findFirstByPatientIdAndIdentifierSystem(UUID patientId, String identifierSystem);
@@ -263,10 +276,26 @@ public class MpiCommandService {
 
     @Transactional(readOnly = true)
     public Optional<PatientAggregateEntity> findByEncryptedIdentifier(String system, String plaintextId) {
+        UUID facilityId = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new SecurityException("Facility scope required"));
         String blind = PiiVaultCrypto.blindIndex(plaintextId);
-        return identifierRepo.findByIdentifierSystemAndBlindIndex(system, blind)
-                .flatMap(ident -> patientRepo.findById(ident.getPatientId()))
-                .map(this::resolveSurviving);
+        List<UUID> ids = identifierRepo.findPatientIdsByFacilityAndIdentifier(facilityId, system, blind);
+        if (ids.size() != 1 || ids.getFirst() == null) {
+            return Optional.empty();
+        }
+        UUID id = ids.getFirst();
+        return patientRepo.findByIdAndFacilityId(id, facilityId)
+                .filter(p -> id.equals(p.getId()) && facilityId.equals(p.getFacilityId()))
+                .flatMap(p -> {
+                    UUID pointer = p.getSurvivingPatientId();
+                    if (p.isGoldenRecord() || pointer == null) {
+                        return Optional.of(p);
+                    }
+                    if (id.equals(pointer)) return Optional.empty();
+                    return patientRepo.findByIdAndFacilityId(pointer, facilityId)
+                            .filter(s -> pointer.equals(s.getId()) && facilityId.equals(s.getFacilityId())
+                                    && s.isGoldenRecord());
+                });
     }
 
     @Transactional(readOnly = true)
