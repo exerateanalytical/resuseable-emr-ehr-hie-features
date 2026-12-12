@@ -1270,6 +1270,8 @@ class HealthCoreDomainSafetyTest {
                         yield e;
                     }
                     case "findById" -> Optional.ofNullable(patients.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(patients.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
                     case "findByFacilityIdAndMrn" -> patients.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && Objects.equals(e.getMrn(), a[1]))
                             .findFirst();
@@ -2098,6 +2100,8 @@ class HealthCoreDomainSafetyTest {
                         yield e;
                     }
                     case "findById" -> Optional.ofNullable(patients.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(patients.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
                     case "findByFacilityIdAndMrn" -> Optional.empty();
                     default -> new ArrayList<>(patients.values());
                 });
@@ -2252,6 +2256,8 @@ class HealthCoreDomainSafetyTest {
                         yield e;
                     }
                     case "findById" -> Optional.ofNullable(patients.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(patients.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
                     case "findByFacilityIdAndMrn" -> patients.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && Objects.equals(e.getMrn(), a[1]))
                             .findFirst();
@@ -4337,6 +4343,8 @@ class HealthCoreDomainSafetyTest {
                         yield e;
                     }
                     case "findById" -> Optional.ofNullable(patStore.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(patStore.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
                     case "findByFacilityIdAndMrn" -> patStore.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && Objects.equals(e.getMrn(), a[1]))
                             .findFirst();
@@ -4716,6 +4724,8 @@ class HealthCoreDomainSafetyTest {
                         yield e;
                     }
                     case "findById" -> Optional.ofNullable(patStore.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(patStore.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
                     case "findByFacilityIdAndMrn" -> patStore.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && Objects.equals(e.getMrn(), a[1]))
                             .findFirst();
@@ -4888,6 +4898,8 @@ class HealthCoreDomainSafetyTest {
                         yield e;
                     }
                     case "findById" -> Optional.ofNullable(patStore.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(patStore.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
                     case "findByFacilityIdAndMrn" -> patStore.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && Objects.equals(e.getMrn(), a[1]))
                             .findFirst();
@@ -4931,6 +4943,8 @@ class HealthCoreDomainSafetyTest {
                 () -> ipsController.generatePatientIpsSummary(patientId, "synthetic-ips-actor", null, null, "RS256", false));
 
         com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+        assertTrue(patientService.findPatientById(patientId).isEmpty(), "Foreign facility must not resolve a known patient");
+        assertThrows(java.util.NoSuchElementException.class, () -> patientService.getPatientById(patientId));
         assertThrows(java.util.NoSuchElementException.class, () -> ipsController.seedPatientIpsData(seed));
         assertThrows(java.util.NoSuchElementException.class,
                 () -> ipsController.generatePatientIpsSummary(patientId, "synthetic-ips-actor", null, null, "RS256", false));
