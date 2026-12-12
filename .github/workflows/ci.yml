@@ -367,7 +367,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import os, pathlib, xml.etree.ElementTree as ET
-          from scripts.suite_evidence import suite_status as classify_suite
+          from scripts.suite_evidence import parse_surefire, suite_status as classify_suite
 
           MODULES_22 = [
               "healthcore-starter-scheduling",
@@ -409,18 +409,6 @@ jobs:
                       int(c.attrib.get("missed", "0")),
                   )
               return counters
-
-          def parse_surefire(mod_dir: pathlib.Path):
-              tests = failures = errors = skipped = 0
-              if not mod_dir.is_dir():
-                  return tests, failures, errors, skipped
-              for xf in mod_dir.glob("TEST-*.xml"):
-                  root = ET.parse(xf).getroot()
-                  tests += int(root.attrib.get("tests", "0"))
-                  failures += int(root.attrib.get("failures", "0"))
-                  errors += int(root.attrib.get("errors", "0"))
-                  skipped += int(root.attrib.get("skipped", "0"))
-              return tests, failures, errors, skipped
 
           def pct(cov: int, miss: int) -> float:
               total = cov + miss
