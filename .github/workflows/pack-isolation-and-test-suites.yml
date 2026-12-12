@@ -160,9 +160,8 @@ jobs:
       - name: Install HealthCore BOM, selected pack, and healthcore-testing to local Maven repository
         if: steps.filter.outputs.skip != 'true'
         run: |
-          mvn -B -ntp install -DskipTests \
-            -pl "healthcore-bom,packs/${{ matrix.pack }},healthcore-testing" \
-            -am
+          python3 -m unittest discover -s scripts -p test_maven_fixture_install_retry.py
+          python3 scripts/maven_fixture_install_retry.py "${{ matrix.pack }}"
 
       - name: Run IndustryPackFixtureIsolationTest for ${{ matrix.pack }}
         if: steps.filter.outputs.skip != 'true'
