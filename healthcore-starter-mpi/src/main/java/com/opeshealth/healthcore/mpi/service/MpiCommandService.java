@@ -409,6 +409,10 @@ public class MpiCommandService {
             throw new IllegalArgumentException("Distinct source and surviving patient IDs are required");
         }
         String actor = requireAuthenticatedMergeActor(mergedBy);
+        // Reject values that cannot be persisted without losing audit evidence.
+        if (actor.length() > 120 || (reason != null && reason.length() > 300)) {
+            throw new IllegalArgumentException("Merge actor or reason exceeds history field capacity");
+        }
         PatientAggregateEntity source = requireMergePatient(facilityId, sourceId);
         PatientAggregateEntity survivor = requireMergePatient(facilityId, survivingId);
         requireActiveGoldenMergeParticipant(source);
@@ -521,6 +525,9 @@ public class MpiCommandService {
             throw new IllegalStateException("Merge history does not match current source state");
         }
         requireActiveGoldenMergeParticipant(survivor);
+        if (formatReversalReason(history, actor, reason).length() > 300) {
+            throw new IllegalArgumentException("Reversal evidence exceeds history field capacity");
+        }
         return persistUnmerge(history, source, actor, reason);
     }
 
@@ -533,8 +540,7 @@ public class MpiCommandService {
         patientRepo.save(source);
 
         history.setReversed(true);
-        history.setReason((history.getReason() != null ? history.getReason() + " | REVERSED by " : "REVERSED by ")
-                + reversedBy + ": " + reason);
+        history.setReason(formatReversalReason(history, reversedBy, reason));
         history = mergeRepo.save(history);
 
         emitOutboxEvent("Patient", source.getId(), "PatientUnmergedEvent",
@@ -544,6 +550,11 @@ public class MpiCommandService {
                     history.getFacilityId(), source.getId(), history.getSurvivingPatientId(), history.getId()));
         }
         return history;
+    }
+
+    private static String formatReversalReason(PatientMergeHistoryEntity history, String reversedBy, String reason) {
+        return (history.getReason() != null ? history.getReason() + " | REVERSED by " : "REVERSED by ")
+                + reversedBy + ": " + reason;
     }
 
     public PatientAggregateEntity resolveSurviving(PatientAggregateEntity entity) {

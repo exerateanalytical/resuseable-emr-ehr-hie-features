@@ -463,6 +463,71 @@ class FhirPatientRestMergeFacilityScopeRegressionTest {
                 LOCAL, SOURCE, SURVIVOR, history.getId()));
     }
 
+    @Test void oversizedMergeAuditFieldsRejectedBeforeLookup() {
+        FacilityContext.setFacilityId(LOCAL);
+        assertThrows(IllegalArgumentException.class,
+                () -> controller.merge(LOCAL, SOURCE, SURVIVOR, "synthetic", "r".repeat(301)));
+        String longActor = "a".repeat(121);
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(longActor, null,
+                        List.of(new SimpleGrantedAuthority("PERM_patient:write"))));
+        assertThrows(IllegalArgumentException.class,
+                () -> service.mergePatientsInFacility(LOCAL, SOURCE, SURVIVOR, longActor, "duplicate"));
+        verifyNoInteractions(patients, histories, outbox, publisher);
+    }
+
+    @Test void mergeAuditFieldsAtCapacityPreserveEvidence() {
+        FacilityContext.setFacilityId(LOCAL);
+        String actor = "a".repeat(120);
+        String reason = "r".repeat(300);
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(actor, null,
+                        List.of(new SimpleGrantedAuthority("PERM_patient:write"))));
+        var source = patient(SOURCE, LOCAL);
+        var survivor = patient(SURVIVOR, LOCAL);
+        when(patients.findByIdAndFacilityId(SOURCE, LOCAL)).thenReturn(Optional.of(source));
+        when(patients.findByIdAndFacilityId(SURVIVOR, LOCAL)).thenReturn(Optional.of(survivor));
+        when(histories.save(any(PatientMergeHistoryEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        var history = service.mergePatientsInFacility(LOCAL, SOURCE, SURVIVOR, actor, reason);
+        assertEquals(actor, history.getMergedBy());
+        assertEquals(reason, history.getReason());
+        assertStillMerged(source, history);
+    }
+
+    @Test void reversalAuditCapacityCheckedBeforeMutationAndExactBoundaryPreserved() {
+        FacilityContext.setFacilityId(LOCAL);
+        var history = mergeHistory(LOCAL);
+        var source = mergedSource(LOCAL);
+        var survivor = patient(SURVIVOR, LOCAL);
+        String suffix = " | REVERSED by synthetic: correction";
+        String original = "r".repeat(300 - suffix.length());
+        history.setReason(original);
+        when(histories.findByIdAndFacilityId(history.getId(), LOCAL)).thenReturn(Optional.of(history));
+        when(patients.findByIdAndFacilityId(SOURCE, LOCAL)).thenReturn(Optional.of(source));
+        when(patients.findByIdAndFacilityId(SURVIVOR, LOCAL)).thenReturn(Optional.of(survivor));
+
+        assertThrows(IllegalArgumentException.class,
+                () -> service.unmergePatientsInFacility(LOCAL, history.getId(), "synthetic", "correction!"));
+        assertStillMerged(source, history);
+        assertEquals(original, history.getReason());
+        assertUnchanged(survivor);
+        verify(patients).findByIdAndFacilityId(SOURCE, LOCAL);
+        verify(patients).findByIdAndFacilityId(SURVIVOR, LOCAL);
+        verify(histories).findByIdAndFacilityId(history.getId(), LOCAL);
+        verifyNoMoreInteractions(patients, histories);
+        verifyNoInteractions(outbox, publisher);
+
+        when(histories.save(any(PatientMergeHistoryEntity.class))).thenAnswer(invocation -> invocation.getArgument(0));
+        assertSame(history, service.unmergePatientsInFacility(LOCAL, history.getId(), "synthetic", "correction"));
+        assertEquals(original + suffix, history.getReason());
+        assertEquals(300, history.getReason().length());
+        assertTrue(history.isReversed());
+        assertUnchanged(source);
+        verify(patients).save(source);
+        verify(histories).save(history);
+        verify(outbox).save(any(TransactionalOutboxEntity.class));
+    }
+
     private void assertActorsDenied(UUID historyId, String actor) {
         assertThrows(AccessDeniedException.class,
                 () -> controller.merge(LOCAL, SOURCE, SURVIVOR, actor, "duplicate"));
