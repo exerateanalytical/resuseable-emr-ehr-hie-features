@@ -114,6 +114,71 @@ class FhirPatientRestReadFacilityScopeRegressionTest {
         verifyNoInteractions(mpi);
     }
 
+    @Test void malformedAliasPointersCannotBeHydrated() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var missingPointer = patient(PATIENT, ACTIVE);
+        missingPointer.setGoldenRecord(false);
+        var selfPointer = patient(PATIENT, ACTIVE);
+        selfPointer.setGoldenRecord(false);
+        selfPointer.setSurvivingPatientId(PATIENT);
+        var goldenWithPointer = patient(PATIENT, ACTIVE);
+        goldenWithPointer.setSurvivingPatientId(SURVIVOR);
+        when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(
+                Optional.of(missingPointer), Optional.of(selfPointer), Optional.of(goldenWithPointer));
+        for (int i = 0; i < 3; i++) {
+            var response = controller.readFhirPatient(PATIENT);
+            assertEquals(404, response.getStatusCode().value());
+            assertNull(response.getBody());
+        }
+        verify(repo, times(3)).findByIdAndFacilityId(PATIENT, ACTIVE);
+        verifyNoMoreInteractions(repo);
+        verifyNoInteractions(mpi, identifiers, demographics);
+    }
+
+    @Test void inactiveNonGoldenAndChainedSurvivorsCannotBeHydrated() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var alias = patient(PATIENT, ACTIVE);
+        alias.setGoldenRecord(false);
+        alias.setActive(false);
+        alias.setSurvivingPatientId(SURVIVOR);
+        var inactive = patient(SURVIVOR, ACTIVE);
+        inactive.setActive(false);
+        var nonGolden = patient(SURVIVOR, ACTIVE);
+        nonGolden.setGoldenRecord(false);
+        var chained = patient(SURVIVOR, ACTIVE);
+        chained.setSurvivingPatientId(new UUID(0, 305));
+        when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.of(alias));
+        when(repo.findByIdAndFacilityId(SURVIVOR, ACTIVE)).thenReturn(
+                Optional.of(inactive), Optional.of(nonGolden), Optional.of(chained));
+        for (int i = 0; i < 3; i++) {
+            var response = controller.readFhirPatient(PATIENT);
+            assertEquals(404, response.getStatusCode().value());
+            assertNull(response.getBody());
+        }
+        verify(repo, times(3)).findByIdAndFacilityId(PATIENT, ACTIVE);
+        verify(repo, times(3)).findByIdAndFacilityId(SURVIVOR, ACTIVE);
+        verifyNoMoreInteractions(repo);
+        verifyNoInteractions(mpi, identifiers, demographics);
+    }
+
+    @Test void inactiveDirectGoldenRecordRemainsReadable() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var local = patient(PATIENT, ACTIVE);
+        local.setActive(false);
+        when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.of(local));
+        when(identifiers.findByPatientIdOrderByIdentifierSystemAsc(PATIENT)).thenReturn(List.of());
+        when(demographics.findByPatientId(PATIENT)).thenReturn(Optional.empty());
+        var response = controller.readFhirPatient(PATIENT);
+        assertEquals(200, response.getStatusCode().value());
+        assertFalse(FhirContext.forR4().newJsonParser()
+                .parseResource(Patient.class, response.getBody()).getActive());
+        verify(repo).findByIdAndFacilityId(PATIENT, ACTIVE);
+        verify(identifiers).findByPatientIdOrderByIdentifierSystemAsc(PATIENT);
+        verify(demographics).findByPatientId(PATIENT);
+        verifyNoMoreInteractions(repo, identifiers, demographics);
+        verifyNoInteractions(mpi);
+    }
+
     @Test void readDeclaresPatientReadPermission() throws NoSuchMethodException {
         var method = FhirPatientController.class.getMethod("readFhirPatient", UUID.class);
         var permission = method.getAnnotation(PreAuthorize.class);

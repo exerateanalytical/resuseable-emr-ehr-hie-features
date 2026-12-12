@@ -196,11 +196,18 @@ public class FhirPatientController {
         PatientAggregateEntity entity = patientRepository.findByIdAndFacilityId(id, facilityId)
                 .filter(patient -> facilityId.equals(patient.getFacilityId()) && id.equals(patient.getId()))
                 .orElse(null);
-        if (entity != null && !entity.isGoldenRecord() && entity.getSurvivingPatientId() != null) {
+        if (entity != null) {
             UUID pointer = entity.getSurvivingPatientId();
-            entity = patientRepository.findByIdAndFacilityId(pointer, facilityId)
-                    .filter(patient -> facilityId.equals(patient.getFacilityId()) && pointer.equals(patient.getId()))
-                    .orElse(null);
+            if (entity.isGoldenRecord()) {
+                if (pointer != null) return ResponseEntity.notFound().build();
+            } else {
+                if (pointer == null || id.equals(pointer)) return ResponseEntity.notFound().build();
+                entity = patientRepository.findByIdAndFacilityId(pointer, facilityId)
+                        .filter(patient -> facilityId.equals(patient.getFacilityId()) && pointer.equals(patient.getId())
+                                && patient.isActive() && patient.isGoldenRecord()
+                                && patient.getSurvivingPatientId() == null)
+                        .orElse(null);
+            }
         }
         if (entity == null) {
             return ResponseEntity.notFound().build();
