@@ -332,6 +332,7 @@ public class PatientService {
      * valid telecom contact values, and non-duplicate MRN / blind-indexed identifiers.
      */
     public void validateFhirPatient(Patient fhirPatient, UUID facilityId, boolean isCreate, UUID existingPatientId) {
+        UUID scopedFacility = resolveWriteFacility(facilityId);
         fhirValidatorService.validateAgainstSchema(fhirPatient);
         if (fhirPatient.getName().isEmpty() || fhirPatient.getName().stream().noneMatch(PatientService::hasUsableName)) {
             throw new IllegalArgumentException("FHIR Patient.name must include at least one HumanName with family, given, or text");
@@ -382,7 +383,6 @@ public class PatientService {
                 throw new IllegalArgumentException("Invalid FHIR Patient.telecom phone number: " + cp.getValue());
             }
         }
-        UUID scopedFacility = facilityId != null ? facilityId : DEFAULT_FACILITY_ID;
         for (Identifier ident : fhirPatient.getIdentifier()) {
             if (!ident.hasValue() || isBlank(ident.getValue())) {
                 throw new IllegalArgumentException("FHIR Patient.identifier entries must specify a non-blank value");
@@ -408,9 +408,8 @@ public class PatientService {
     @Transactional
     @ClinicalAudit(action = "PATIENT_CREATE", resourceType = "Patient")
     public PatientAggregateEntity createPatient(PatientAggregateEntity entity) {
-        if (entity.getFacilityId() == null) {
-            entity.setFacilityId(DEFAULT_FACILITY_ID);
-        }
+        Objects.requireNonNull(entity, "Patient entity is required");
+        entity.setFacilityId(resolveWriteFacility(entity.getFacilityId()));
         if (isBlank(entity.getMrn())) {
             entity.setMrn("OPES-" + System.currentTimeMillis());
         }
@@ -431,8 +430,8 @@ public class PatientService {
     @Transactional
     @ClinicalAudit(action = "PATIENT_CREATE_FHIR", resourceType = "Patient")
     public Patient createFromFhirJson(UUID facilityId, String fhirPatientJson) {
+        UUID resolvedFacility = resolveWriteFacility(facilityId);
         Patient incoming = parseFhirPatient(fhirPatientJson);
-        UUID resolvedFacility = facilityId != null ? facilityId : DEFAULT_FACILITY_ID;
         validateFhirPatient(incoming, resolvedFacility, true, null);
 
         PatientAggregateEntity entity = new PatientAggregateEntity();
@@ -1117,6 +1116,19 @@ public class PatientService {
 
     private static boolean hasUsableName(HumanName hn) {
         return !isBlank(hn.getFamily()) || !hn.getGiven().isEmpty() || !isBlank(hn.getText());
+    }
+
+    // Legacy no-context SDK callers retain their explicit/default facility contract.
+    // An established facility context must never be overridden by a write request.
+    private static UUID resolveWriteFacility(UUID requestedFacility) {
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility != null) {
+            if (requestedFacility != null && !activeFacility.equals(requestedFacility)) {
+                throw new AccessDeniedException("Patient write facility does not match active facility context");
+            }
+            return activeFacility;
+        }
+        return requestedFacility != null ? requestedFacility : DEFAULT_FACILITY_ID;
     }
 
     private static boolean isBlank(String s) {
