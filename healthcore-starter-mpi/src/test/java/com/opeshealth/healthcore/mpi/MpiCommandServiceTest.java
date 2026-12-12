@@ -253,6 +253,102 @@ class MpiCommandServiceTest {
         }
     }
 
+    @Test
+    void resolveSurvivingRejectsMissingAndForeignScopeBeforeLookup() {
+        var local = new PatientAggregateEntity();
+        local.setFacilityId(facilityId);
+        var foreign = new PatientAggregateEntity();
+        foreign.setFacilityId(UUID.randomUUID());
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.clear();
+            assertThrows(SecurityException.class, () -> service.resolveSurviving(local));
+            FacilityContext.setFacilityId(facilityId);
+            assertThrows(SecurityException.class, () -> service.resolveSurviving(foreign));
+            assertThrows(SecurityException.class, () -> service.resolveSurviving(null));
+            verifyNoInteractions(patientRepo);
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void resolveSurvivingUsesPersistedSourceAndScopedEligibleSurvivor() {
+        var source = new PatientAggregateEntity();
+        source.setFacilityId(facilityId);
+        source.setGoldenRecord(false);
+        source.setActive(false);
+        var survivor = new PatientAggregateEntity();
+        survivor.setFacilityId(facilityId);
+        survivor.setGoldenRecord(true);
+        survivor.setActive(true);
+        source.setSurvivingPatientId(survivor.getId());
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            when(patientRepo.findByIdAndFacilityId(source.getId(), facilityId))
+                    .thenReturn(Optional.of(source));
+            when(patientRepo.findByIdAndFacilityId(survivor.getId(), facilityId))
+                    .thenReturn(Optional.of(survivor));
+            assertSame(survivor, service.resolveSurviving(source));
+            // A stale caller pointer must not override the persisted pointer.
+            var supplied = mock(PatientAggregateEntity.class);
+            when(supplied.getId()).thenReturn(source.getId());
+            when(supplied.getFacilityId()).thenReturn(facilityId);
+            assertSame(survivor, service.resolveSurviving(supplied));
+            verify(supplied, never()).getSurvivingPatientId();
+            assertSame(survivor, service.resolveSurviving(survivor));
+            verify(patientRepo, never()).findById(any());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void resolveSurvivingRejectsInvalidMissingOrForeignRecords() {
+        var source = new PatientAggregateEntity();
+        source.setFacilityId(facilityId);
+        source.setGoldenRecord(false);
+        source.setActive(false);
+        var survivor = new PatientAggregateEntity();
+        survivor.setFacilityId(facilityId);
+        survivor.setGoldenRecord(true);
+        survivor.setActive(true);
+        source.setSurvivingPatientId(survivor.getId());
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            when(patientRepo.findByIdAndFacilityId(source.getId(), facilityId))
+                    .thenReturn(Optional.empty());
+            assertThrows(java.util.NoSuchElementException.class, () -> service.resolveSurviving(source));
+            when(patientRepo.findByIdAndFacilityId(source.getId(), facilityId))
+                    .thenReturn(Optional.of(source));
+            when(patientRepo.findByIdAndFacilityId(survivor.getId(), facilityId))
+                    .thenReturn(Optional.empty());
+            assertThrows(java.util.NoSuchElementException.class, () -> service.resolveSurviving(source));
+            survivor.setFacilityId(UUID.randomUUID());
+            when(patientRepo.findByIdAndFacilityId(survivor.getId(), facilityId))
+                    .thenReturn(Optional.of(survivor));
+            assertThrows(java.util.NoSuchElementException.class, () -> service.resolveSurviving(source));
+            survivor.setFacilityId(facilityId);
+            survivor.setActive(false);
+            assertThrows(IllegalStateException.class, () -> service.resolveSurviving(source));
+            survivor.setActive(true);
+            survivor.setSurvivingPatientId(UUID.randomUUID());
+            assertThrows(IllegalStateException.class, () -> service.resolveSurviving(source));
+            source.setSurvivingPatientId(source.getId());
+            assertThrows(IllegalStateException.class, () -> service.resolveSurviving(source));
+            source.setSurvivingPatientId(null);
+            assertThrows(IllegalStateException.class, () -> service.resolveSurviving(source));
+            verify(patientRepo, never()).findById(any());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
     private static void authenticate(String actor, String permission) {
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken(actor, null,

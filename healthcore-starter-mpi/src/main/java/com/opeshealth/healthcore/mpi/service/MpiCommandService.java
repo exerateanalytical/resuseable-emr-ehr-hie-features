@@ -575,12 +575,25 @@ public class MpiCommandService {
                 + reversedBy + ": " + reason;
     }
 
+    @Transactional(readOnly = true)
     public PatientAggregateEntity resolveSurviving(PatientAggregateEntity entity) {
-        UUID pointer = entity.getSurvivingPatientId();
-        if (!entity.isGoldenRecord() && pointer != null) {
-            return patientRepo.findById(pointer).orElse(entity);
+        UUID facilityId = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new SecurityException("Facility scope required"));
+        if (entity == null || entity.getId() == null || !facilityId.equals(entity.getFacilityId())) {
+            throw new SecurityException("Facility scope required");
         }
-        return entity;
+        // Do not trust detached caller-supplied merge pointers or patient state.
+        PatientAggregateEntity source = requireMergePatient(facilityId, entity.getId());
+        UUID pointer = source.getSurvivingPatientId();
+        if (source.isGoldenRecord() && pointer == null) {
+            return source;
+        }
+        if (source.isGoldenRecord() || pointer == null || pointer.equals(source.getId())) {
+            throw new IllegalStateException("Invalid surviving patient reference");
+        }
+        PatientAggregateEntity survivor = requireMergePatient(facilityId, pointer);
+        requireActiveGoldenMergeParticipant(survivor);
+        return survivor;
     }
 
     private void emitOutboxEvent(String aggType, UUID aggId, String eventType, String json) {
