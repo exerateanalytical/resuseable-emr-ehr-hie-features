@@ -189,6 +189,50 @@ class MpiCommandServiceTest {
     }
 
     @Test
+    void encryptedIdentifierRejectsMalformedAliasesAndIneligibleSurvivors() {
+        String blind = PiiVaultCrypto.blindIndex("SYNTHETIC-IDENTIFIER");
+        var source = new PatientAggregateEntity();
+        source.setFacilityId(facilityId);
+        var survivor = new PatientAggregateEntity();
+        survivor.setFacilityId(facilityId);
+        when(identifierRepo.findPatientIdsByFacilityAndIdentifier(facilityId, "urn:synthetic", blind))
+                .thenReturn(List.of(source.getId()));
+        when(patientRepo.findByIdAndFacilityId(source.getId(), facilityId)).thenReturn(Optional.of(source));
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            source.setActive(false);
+            assertSame(source, service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").orElseThrow());
+            source.setSurvivingPatientId(survivor.getId());
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").isEmpty());
+            source.setGoldenRecord(false);
+            source.setSurvivingPatientId(null);
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").isEmpty());
+            source.setSurvivingPatientId(source.getId());
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").isEmpty());
+            verify(patientRepo, never()).findByIdAndFacilityId(survivor.getId(), facilityId);
+
+            source.setSurvivingPatientId(survivor.getId());
+            when(patientRepo.findByIdAndFacilityId(survivor.getId(), facilityId)).thenReturn(Optional.of(survivor));
+            survivor.setActive(false);
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").isEmpty());
+            survivor.setActive(true);
+            survivor.setGoldenRecord(false);
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").isEmpty());
+            survivor.setGoldenRecord(true);
+            survivor.setSurvivingPatientId(source.getId());
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").isEmpty());
+            survivor.setSurvivingPatientId(null);
+            assertSame(survivor, service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").orElseThrow());
+            verify(patientRepo, never()).findById(any());
+            verify(identifierRepo, never()).findByIdentifierSystemAndBlindIndex(anyString(), anyString());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
     void findProbabilisticMatchesReturnsHighConfidenceGoldenDuplicate() {
         PatientAggregateEntity existing = new PatientAggregateEntity();
         existing.setFacilityId(facilityId);

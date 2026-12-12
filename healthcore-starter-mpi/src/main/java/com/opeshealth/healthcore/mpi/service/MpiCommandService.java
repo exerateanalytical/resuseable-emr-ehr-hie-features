@@ -288,13 +288,14 @@ public class MpiCommandService {
                 .filter(p -> id.equals(p.getId()) && facilityId.equals(p.getFacilityId()))
                 .flatMap(p -> {
                     UUID pointer = p.getSurvivingPatientId();
-                    if (p.isGoldenRecord() || pointer == null) {
-                        return Optional.of(p);
+                    if (p.isGoldenRecord()) {
+                        return pointer == null ? Optional.of(p) : Optional.empty();
                     }
-                    if (id.equals(pointer)) return Optional.empty();
+                    if (pointer == null || id.equals(pointer)) return Optional.empty();
                     return patientRepo.findByIdAndFacilityId(pointer, facilityId)
                             .filter(s -> pointer.equals(s.getId()) && facilityId.equals(s.getFacilityId())
-                                    && s.isGoldenRecord());
+                                    && s.isActive() && s.isGoldenRecord()
+                                    && s.getSurvivingPatientId() == null);
                 });
     }
 
