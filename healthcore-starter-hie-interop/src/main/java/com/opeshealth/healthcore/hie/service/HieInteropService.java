@@ -249,12 +249,25 @@ public class HieInteropService {
                 .orElseThrow(() -> new NoSuchElementException(
                         "Patient not found within active facility tenant: " + patientId));
 
+        if (!facilityId.equals(pat.getFacilityId()) || !Objects.equals(patientId, pat.getId())) {
+            throw new AccessDeniedException("Patient summary contains out-of-scope patient evidence.");
+        }
+
         List<IheDocumentEntity> documents = docRepo != null
                 ? docRepo.findByFacilityIdAndPatientIdOrderByIndexedAtDesc(facilityId, patientId)
                 : List.of();
         List<DicomStudyEntity> studies = dicomRepo != null
                 ? dicomRepo.findByFacilityIdAndPatientIdOrderByStudyDateDesc(facilityId, patientId)
                 : List.of();
+
+        // Reject the entire summary before serialization rather than relabeling foreign evidence.
+        if (documents == null || studies == null
+                || documents.stream().anyMatch(doc -> doc == null
+                        || !facilityId.equals(doc.getFacilityId()) || !patientId.equals(doc.getPatientId()))
+                || studies.stream().anyMatch(study -> study == null
+                        || !facilityId.equals(study.getFacilityId()) || !patientId.equals(study.getPatientId()))) {
+            throw new AccessDeniedException("Patient summary contains out-of-scope clinical evidence.");
+        }
 
         Bundle bundle = new Bundle();
         bundle.setId(UUID.randomUUID().toString());
@@ -873,7 +886,7 @@ public class HieInteropService {
     /** Parses ASTM E1394 benchtop lab analyzer result frame ({@code R|seq|^^^LOINC|val|unit}). */
     public List<Map<String, String>> parseAstmE1394(String astmPayload) {
         List<Map<String, String>> results = new ArrayList<>();
-        for (String line : astmPayload.split("\\r?\\n")) {
+        for (String line : astmPayload.split("\\r\\n|\\r|\\n")) {
             if (line.startsWith("R|")) {
                 String[] parts = line.split("\\|");
                 String code = parts.length > 2 ? parts[2].replace("^", "") : "";

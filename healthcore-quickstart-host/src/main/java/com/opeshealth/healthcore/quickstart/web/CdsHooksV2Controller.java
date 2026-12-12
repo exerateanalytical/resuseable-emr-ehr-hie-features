@@ -15,7 +15,8 @@ import com.opeshealth.healthcore.quickstart.service.CdsHooksService.CdsFeedbackR
 import com.opeshealth.healthcore.quickstart.service.CdsHooksService.CdsHookRequest;
 import com.opeshealth.healthcore.quickstart.service.CdsHooksService.CdsHookResponse;
 import com.opeshealth.healthcore.quickstart.service.CdsHooksService.ServiceDiscoveryResponse;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
@@ -72,7 +73,7 @@ public class CdsHooksV2Controller {
             @PathVariable String serviceId,
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @RequestBody CdsHookRequest request) {
-        UUID scopedFacility = headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = requireMatchingFacility(headerFacilityId);
         return ResponseEntity.ok(cdsHooksService.invokeService(serviceId, request, scopedFacility));
     }
 
@@ -87,7 +88,7 @@ public class CdsHooksV2Controller {
     public ResponseEntity<CdsHookResponse> invokePatientCareGaps(
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @RequestBody CdsHookRequest request) {
-        UUID scopedFacility = headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = requireMatchingFacility(headerFacilityId);
         return ResponseEntity.ok(cdsHooksService.invokeService(CdsHooksService.SERVICE_PATIENT_CARE_GAPS, request, scopedFacility));
     }
 
@@ -102,7 +103,7 @@ public class CdsHooksV2Controller {
     public ResponseEntity<CdsHookResponse> invokeObservationAlerts(
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @RequestBody CdsHookRequest request) {
-        UUID scopedFacility = headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = requireMatchingFacility(headerFacilityId);
         return ResponseEntity.ok(cdsHooksService.invokeService(CdsHooksService.SERVICE_OBSERVATION_ALERTS, request, scopedFacility));
     }
 
@@ -117,8 +118,17 @@ public class CdsHooksV2Controller {
     public ResponseEntity<CdsHookResponse> invokeEncounterTriage(
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @RequestBody CdsHookRequest request) {
-        UUID scopedFacility = headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = requireMatchingFacility(headerFacilityId);
         return ResponseEntity.ok(cdsHooksService.invokeService(CdsHooksService.SERVICE_ENCOUNTER_TRIAGE, request, scopedFacility));
+    }
+
+    private UUID requireMatchingFacility(UUID headerFacilityId) {
+        UUID active = FacilityContext.getFacilityId().orElseThrow(() ->
+                new AccessDeniedException("Active facility context required for CDS Hooks invocation"));
+        if (headerFacilityId != null && !active.equals(headerFacilityId)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
+        return active;
     }
 
     @PostMapping({"/api/v1/cds-services/{serviceId}/feedback", "/cds-services/{serviceId}/feedback"})

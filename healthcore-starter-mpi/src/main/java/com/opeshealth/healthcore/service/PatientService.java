@@ -21,6 +21,7 @@ import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientDemographicsEntit
 import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientIdentifierEntity;
 import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientPhoneticIndexEntity;
 import com.opeshealth.healthcore.mpi.fhir.FhirPatientController;
+import com.opeshealth.healthcore.mpi.fhir.FhirNameText;
 import com.opeshealth.healthcore.mpi.match.FellegiSunterMatcher;
 import com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientDemographicsRepository;
 import com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientIdentifierRepository;
@@ -30,6 +31,8 @@ import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
 import com.opeshealth.healthcore.security.crypto.PiiVaultCrypto;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.hl7.fhir.r4.model.Address;
 import org.hl7.fhir.r4.model.Bundle;
 import org.hl7.fhir.r4.model.Coding;
@@ -457,6 +460,31 @@ public class PatientService {
         return resolveSurviving(found);
     }
 
+    /**
+     * Reads a patient within the authenticated facility, including one-hop surviving-record
+     * resolution. A missing or foreign record (including an invalid merge pointer) is not
+     * distinguishable to the caller.
+     */
+    @Transactional(readOnly = true)
+    @ClinicalAudit(action = "PATIENT_READ", resourceType = "Patient")
+    public PatientAggregateEntity getPatientByIdInFacility(UUID id, UUID facilityId) {
+        if (facilityId == null || !FacilityContext.getFacilityId().filter(facilityId::equals).isPresent()) {
+            throw new AccessDeniedException("Active facility scope required");
+        }
+        return resolvePatientInFacility(id, facilityId);
+    }
+
+    private PatientAggregateEntity resolvePatientInFacility(UUID id, UUID facilityId) {
+        return resolveScopedSearchCandidate(requireScopedPatient(id, facilityId), facilityId)
+                .orElseThrow(() -> new NoSuchElementException("Patient not found"));
+    }
+
+    private PatientAggregateEntity requireScopedPatient(UUID id, UUID facilityId) {
+        return patientRepo.findByIdAndFacilityId(id, facilityId)
+                .filter(patient -> facilityId.equals(patient.getFacilityId()) && id.equals(patient.getId()))
+                .orElseThrow(() -> new NoSuchElementException("Patient not found"));
+    }
+
     @Transactional(readOnly = true)
     public Optional<PatientAggregateEntity> findPatientById(UUID id) {
         return patientRepo.findById(id).map(this::resolveSurviving);
@@ -469,6 +497,15 @@ public class PatientService {
         return hydrateFhirPatient(entity, null);
     }
 
+    /**
+     * Hydrates the same facility-authorized aggregate without a second unscoped lookup.
+     */
+    @Transactional(readOnly = true)
+    @ClinicalAudit(action = "PATIENT_READ_FHIR", resourceType = "Patient")
+    public Patient getFhirPatientByIdInFacility(UUID id, UUID facilityId) {
+        return hydrateFhirPatient(getPatientByIdInFacility(id, facilityId), null);
+    }
+
     @Transactional(readOnly = true)
     @ClinicalAudit(action = "PATIENT_SEARCH", resourceType = "Patient")
     public PatientSearchResult searchPatients(PatientSearchCriteria criteria) {
@@ -476,16 +513,37 @@ public class PatientService {
         for (String expr : criteria.birthdateExpressions()) {
             parseBirthDatePredicate(expr);
         }
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        UUID requestedFacility = criteria.facilityId();
+        if (activeFacility != null && requestedFacility != null
+                && !activeFacility.equals(requestedFacility)) {
+            throw new AccessDeniedException("Patient search facility does not match active facility context");
+        }
+        UUID scopedFacility = activeFacility != null ? activeFacility : requestedFacility;
         if (criteria.id() != null) {
-            Optional<PatientAggregateEntity> one = findPatientById(criteria.id())
-                    .filter(p -> matchesCriteria(p, criteria));
+            Optional<PatientAggregateEntity> one;
+            if (scopedFacility != null) {
+                // Resolve both the requested ID and any surviving-record pointer
+                // within the same scope, before evaluating other search filters.
+                try {
+                    one = Optional.of(resolvePatientInFacility(criteria.id(), scopedFacility));
+                } catch (NoSuchElementException notFound) {
+                    one = Optional.empty();
+                }
+            } else {
+                // Preserve the existing unscoped internal SDK contract.
+                one = findPatientById(criteria.id());
+            }
+            one = one.filter(p -> matchesCriteria(p, criteria));
             List<PatientAggregateEntity> list = one.map(List::of).orElseGet(List::of);
             return new PatientSearchResult(list, list.size(), criteria.offset(), criteria.count());
         }
 
-        List<PatientAggregateEntity> candidates = resolveCandidatePool(criteria);
+        List<PatientAggregateEntity> candidates = resolveCandidatePool(criteria, scopedFacility);
         List<PatientAggregateEntity> matched = candidates.stream()
-                .map(this::resolveSurviving)
+                .flatMap(candidate -> scopedFacility == null
+                        ? java.util.stream.Stream.of(resolveSurviving(candidate))
+                        : resolveScopedSearchCandidate(candidate, scopedFacility).stream())
                 .distinct()
                 .filter(p -> matchesCriteria(p, criteria))
                 .sorted(Comparator.comparing(PatientAggregateEntity::getFamilyName, Comparator.nullsLast(String::compareToIgnoreCase))
@@ -550,7 +608,22 @@ public class PatientService {
     @Transactional
     @ClinicalAudit(action = "PATIENT_UPDATE_FHIR", resourceType = "Patient")
     public Patient updateFromFhirJson(UUID id, String fhirPatientJson, String ifMatchHeader) {
-        PatientAggregateEntity existing = getPatientById(id);
+        return updateResolvedFhirPatient(getPatientById(id), fhirPatientJson, ifMatchHeader);
+    }
+
+    /** Applies a partial FHIR update to the same facility-authorized aggregate that was hydrated. */
+    @Transactional
+    @ClinicalAudit(action = "PATIENT_UPDATE_FHIR", resourceType = "Patient")
+    public Patient patchFhirPatientInFacility(UUID id, UUID facilityId, String ifMatchHeader,
+            java.util.function.Function<Patient, String> patch) {
+        PatientAggregateEntity existing = getPatientByIdInFacility(id, facilityId);
+        enforceIfMatch(existing, ifMatchHeader);
+        String json = Objects.requireNonNull(patch, "patch").apply(hydrateFhirPatient(existing, null));
+        return updateResolvedFhirPatient(existing, json, ifMatchHeader);
+    }
+
+    private Patient updateResolvedFhirPatient(PatientAggregateEntity existing, String fhirPatientJson,
+            String ifMatchHeader) {
         enforceIfMatch(existing, ifMatchHeader);
 
         Patient incoming = parseFhirPatient(fhirPatientJson);
@@ -572,7 +645,17 @@ public class PatientService {
     @Transactional
     @ClinicalAudit(action = "PATIENT_DEACTIVATE", resourceType = "Patient")
     public PatientAggregateEntity deactivatePatient(UUID id) {
-        PatientAggregateEntity existing = getPatientById(id);
+        return deactivateResolvedPatient(getPatientById(id));
+    }
+
+    /** Deactivates only a patient resolved within the trusted active facility. */
+    @Transactional
+    @ClinicalAudit(action = "PATIENT_DEACTIVATE", resourceType = "Patient")
+    public PatientAggregateEntity deactivatePatientInFacility(UUID id, UUID facilityId) {
+        return deactivateResolvedPatient(getPatientByIdInFacility(id, facilityId));
+    }
+
+    private PatientAggregateEntity deactivateResolvedPatient(PatientAggregateEntity existing) {
         existing.setActive(false);
         existing.setUpdatedAt(Instant.now());
         PatientAggregateEntity saved = patientRepo.save(existing);
@@ -612,15 +695,37 @@ public class PatientService {
         return FhirPatientController.toFhirPatient(entity, idents, demo);
     }
 
-    private List<PatientAggregateEntity> resolveCandidatePool(PatientSearchCriteria c) {
+    private Optional<PatientAggregateEntity> resolveScopedSearchCandidate(
+            PatientAggregateEntity candidate, UUID facilityId) {
+        if (candidate == null || candidate.getId() == null || !facilityId.equals(candidate.getFacilityId())) {
+            return Optional.empty();
+        }
+        UUID pointer = candidate.getSurvivingPatientId();
+        if (candidate.isGoldenRecord()) {
+            return pointer == null ? Optional.of(candidate) : Optional.empty();
+        }
+        if (pointer == null || pointer.equals(candidate.getId())) {
+            return Optional.empty();
+        }
+        try {
+            PatientAggregateEntity survivor = requireScopedPatient(pointer, facilityId);
+            return survivor.isActive() && survivor.isGoldenRecord()
+                    && survivor.getSurvivingPatientId() == null
+                    ? Optional.of(survivor) : Optional.empty();
+        } catch (NoSuchElementException notFound) {
+            return Optional.empty();
+        }
+    }
+
+    private List<PatientAggregateEntity> resolveCandidatePool(PatientSearchCriteria c, UUID facilityId) {
         if (!isBlank(c.identifier())) {
             String raw = c.identifier().trim();
             int pipe = raw.indexOf('|');
             String sys = pipe >= 0 ? raw.substring(0, pipe) : null;
             String val = pipe >= 0 ? raw.substring(pipe + 1) : raw;
 
-            if (c.facilityId() != null && (sys == null || MRN_SYSTEM.equals(sys))) {
-                Optional<PatientAggregateEntity> byMrn = patientRepo.findByFacilityIdAndMrn(c.facilityId(), val);
+            if (facilityId != null && (sys == null || MRN_SYSTEM.equals(sys))) {
+                Optional<PatientAggregateEntity> byMrn = patientRepo.findByFacilityIdAndMrn(facilityId, val);
                 if (byMrn.isPresent()) {
                     return List.of(byMrn.get());
                 }
@@ -630,26 +735,35 @@ public class PatientService {
                 Optional<PatientIdentifierEntity> byBlind = identifierRepo
                         .findByIdentifierSystemAndBlindIndex(lookupSystem, PiiVaultCrypto.blindIndex(val));
                 if (byBlind.isPresent()) {
-                    return patientRepo.findById(byBlind.get().getPatientId()).map(List::of).orElseGet(List::of);
+                    UUID candidateId = byBlind.get().getPatientId();
+                    if (candidateId == null) return List.of();
+                    if (facilityId != null) {
+                        try {
+                            return List.of(requireScopedPatient(candidateId, facilityId));
+                        } catch (NoSuchElementException notFound) {
+                            return List.of();
+                        }
+                    }
+                    return patientRepo.findById(candidateId).map(List::of).orElseGet(List::of);
                 }
             }
         }
-        if (c.facilityId() != null && !isBlank(c.email()) && !Boolean.FALSE.equals(c.active())) {
-            Optional<PatientAggregateEntity> byEmail = patientRepo.findByFacilityIdAndEmailIgnoreCase(c.facilityId(), c.email().trim());
+        if (facilityId != null && !isBlank(c.email()) && !Boolean.FALSE.equals(c.active())) {
+            Optional<PatientAggregateEntity> byEmail = patientRepo.findByFacilityIdAndEmailIgnoreCase(facilityId, c.email().trim());
             if (byEmail.isPresent()) {
                 return List.of(byEmail.get());
             }
         }
-        if (c.facilityId() != null && !isBlank(c.phone()) && !Boolean.FALSE.equals(c.active())) {
-            List<PatientAggregateEntity> byPhone = patientRepo.findByFacilityIdAndPrimaryPhone(c.facilityId(), c.phone().trim());
+        if (facilityId != null && !isBlank(c.phone()) && !Boolean.FALSE.equals(c.active())) {
+            List<PatientAggregateEntity> byPhone = patientRepo.findByFacilityIdAndPrimaryPhone(facilityId, c.phone().trim());
             if (!byPhone.isEmpty()) {
                 return byPhone;
             }
         }
-        if (c.facilityId() != null && Boolean.TRUE.equals(c.active())) {
-            return patientRepo.findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(c.facilityId());
+        if (facilityId != null && Boolean.TRUE.equals(c.active())) {
+            return patientRepo.findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(facilityId);
         }
-        return patientRepo.findAll();
+        return facilityId != null ? patientRepo.findByFacilityId(facilityId) : patientRepo.findAll();
     }
 
     private boolean matchesCriteria(PatientAggregateEntity p, PatientSearchCriteria c) {
@@ -888,7 +1002,7 @@ public class PatientService {
         if (!incoming.getContact().isEmpty()) {
             Patient.ContactComponent cc = incoming.getContactFirstRep();
             if (cc.hasName()) {
-                demo.setEmergencyContactName(cc.getName().hasText() ? cc.getName().getText() : cc.getName().getNameAsSingleText());
+                demo.setEmergencyContactName(FhirNameText.display(cc.getName()));
             }
             for (ContactPoint cp : cc.getTelecom()) {
                 if (!cp.hasValue()) continue;
@@ -909,7 +1023,7 @@ public class PatientService {
     private static void applyFhirFieldsToEntity(PatientAggregateEntity entity, Patient incoming) {
         if (!incoming.getName().isEmpty()) {
             HumanName hn = incoming.getNameFirstRep();
-            if (!hn.getPrefix().isEmpty()) entity.setNamePrefix(hn.getPrefixAsSingleText());
+            if (!hn.getPrefix().isEmpty()) entity.setNamePrefix(FhirNameText.prefixes(hn));
             if (hn.hasFamily()) entity.setFamilyName(hn.getFamily());
             List<StringType> givens = hn.getGiven();
             if (!givens.isEmpty()) {

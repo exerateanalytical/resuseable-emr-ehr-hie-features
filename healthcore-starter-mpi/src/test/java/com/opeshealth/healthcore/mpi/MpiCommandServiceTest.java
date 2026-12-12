@@ -13,9 +13,14 @@ import com.opeshealth.healthcore.mpi.service.MpiCommandService.*;
 import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
 import com.opeshealth.healthcore.security.crypto.PiiVaultCrypto;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationEventPublisher;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.time.LocalDate;
 import java.util.List;
@@ -24,6 +29,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
@@ -97,22 +103,133 @@ class MpiCommandServiceTest {
         survivor.setGoldenRecord(true);
         mergedSource.setSurvivingPatientId(survivor.getId());
 
-        PatientIdentifierEntity ident = new PatientIdentifierEntity();
-        ident.setPatientId(mergedSource.getId());
-        ident.setIdentifierSystem("urn:cm:cni");
-        ident.setEncryptedValue("CM-CNI-112233");
-
         String expectedBlind = PiiVaultCrypto.blindIndex("CM-CNI-112233");
-        when(identifierRepo.findByIdentifierSystemAndBlindIndex("urn:cm:cni", expectedBlind))
-                .thenReturn(Optional.of(ident));
-        when(patientRepo.findById(mergedSource.getId())).thenReturn(Optional.of(mergedSource));
-        when(patientRepo.findById(survivor.getId())).thenReturn(Optional.of(survivor));
+        when(identifierRepo.findPatientIdsByFacilityAndIdentifier(facilityId, "urn:cm:cni", expectedBlind))
+                .thenReturn(List.of(mergedSource.getId()));
+        when(patientRepo.findByIdAndFacilityId(mergedSource.getId(), facilityId)).thenReturn(Optional.of(mergedSource));
+        when(patientRepo.findByIdAndFacilityId(survivor.getId(), facilityId)).thenReturn(Optional.of(survivor));
 
-        Optional<PatientAggregateEntity> found = service.findByEncryptedIdentifier("urn:cm:cni", "CM-CNI-112233");
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            Optional<PatientAggregateEntity> found = service.findByEncryptedIdentifier("urn:cm:cni", "CM-CNI-112233");
 
-        assertTrue(found.isPresent());
-        assertEquals(survivor.getId(), found.get().getId());
-        assertEquals("MRN-GOLDEN", found.get().getMrn());
+            assertTrue(found.isPresent());
+            assertEquals(survivor.getId(), found.get().getId());
+            assertEquals("MRN-GOLDEN", found.get().getMrn());
+            verify(identifierRepo, never()).findByIdentifierSystemAndBlindIndex(anyString(), anyString());
+            verify(patientRepo, never()).findById(any());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void encryptedIdentifierRequiresFacilityBeforeLookup() {
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.clear();
+            assertThrows(SecurityException.class,
+                    () -> service.findByEncryptedIdentifier("urn:synthetic", "TEST-ID"));
+            verifyNoInteractions(identifierRepo, patientRepo);
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void encryptedIdentifierRejectsAmbiguityAndForeignHydration() {
+        String blind = PiiVaultCrypto.blindIndex("TEST-ID");
+        var foreign = new PatientAggregateEntity();
+        foreign.setFacilityId(UUID.randomUUID());
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            when(identifierRepo.findPatientIdsByFacilityAndIdentifier(facilityId, "urn:synthetic", blind))
+                    .thenReturn(List.of(foreign.getId(), UUID.randomUUID()))
+                    .thenReturn(List.of(foreign.getId()));
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "TEST-ID").isEmpty());
+            verifyNoInteractions(patientRepo);
+            when(patientRepo.findByIdAndFacilityId(foreign.getId(), facilityId)).thenReturn(Optional.of(foreign));
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "TEST-ID").isEmpty());
+            verify(patientRepo, never()).findById(any());
+            verify(identifierRepo, never()).findByIdentifierSystemAndBlindIndex(anyString(), anyString());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void encryptedIdentifierRejectsForeignOrMissingSurvivor() {
+        String blind = PiiVaultCrypto.blindIndex("TEST-ID");
+        var source = new PatientAggregateEntity();
+        source.setFacilityId(facilityId);
+        source.setGoldenRecord(false);
+        var foreign = new PatientAggregateEntity();
+        foreign.setFacilityId(UUID.randomUUID());
+        source.setSurvivingPatientId(foreign.getId());
+        when(identifierRepo.findPatientIdsByFacilityAndIdentifier(facilityId, "urn:synthetic", blind))
+                .thenReturn(List.of(source.getId()));
+        when(patientRepo.findByIdAndFacilityId(source.getId(), facilityId)).thenReturn(Optional.of(source));
+        when(patientRepo.findByIdAndFacilityId(foreign.getId(), facilityId))
+                .thenReturn(Optional.empty()).thenReturn(Optional.of(foreign));
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "TEST-ID").isEmpty());
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "TEST-ID").isEmpty());
+            verify(patientRepo, never()).findById(any());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void encryptedIdentifierRejectsMalformedAliasesAndIneligibleSurvivors() {
+        String blind = PiiVaultCrypto.blindIndex("SYNTHETIC-IDENTIFIER");
+        var source = new PatientAggregateEntity();
+        source.setFacilityId(facilityId);
+        var survivor = new PatientAggregateEntity();
+        survivor.setFacilityId(facilityId);
+        when(identifierRepo.findPatientIdsByFacilityAndIdentifier(facilityId, "urn:synthetic", blind))
+                .thenReturn(List.of(source.getId()));
+        when(patientRepo.findByIdAndFacilityId(source.getId(), facilityId)).thenReturn(Optional.of(source));
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            source.setActive(false);
+            assertSame(source, service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").orElseThrow());
+            source.setSurvivingPatientId(survivor.getId());
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").isEmpty());
+            source.setGoldenRecord(false);
+            source.setSurvivingPatientId(null);
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").isEmpty());
+            source.setSurvivingPatientId(source.getId());
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").isEmpty());
+            verify(patientRepo, never()).findByIdAndFacilityId(survivor.getId(), facilityId);
+
+            source.setSurvivingPatientId(survivor.getId());
+            when(patientRepo.findByIdAndFacilityId(survivor.getId(), facilityId)).thenReturn(Optional.of(survivor));
+            survivor.setActive(false);
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").isEmpty());
+            survivor.setActive(true);
+            survivor.setGoldenRecord(false);
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").isEmpty());
+            survivor.setGoldenRecord(true);
+            survivor.setSurvivingPatientId(source.getId());
+            assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").isEmpty());
+            survivor.setSurvivingPatientId(null);
+            assertSame(survivor, service.findByEncryptedIdentifier("urn:synthetic", "SYNTHETIC-IDENTIFIER").orElseThrow());
+            verify(patientRepo, never()).findById(any());
+            verify(identifierRepo, never()).findByIdentifierSystemAndBlindIndex(anyString(), anyString());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
     }
 
     @Test
@@ -132,15 +249,191 @@ class MpiCommandServiceTest {
         block.setGivenMetaphone(FellegiSunterMatcher.phoneticKey("Jean"));
         block.setBirthYear(1990);
 
-        when(phoneticRepo.findByFamilyMetaphoneAndBirthYearBetween(anyString(), anyInt(), anyInt()))
+        existing.setActive(true);
+        when(phoneticRepo.findByFacilityAndFamilyMetaphoneAndBirthYearBetween(
+                facilityId, FellegiSunterMatcher.phoneticKey("Mbappe"), 1988, 1992))
                 .thenReturn(List.of(block));
-        when(patientRepo.findByIdIn(List.of(existing.getId()))).thenReturn(List.of(existing));
+        var foreign = new PatientAggregateEntity();
+        foreign.setFacilityId(UUID.randomUUID());
+        foreign.setActive(true);
+        foreign.setGoldenRecord(true);
+        foreign.setFamilyName(existing.getFamilyName());
+        foreign.setGivenName(existing.getGivenName());
+        foreign.setBirthDate(existing.getBirthDate());
+        foreign.setGender(existing.getGender());
+        foreign.setPrimaryPhone(existing.getPrimaryPhone());
+        assertTrue(FellegiSunterMatcher.score(existing.getFamilyName(), existing.getGivenName(),
+                existing.getBirthDate(), existing.getGender(), existing.getPrimaryPhone(), foreign) >= 0.88);
+        when(patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(
+                facilityId, List.of(existing.getId()))).thenReturn(List.of(existing, foreign));
 
-        List<FellegiSunterMatcher.MatchCandidate> matches = service.findProbabilisticMatches(
-                "Mbappe", "Jean", LocalDate.of(1990, 4, 15), "male", "+237670112233");
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            List<FellegiSunterMatcher.MatchCandidate> matches = service.findProbabilisticMatches(
+                    "Mbappe", "Jean", LocalDate.of(1990, 4, 15), "male", "+237670112233");
+            assertEquals(1, matches.size());
+            assertEquals(existing.getId(), matches.getFirst().candidate().getId());
+            assertTrue(matches.getFirst().score() >= 0.85);
+            verify(phoneticRepo, never()).findByFamilyMetaphoneAndBirthYearBetween(anyString(), anyInt(), anyInt());
+            verify(patientRepo, never()).findByIdIn(anyCollection());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
 
-        assertEquals(1, matches.size());
-        assertTrue(matches.getFirst().score() >= 0.85);
+    @Test
+    void legacyProbabilisticMatchWithoutFacilityFailsBeforeRepositoryAccess() {
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.clear();
+            assertThrows(SecurityException.class, () -> service.findProbabilisticMatches(
+                    "Synthetic", "Example", LocalDate.of(1990, 1, 1), "female", null));
+            verifyNoInteractions(phoneticRepo, patientRepo);
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void resolveSurvivingRejectsMissingAndForeignScopeBeforeLookup() {
+        var local = new PatientAggregateEntity();
+        local.setFacilityId(facilityId);
+        var foreign = new PatientAggregateEntity();
+        foreign.setFacilityId(UUID.randomUUID());
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.clear();
+            assertThrows(SecurityException.class, () -> service.resolveSurviving(local));
+            FacilityContext.setFacilityId(facilityId);
+            assertThrows(SecurityException.class, () -> service.resolveSurviving(foreign));
+            assertThrows(SecurityException.class, () -> service.resolveSurviving(null));
+            verifyNoInteractions(patientRepo);
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void resolveSurvivingUsesPersistedSourceAndScopedEligibleSurvivor() {
+        var source = new PatientAggregateEntity();
+        source.setFacilityId(facilityId);
+        source.setGoldenRecord(false);
+        source.setActive(false);
+        var survivor = new PatientAggregateEntity();
+        survivor.setFacilityId(facilityId);
+        survivor.setGoldenRecord(true);
+        survivor.setActive(true);
+        source.setSurvivingPatientId(survivor.getId());
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            when(patientRepo.findByIdAndFacilityId(source.getId(), facilityId))
+                    .thenReturn(Optional.of(source));
+            when(patientRepo.findByIdAndFacilityId(survivor.getId(), facilityId))
+                    .thenReturn(Optional.of(survivor));
+            assertSame(survivor, service.resolveSurviving(source));
+            // A stale caller pointer must not override the persisted pointer.
+            var supplied = mock(PatientAggregateEntity.class);
+            when(supplied.getId()).thenReturn(source.getId());
+            when(supplied.getFacilityId()).thenReturn(facilityId);
+            assertSame(survivor, service.resolveSurviving(supplied));
+            verify(supplied, never()).getSurvivingPatientId();
+            assertSame(survivor, service.resolveSurviving(survivor));
+            verify(patientRepo, never()).findById(any());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void resolveSurvivingRejectsInvalidMissingOrForeignRecords() {
+        var source = new PatientAggregateEntity();
+        source.setFacilityId(facilityId);
+        source.setGoldenRecord(false);
+        source.setActive(false);
+        var survivor = new PatientAggregateEntity();
+        survivor.setFacilityId(facilityId);
+        survivor.setGoldenRecord(true);
+        survivor.setActive(true);
+        source.setSurvivingPatientId(survivor.getId());
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            when(patientRepo.findByIdAndFacilityId(source.getId(), facilityId))
+                    .thenReturn(Optional.empty());
+            assertThrows(java.util.NoSuchElementException.class, () -> service.resolveSurviving(source));
+            when(patientRepo.findByIdAndFacilityId(source.getId(), facilityId))
+                    .thenReturn(Optional.of(source));
+            when(patientRepo.findByIdAndFacilityId(survivor.getId(), facilityId))
+                    .thenReturn(Optional.empty());
+            assertThrows(java.util.NoSuchElementException.class, () -> service.resolveSurviving(source));
+            survivor.setFacilityId(UUID.randomUUID());
+            when(patientRepo.findByIdAndFacilityId(survivor.getId(), facilityId))
+                    .thenReturn(Optional.of(survivor));
+            assertThrows(java.util.NoSuchElementException.class, () -> service.resolveSurviving(source));
+            survivor.setFacilityId(facilityId);
+            survivor.setActive(false);
+            assertThrows(IllegalStateException.class, () -> service.resolveSurviving(source));
+            survivor.setActive(true);
+            survivor.setSurvivingPatientId(UUID.randomUUID());
+            assertThrows(IllegalStateException.class, () -> service.resolveSurviving(source));
+            source.setSurvivingPatientId(source.getId());
+            assertThrows(IllegalStateException.class, () -> service.resolveSurviving(source));
+            source.setSurvivingPatientId(null);
+            assertThrows(IllegalStateException.class, () -> service.resolveSurviving(source));
+            verify(patientRepo, never()).findById(any());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    private static void authenticate(String actor, String permission) {
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken(actor, null,
+                        List.of(new SimpleGrantedAuthority(permission))));
+    }
+
+    @Test
+    void legacyMergeAndUnmergeRejectUnauthorizedCallersBeforeRepositoryAccess() {
+        UUID source = UUID.randomUUID(), survivor = UUID.randomUUID(), history = UUID.randomUUID();
+        var previousFacility = FacilityContext.getFacilityId();
+        var previousSecurity = SecurityContextHolder.getContext();
+        try {
+            FacilityContext.clear();
+            SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+            assertThrows(SecurityException.class,
+                    () -> service.mergePatients(facilityId, source, survivor, "synthetic-actor", "test"));
+            assertThrows(SecurityException.class,
+                    () -> service.unmergePatients(history, "synthetic-actor", "test"));
+            FacilityContext.setFacilityId(facilityId);
+            assertThrows(AccessDeniedException.class,
+                    () -> service.mergePatients(facilityId, source, survivor, "synthetic-actor", "test"));
+            assertThrows(AccessDeniedException.class,
+                    () -> service.unmergePatients(history, "synthetic-actor", "test"));
+            authenticate("synthetic-actor", "PERM_patient:read");
+            assertThrows(AccessDeniedException.class,
+                    () -> service.mergePatients(facilityId, source, survivor, "synthetic-actor", "test"));
+            assertThrows(AccessDeniedException.class,
+                    () -> service.unmergePatients(history, "synthetic-actor", "test"));
+            authenticate("synthetic-actor", "PERM_patient:write");
+            assertThrows(SecurityException.class,
+                    () -> service.mergePatients(UUID.randomUUID(), source, survivor, "synthetic-actor", "test"));
+            assertThrows(AccessDeniedException.class,
+                    () -> service.mergePatients(facilityId, source, survivor, "spoofed", "test"));
+            assertThrows(AccessDeniedException.class,
+                    () -> service.unmergePatients(history, "spoofed", "test"));
+            verifyNoInteractions(patientRepo, mergeRepo, outboxRepo, eventPublisher);
+        } finally {
+            FacilityContext.clear();
+            previousFacility.ifPresent(FacilityContext::setFacilityId);
+            SecurityContextHolder.setContext(previousSecurity);
+        }
     }
 
     @Test
@@ -161,33 +454,47 @@ class MpiCommandServiceTest {
         survivor.setBirthDate(LocalDate.of(1985, 1, 10));
         survivor.setGender("male");
 
-        when(patientRepo.findById(source.getId())).thenReturn(Optional.of(source));
-        when(patientRepo.findById(survivor.getId())).thenReturn(Optional.of(survivor));
+        when(patientRepo.findByIdAndFacilityId(source.getId(), facilityId)).thenReturn(Optional.of(source));
+        when(patientRepo.findByIdAndFacilityId(survivor.getId(), facilityId)).thenReturn(Optional.of(survivor));
         when(patientRepo.save(any(PatientAggregateEntity.class))).thenAnswer(inv -> inv.getArgument(0));
         when(mergeRepo.save(any(PatientMergeHistoryEntity.class))).thenAnswer(inv -> inv.getArgument(0));
 
-        assertThrows(IllegalArgumentException.class, () ->
-                service.mergePatients(facilityId, source.getId(), source.getId(), "admin", "invalid"));
+        var previousFacility = FacilityContext.getFacilityId();
+        var previousSecurity = SecurityContextHolder.getContext();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+            authenticate("him-officer-1", "PERM_patient:write");
+            assertThrows(IllegalArgumentException.class, () ->
+                    service.mergePatients(facilityId, source.getId(), source.getId(), "him-officer-1", "invalid"));
 
-        PatientMergeHistoryEntity history = service.mergePatients(
-                facilityId, source.getId(), survivor.getId(), "him-officer-1", "Confirmed duplicate CNI");
+            PatientMergeHistoryEntity history = service.mergePatients(
+                    facilityId, source.getId(), survivor.getId(), "him-officer-1", "Confirmed duplicate CNI");
 
-        assertFalse(source.isGoldenRecord());
-        assertFalse(source.isActive());
-        assertEquals(survivor.getId(), source.getSurvivingPatientId());
-        verify(eventPublisher).publishEvent(any(PatientMergedApplicationEvent.class));
+            assertFalse(source.isGoldenRecord());
+            assertFalse(source.isActive());
+            assertEquals(survivor.getId(), source.getSurvivingPatientId());
+            verify(eventPublisher).publishEvent(any(PatientMergedApplicationEvent.class));
 
-        when(mergeRepo.findById(history.getId())).thenReturn(Optional.of(history));
-        PatientMergeHistoryEntity reversed = service.unmergePatients(
-                history.getId(), "him-supervisor-1", "Twins mistakenly merged");
+            when(mergeRepo.findByIdAndFacilityId(history.getId(), facilityId)).thenReturn(Optional.of(history));
+            authenticate("him-supervisor-1", "PERM_patient:write");
+            PatientMergeHistoryEntity reversed = service.unmergePatients(
+                    history.getId(), "him-supervisor-1", "Twins mistakenly merged");
 
-        assertTrue(reversed.isReversed());
-        assertTrue(source.isGoldenRecord());
-        assertTrue(source.isActive());
-        assertNull(source.getSurvivingPatientId());
-        verify(eventPublisher).publishEvent(any(PatientUnmergedApplicationEvent.class));
+            assertTrue(reversed.isReversed());
+            assertTrue(source.isGoldenRecord());
+            assertTrue(source.isActive());
+            assertNull(source.getSurvivingPatientId());
+            verify(eventPublisher).publishEvent(any(PatientUnmergedApplicationEvent.class));
 
-        assertThrows(IllegalStateException.class, () ->
-                service.unmergePatients(history.getId(), "him-supervisor-1", "Duplicate reversal"));
+            assertThrows(IllegalStateException.class, () ->
+                    service.unmergePatients(history.getId(), "him-supervisor-1", "Duplicate reversal"));
+            verify(patientRepo, never()).findById(any());
+            verify(mergeRepo, never()).findById(any());
+        } finally {
+            FacilityContext.clear();
+            previousFacility.ifPresent(FacilityContext::setFacilityId);
+            SecurityContextHolder.setContext(previousSecurity);
+        }
     }
 }

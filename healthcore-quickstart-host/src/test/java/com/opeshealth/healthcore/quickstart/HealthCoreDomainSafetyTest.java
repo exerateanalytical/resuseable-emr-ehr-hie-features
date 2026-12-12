@@ -145,9 +145,9 @@ import org.springframework.context.annotation.AnnotationConfigApplicationContext
 import org.springframework.core.MethodParameter;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.OptimisticLockingFailureException;
-import org.springframework.graphql.execution.AnnotatedControllerConfigurer;
+import org.springframework.graphql.data.method.annotation.support.AnnotatedControllerConfigurer;
 import org.springframework.graphql.execution.DefaultExecutionGraphQlService;
-import org.springframework.graphql.execution.ExecutionGraphQlService;
+import org.springframework.graphql.ExecutionGraphQlService;
 import org.springframework.graphql.execution.GraphQlSource;
 import org.springframework.graphql.test.tester.ExecutionGraphQlServiceTester;
 import org.springframework.http.MediaType;
@@ -172,6 +172,7 @@ import org.springframework.web.bind.MethodArgumentNotValidException;
 
 import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -299,13 +300,29 @@ class HealthCoreDomainSafetyTest {
 
     @Test
     void reusableWorkflowCatalogAndHookGatesEnforceStateTransitions() {
-        assertEquals(8, ReusableWorkflowCatalog.allTemplates().size());
+        assertEquals(Set.of(
+                ReusableWorkflowCatalog.OPD_CONSULTATION_FLOW,
+                ReusableWorkflowCatalog.INPATIENT_ADT_CARE_FLOW,
+                ReusableWorkflowCatalog.DIAGNOSTIC_LAB_FLOW,
+                ReusableWorkflowCatalog.RADIOLOGY_IMAGING_FULFILLMENT,
+                ReusableWorkflowCatalog.PHARMACY_DISPENSE_FLOW,
+                ReusableWorkflowCatalog.EHR_HIE_EXCHANGE_FLOW,
+                ReusableWorkflowCatalog.CLOSED_LOOP_REFERRAL_FLOW,
+                ReusableWorkflowCatalog.SURGICAL_OT_FLOW,
+                ReusableWorkflowCatalog.CHW_OUTBREAK_ESCALATION_FLOW),
+                ReusableWorkflowCatalog.allTemplates().keySet());
+        var radiology = ReusableWorkflowCatalog.requireTemplate(ReusableWorkflowCatalog.RADIOLOGY_IMAGING_FULFILLMENT);
+        assertEquals("ROUTED", radiology.initialStage());
+        assertTrue(radiology.isTransitionAllowed("REPORT_SIGNED", "DELIVERED_TO_CLINICIAN_INBOX"));
+        assertFalse(radiology.isTransitionAllowed("ROUTED", "DELIVERED_TO_CLINICIAN_INBOX"));
+        assertTrue(radiology.terminalStages().contains("DELIVERED_TO_CLINICIAN_INBOX"));
         assertTrue(ReusableWorkflowCatalog.requireTemplate(ReusableWorkflowCatalog.EHR_HIE_EXCHANGE_FLOW)
                 .isTransitionAllowed("CONSENT_AND_ABAC_VERIFIED", "MPI_PIXM_RESOLVED"));
         assertFalse(ReusableWorkflowCatalog.requireTemplate(ReusableWorkflowCatalog.EHR_HIE_EXCHANGE_FLOW)
                 .isTransitionAllowed("CONSENT_AND_ABAC_VERIFIED", "ATNA_AUDIT_SEALED"));
 
         Map<UUID, WorkflowInstanceEntity> instances = new HashMap<>();
+        List<UUID> lookupFacilities = new ArrayList<>();
         List<WorkflowStepLogEntity> logs = new ArrayList<>();
         List<TransactionalOutboxEntity> outbox = new ArrayList<>();
 
@@ -322,8 +339,12 @@ class HealthCoreDomainSafetyTest {
                         instances.put(e.getId(), e);
                         yield e;
                     }
-                    case "findById" -> Optional.ofNullable(instances.get((UUID) a[0]));
-                    default -> List.of();
+                    case "findByIdAndFacilityId" -> {
+                        lookupFacilities.add((UUID) a[1]);
+                        yield Optional.ofNullable(instances.get((UUID) a[0]))
+                                .filter(i -> i.getFacilityId().equals(a[1]));
+                    }
+                    default -> throw new AssertionError("Unexpected workflow repository call: " + m.getName());
                 });
         WorkflowStepLogRepository logRepo = (WorkflowStepLogRepository) Proxy.newProxyInstance(
                 WorkflowStepLogRepository.class.getClassLoader(),
@@ -366,29 +387,59 @@ class HealthCoreDomainSafetyTest {
         WorkflowOrchestrationService svc = new WorkflowOrchestrationService(
                 defRepo, instRepo, logRepo, outboxRepo, List.of(narcoticWitnessGate), List.of());
 
-        WorkflowInstanceEntity rxFlow = svc.startWorkflow(
-                UUID.randomUUID(), ReusableWorkflowCatalog.PHARMACY_DISPENSE_FLOW,
-                UUID.randomUUID(), "RX-9001", WorkflowPriority.STAT,
-                Map.of("controlled", true), "pharm-1", "PHARMACIST");
+        UUID facility = UUID.randomUUID();
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facility);
+            WorkflowInstanceEntity rxFlow = svc.startWorkflow(
+                    facility, ReusableWorkflowCatalog.PHARMACY_DISPENSE_FLOW,
+                    UUID.randomUUID(), "RX-9001", WorkflowPriority.STAT,
+                    Map.of("controlled", true), "pharm-1", "PHARMACIST");
 
-        assertEquals("PRESCRIPTION_RECEIVED", rxFlow.getCurrentStage());
-        // Cannot skip CDSS step directly to DISPENSED_AND_CLAIMED
-        assertThrows(IllegalStateException.class, () -> svc.transitionWorkflow(
-                rxFlow.getId(), "DISPENSED_AND_CLAIMED", "pharm-1", "PHARMACIST", "Skip attempt", Map.of()));
+            assertEquals("PRESCRIPTION_RECEIVED", rxFlow.getCurrentStage());
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> svc.transitionWorkflow(
+                    rxFlow.getId(), "CDSS_DDI_ALLERGY_CLEARED", "pharm-1", "PHARMACIST", "No scope", Map.of()));
+            assertThrows(AccessDeniedException.class, () -> svc.getAuditTimeline(rxFlow.getId()));
+            assertTrue(lookupFacilities.isEmpty(), "Missing scope must deny before repository access");
+            UUID foreignFacility = UUID.randomUUID();
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignFacility);
+            assertThrows(AccessDeniedException.class, () -> svc.transitionWorkflow(
+                    rxFlow.getId(), "CDSS_DDI_ALLERGY_CLEARED", "pharm-1", "PHARMACIST", "Foreign scope", Map.of()));
+            assertThrows(AccessDeniedException.class, () -> svc.getAuditTimeline(rxFlow.getId()));
+            assertEquals(List.of(foreignFacility, foreignFacility), lookupFacilities);
+            assertThrows(AccessDeniedException.class, () -> svc.getAuditTimeline(null));
+            assertEquals(2, lookupFacilities.size(), "Null instance must deny before repository access");
+            assertEquals("PRESCRIPTION_RECEIVED", rxFlow.getCurrentStage());
+            assertEquals(1, logs.size());
+            assertEquals(1, outbox.size());
+            assertFalse(afterCalled.get());
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facility);
+            // Cannot skip CDSS step directly to DISPENSED_AND_CLAIMED
+            assertThrows(IllegalStateException.class, () -> svc.transitionWorkflow(
+                    rxFlow.getId(), "DISPENSED_AND_CLAIMED", "pharm-1", "PHARMACIST", "Skip attempt", Map.of()));
 
-        svc.transitionWorkflow(rxFlow.getId(), "CDSS_DDI_ALLERGY_CLEARED", "pharm-1", "PHARMACIST", "CDSS OK", Map.of());
-        svc.transitionWorkflow(rxFlow.getId(), "FEFO_LOT_PICKED", "pharm-1", "PHARMACIST", "Lot A1", Map.of());
+            svc.transitionWorkflow(rxFlow.getId(), "CDSS_DDI_ALLERGY_CLEARED", "pharm-1", "PHARMACIST", "CDSS OK", Map.of());
+            svc.transitionWorkflow(rxFlow.getId(), "FEFO_LOT_PICKED", "pharm-1", "PHARMACIST", "Lot A1", Map.of());
 
-        // Hook gate blocks transition lacking witnessId
-        assertThrows(IllegalStateException.class, () -> svc.transitionWorkflow(
-                rxFlow.getId(), "DUAL_WITNESS_VERIFIED", "pharm-1", "PHARMACIST", "Missing witness", Map.of()));
+            // Hook gate blocks transition lacking witnessId
+            assertThrows(IllegalStateException.class, () -> svc.transitionWorkflow(
+                    rxFlow.getId(), "DUAL_WITNESS_VERIFIED", "pharm-1", "PHARMACIST", "Missing witness", Map.of()));
 
-        WorkflowInstanceEntity verified = svc.transitionWorkflow(
-                rxFlow.getId(), "DUAL_WITNESS_VERIFIED", "pharm-1", "PHARMACIST", "Witnessed", Map.of("witnessId", "pharm-2"));
-        assertEquals("DUAL_WITNESS_VERIFIED", verified.getCurrentStage());
-        assertTrue(afterCalled.get());
-        assertEquals(4, logs.size());
-        assertEquals(4, outbox.size());
+            assertEquals("FEFO_LOT_PICKED", rxFlow.getCurrentStage());
+            assertEquals(3, logs.size());
+            assertEquals(3, outbox.size());
+
+            WorkflowInstanceEntity verified = svc.transitionWorkflow(
+                    rxFlow.getId(), "DUAL_WITNESS_VERIFIED", "pharm-1", "PHARMACIST", "Witnessed", Map.of("witnessId", "pharm-2"));
+            assertEquals("DUAL_WITNESS_VERIFIED", verified.getCurrentStage());
+            assertTrue(afterCalled.get());
+            assertEquals(4, logs.size());
+            assertEquals(4, outbox.size());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            priorFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
     }
 
     @Test
@@ -452,31 +503,67 @@ class HealthCoreDomainSafetyTest {
     @Test
     void mpiFuzzySearchSupportsPortableFallbackWhenNoPgJdbcPresent() {
         UUID facId = UUID.randomUUID();
-        PatientAggregateEntity matching = new PatientAggregateEntity();
-        matching.setFacilityId(facId);
-        matching.setMrn("DLA-4001");
-        matching.setFamilyName("Nshome");
-        matching.setGivenName("Jude");
-        matching.setBirthDate(LocalDate.of(1990, 5, 14));
-        matching.setGender("MALE");
+        UUID foreignFacility = UUID.randomUUID();
+        PatientAggregateEntity matching = syntheticFuzzyPatient(facId, "SYN-4001", "SyntheticAlpha");
+        PatientAggregateEntity other = syntheticFuzzyPatient(facId, "SYN-4002", "SyntheticBeta");
+        PatientAggregateEntity foreign = syntheticFuzzyPatient(foreignFacility, "SYN-4003", "SyntheticAlpha");
+        PatientAggregateEntity inactive = syntheticFuzzyPatient(facId, "SYN-4004", "SyntheticAlpha");
+        inactive.setActive(false);
+        PatientAggregateEntity merged = syntheticFuzzyPatient(facId, "SYN-4005", "SyntheticAlpha");
+        merged.setGoldenRecord(false);
 
-        PatientAggregateEntity other = new PatientAggregateEntity();
-        other.setFacilityId(facId);
-        other.setMrn("DLA-4002");
-        other.setFamilyName("Mbarga");
-        other.setGivenName("Claire");
-        other.setBirthDate(LocalDate.of(1992, 3, 10));
-        other.setGender("FEMALE");
-
+        // Intentionally include inconsistent rows to exercise the service's defensive
+        // scope, active and golden-record filters, not just the repository predicate.
+        List<PatientAggregateEntity> candidates = List.of(foreign, inactive, merged, matching, other);
+        var scopedCalls = new java.util.concurrent.atomic.AtomicInteger();
         MpiCommandService.PatientRepository patientRepo = (MpiCommandService.PatientRepository) Proxy.newProxyInstance(
                 MpiCommandService.PatientRepository.class.getClassLoader(),
                 new Class<?>[]{MpiCommandService.PatientRepository.class},
-                (p, m, a) -> "findAll".equals(m.getName()) ? List.of(matching, other) : Optional.empty());
+                (p, m, a) -> {
+                    assertEquals("findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc", m.getName(),
+                            "Portable search must not use an unscoped repository operation");
+                    assertEquals(facId, a[0]);
+                    scopedCalls.incrementAndGet();
+                    return candidates;
+                });
 
         MpiCommandService mpi = new MpiCommandService(patientRepo, null, null, null, null, null, null, null);
-        List<PatientAggregateEntity> found = mpi.findByFacilityAndFuzzyName(facId, "nshom", 10);
-        assertEquals(1, found.size());
-        assertEquals("DLA-4001", found.getFirst().getMrn());
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(SecurityException.class, () -> mpi.findByFacilityAndFuzzyName(facId, "syntheticalp", 10));
+            assertThrows(SecurityException.class, () -> mpi.findByFacilityAndFuzzyName(null, "syntheticalp", 10));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignFacility);
+            assertThrows(SecurityException.class, () -> mpi.findByFacilityAndFuzzyName(facId, "syntheticalp", 10));
+            assertThrows(SecurityException.class, () -> mpi.findByFacilityAndFuzzyName(facId, " ", 10));
+            assertEquals(0, scopedCalls.get(), "Unauthorized queries must not access patient data");
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
+            List<PatientAggregateEntity> found = mpi.findByFacilityAndFuzzyName(facId, " syntheticalp ", 10);
+            assertEquals(List.of(matching), found);
+            assertEquals("SYN-4001", found.getFirst().getMrn());
+            assertEquals(List.of(matching, other), mpi.findByFacilityAndFuzzyName(facId, "syn-400", 10));
+            assertEquals(List.of(matching), mpi.findByFacilityAndFuzzyName(facId, "syn-400", 1));
+            assertTrue(mpi.findByFacilityAndFuzzyName(facId, "no-match", 10).isEmpty());
+            assertEquals(4, scopedCalls.get());
+            assertTrue(mpi.findByFacilityAndFuzzyName(facId, "   ", 10).isEmpty());
+            assertTrue(mpi.findByFacilityAndFuzzyName(facId, null, 10).isEmpty());
+            assertEquals(4, scopedCalls.get(), "Blank queries must not access patient data");
+        } finally {
+            previousFacility.ifPresentOrElse(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId, com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
+    }
+
+    private static PatientAggregateEntity syntheticFuzzyPatient(UUID facilityId, String mrn, String familyName) {
+        PatientAggregateEntity patient = new PatientAggregateEntity();
+        patient.setFacilityId(facilityId);
+        patient.setMrn(mrn);
+        patient.setFamilyName(familyName);
+        patient.setGivenName("SyntheticGiven");
+        patient.setBirthDate(LocalDate.of(2000, 1, 1));
+        patient.setGender("UNKNOWN");
+        patient.setActive(true);
+        patient.setGoldenRecord(true);
+        return patient;
     }
 
     @Test
@@ -527,31 +614,91 @@ class HealthCoreDomainSafetyTest {
     }
 
     @Test
-    void dicomPacsProxyIndexesLocalStudyAndReturnsWadoReceipt() {
-        Map<String, DicomStudyEntity> store = new HashMap<>();
+    void dicomPacsProxyFailsClosedAndReturnsOnlyScopedLocalStudiesWhenDisabled() {
+        UUID facility = UUID.randomUUID();
+        UUID patient = UUID.randomUUID();
+        UUID otherFacility = UUID.randomUUID();
+        UUID otherPatient = UUID.randomUUID();
+        String uid = "1.2.840.113619.2.55.3";
+        DicomStudyEntity own = new DicomStudyEntity();
+        own.setFacilityId(facility);
+        own.setPatientId(patient);
+        own.setStudyInstanceUid(uid);
+        own.setModality("CR");
+        DicomStudyEntity foreign = new DicomStudyEntity();
+        foreign.setFacilityId(otherFacility);
+        foreign.setPatientId(patient);
+        foreign.setStudyInstanceUid("1.2.840.113619.2.55.4");
+        foreign.setModality("CR");
+        DicomStudyEntity differentPatient = new DicomStudyEntity();
+        differentPatient.setFacilityId(facility);
+        differentPatient.setPatientId(otherPatient);
+        differentPatient.setStudyInstanceUid("1.2.840.113619.2.55.5");
+        differentPatient.setModality("CT");
+
+        List<String> calls = new ArrayList<>();
         DicomStudyRepository dicomRepo = (DicomStudyRepository) Proxy.newProxyInstance(
                 DicomStudyRepository.class.getClassLoader(),
                 new Class<?>[]{DicomStudyRepository.class},
-                (p, m, a) -> switch (m.getName()) {
-                    case "findFirstByStudyInstanceUid" -> Optional.ofNullable(store.get((String) a[0]));
-                    case "save" -> {
-                        DicomStudyEntity s = (DicomStudyEntity) a[0];
-                        store.put(s.getStudyInstanceUid(), s);
-                        yield s;
-                    }
-                    default -> new ArrayList<>(store.values());
+                (p, m, a) -> {
+                    calls.add(m.getName());
+                    assertEquals(facility, a[0]);
+                    return switch (m.getName()) {
+                        case "findFirstByFacilityIdAndStudyInstanceUid" ->
+                                uid.equals(a[1]) ? Optional.of(own) : Optional.empty();
+                        case "findByFacilityIdAndPatientIdOrderByStudyDateDesc" -> {
+                            assertEquals(patient, a[1]);
+                            yield List.of(own, foreign, differentPatient);
+                        }
+                        case "findByFacilityIdOrderByStudyDateDesc" ->
+                                List.of(own, foreign, differentPatient);
+                        default -> throw new AssertionError("Unexpected DICOM repository operation: " + m.getName());
+                    };
                 });
-
         DicomPacsProxyService proxy = new DicomPacsProxyService(dicomRepo, null);
-        Map<String, Object> receipt = proxy.storeBinaryStudy(
-                UUID.randomUUID(), UUID.randomUUID(), "1.2.840.113619.2.55.3", "CR", "Chest X-Ray", "application/dicom", new byte[]{1, 2, 3});
+        var previousScope = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        var previousAuth = SecurityContextHolder.getContext().getAuthentication();
+        try {
+            SecurityContextHolder.clearContext();
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> proxy.retrieveWadoBinary(uid, null, null));
+            assertThrows(AccessDeniedException.class, () -> proxy.queryQidoStudies(patient, null));
+            assertThrows(AccessDeniedException.class, () -> proxy.storeBinaryStudy(
+                    facility, patient, uid, "CR", "Synthetic study", "application/dicom", new byte[]{1, 2, 3}));
+            assertTrue(calls.isEmpty());
 
-        assertEquals("INDEXED_LOCAL", receipt.get("status"));
-        assertEquals(3, receipt.get("bytesReceived"));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facility);
+            SecurityContextHolder.getContext().setAuthentication(
+                    new UsernamePasswordAuthenticationToken("synthetic-imaging-operator", null,
+                            List.of(new SimpleGrantedAuthority("PERM_dicom:index"),
+                                    new SimpleGrantedAuthority("PERM_patient:read"))));
+            assertThrows(AccessDeniedException.class, () -> proxy.storeBinaryStudy(
+                    otherFacility, patient, uid, "CR", "Synthetic study", "application/dicom", new byte[]{1, 2, 3}));
+            assertThrows(UnsupportedOperationException.class, () -> proxy.storeBinaryStudy(
+                    facility, patient, uid, "CR", "Synthetic study", "application/dicom", new byte[]{1, 2, 3}));
+            assertTrue(calls.isEmpty(), "Disabled binary storage must not index an unstored study");
 
-        ResponseEntity<byte[]> wadoResp = proxy.retrieveWadoBinary("1.2.840.113619.2.55.3", null, null);
-        assertEquals(200, wadoResp.getStatusCode().value());
-        assertTrue(new String(Objects.requireNonNull(wadoResp.getBody())).contains("1.2.840.113619.2.55.3"));
+            ResponseEntity<byte[]> wado = proxy.retrieveWadoBinary(uid, null, null);
+            assertEquals(501, wado.getStatusCode().value());
+            assertTrue(new String(Objects.requireNonNull(wado.getBody()), StandardCharsets.UTF_8).contains(uid));
+            ResponseEntity<byte[]> missing = proxy.retrieveWadoBinary(foreign.getStudyInstanceUid(), null, null);
+            assertEquals(404, missing.getStatusCode().value());
+            assertNull(missing.getBody());
+            assertEquals(List.of(own), proxy.queryQidoStudies(patient, null));
+            assertEquals(List.of(own, differentPatient), proxy.queryQidoStudies(null, null));
+            assertEquals(List.of(own), proxy.queryQidoStudies(null, "cr"));
+            assertEquals(List.of(), proxy.queryQidoStudies(patient, "CT"));
+            assertEquals(List.of("findFirstByFacilityIdAndStudyInstanceUid", "findFirstByFacilityIdAndStudyInstanceUid",
+                    "findByFacilityIdAndPatientIdOrderByStudyDateDesc", "findByFacilityIdOrderByStudyDateDesc",
+                    "findByFacilityIdOrderByStudyDateDesc", "findByFacilityIdAndPatientIdOrderByStudyDateDesc"), calls);
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousScope.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+            SecurityContextHolder.clearContext();
+            if (previousAuth != null) {
+                SecurityContextHolder.getContext().setAuthentication(previousAuth);
+            }
+        }
     }
 
     @Test
@@ -898,7 +1045,17 @@ class HealthCoreDomainSafetyTest {
                 """;
 
         UUID facId = UUID.randomUUID();
-        ResponseEntity<String> created = controller.createFhirPatient(facId, fhirJson);
+        // Direct controller tests bypass the authenticated servlet filter; supply only a synthetic trusted scope.
+        com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        assertEquals(403, controller.createFhirPatient(facId, fhirJson).getStatusCode().value());
+        ResponseEntity<String> created;
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
+        try {
+            assertEquals(403, controller.createFhirPatient(UUID.randomUUID(), fhirJson).getStatusCode().value());
+            created = controller.createFhirPatient(facId, fhirJson);
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
         assertEquals(201, created.getStatusCode().value());
         String body = Objects.requireNonNull(created.getBody());
         assertTrue(body.contains("\"DLA-7788\""));
@@ -913,12 +1070,14 @@ class HealthCoreDomainSafetyTest {
 
     @Test
     void keycloakOidcConverterExtractsRealmClientRolesAndScopes() {
-        Jwt jwt = Jwt.withTokenValue("mock-keycloak-oidc-token")
+        Jwt jwt = Jwt.withTokenValue("synthetic-keycloak-token")
                 .header("alg", "RS256")
-                .subject("f8c3de3d-1fea-4d7c-a8b0-29f63c4c3454")
-                .claim("preferred_username", "dr.jude.nshome")
+                .subject("synthetic-operator")
+                .claim("preferred_username", "synthetic.clinician")
                 .claim("realm_access", Map.of("roles", List.of("ATTENDING_PHYSICIAN")))
-                .claim("resource_access", Map.of("healthcore-mobile-kmp", Map.of("roles", List.of("PHARMACIST"))))
+                .claim("resource_access", Map.of(
+                        "healthcore-mobile-kmp", Map.of("roles", List.of("PHARMACIST")),
+                        "unrelated-client", Map.of("roles", List.of("SUPER_ADMIN"))))
                 .claim("scope", "openid fhirUser patient/Patient.rs")
                 .build();
 
@@ -927,16 +1086,62 @@ class HealthCoreDomainSafetyTest {
                 .convert(jwt);
 
         assertNotNull(auth);
-        assertEquals("dr.jude.nshome", auth.getName());
+        assertEquals("synthetic.clinician", auth.getName());
         Set<String> names = auth.getAuthorities().stream()
                 .map(GrantedAuthority::getAuthority)
                 .collect(java.util.stream.Collectors.toSet());
-        assertTrue(names.contains("ROLE_ATTENDING_PHYSICIAN"));
-        assertTrue(names.contains("ROLE_PHARMACIST"));
-        assertTrue(names.contains("PERM_patient:read"));
-        assertTrue(names.contains("PERM_medication:dispense"));
-        assertTrue(names.contains("SCOPE_openid"));
-        assertTrue(names.contains("SCOPE_patient/Patient.rs"));
+        // Explicit allow-set from the current HealthcareRole contract, not computed
+        // from the implementation: catch missing authorities and privilege expansion.
+        Set<String> expectedMapped = Set.of(
+                "ROLE_ATTENDING_PHYSICIAN", "ROLE_PHARMACIST",
+                "PERM_patient:read", "PERM_patient:write", "PERM_encounter:sign",
+                "PERM_note:cosign", "PERM_order:sign", "PERM_rx:prescribe",
+                "PERM_rx:controlled:prescribe", "PERM_ot:schedule",
+                "PERM_rx:read", "PERM_rx:dispense", "PERM_pharmacy:stock:adjust",
+                "PERM_rx:controlled:dispense",
+                "SCOPE_openid", "SCOPE_fhirUser", "SCOPE_patient/Patient.rs");
+        assertEquals(expectedMapped, KeycloakOidcSecurityConfiguration
+                .extractKeycloakAuthorities(jwt, "healthcore-mobile-kmp").stream()
+                .map(GrantedAuthority::getAuthority).collect(java.util.stream.Collectors.toSet()));
+        // Spring Security 7 adds a bearer authentication factor to the converted token,
+        // not to the application's claim-to-authority mapping.
+        Set<String> expectedToken = new java.util.HashSet<>(expectedMapped);
+        expectedToken.add("FACTOR_BEARER");
+        assertEquals(expectedToken, names);
+        assertTrue(auth.getAuthorities().stream().anyMatch(a ->
+                a instanceof org.springframework.security.core.authority.FactorGrantedAuthority
+                        && "FACTOR_BEARER".equals(a.getAuthority())));
+        assertFalse(names.contains("PERM_medication:dispense"));
+        assertFalse(names.contains("ROLE_SUPER_ADMIN"));
+        assertFalse(names.contains("PERM_system:admin"));
+    }
+
+    @Test
+    void keycloakOidcConverterDoesNotGrantAuthoritiesFromUnrelatedClientOrScope() {
+        Jwt jwt = Jwt.withTokenValue("synthetic-keycloak-scope-token")
+                .header("alg", "RS256")
+                .subject("synthetic-scope-operator")
+                .claim("preferred_username", "synthetic.reader")
+                .claim("resource_access", Map.of(
+                        "unrelated-client", Map.of("roles", List.of("SUPER_ADMIN", "PHARMACIST"))))
+                .claim("scope", "openid patient/Patient.rs")
+                .build();
+
+        AbstractAuthenticationToken auth = KeycloakOidcSecurityConfiguration
+                .buildKeycloakJwtConverter("healthcore-mobile-kmp")
+                .convert(jwt);
+
+        assertNotNull(auth);
+        assertEquals(Set.of("SCOPE_openid", "SCOPE_patient/Patient.rs"),
+                KeycloakOidcSecurityConfiguration.extractKeycloakAuthorities(jwt, "healthcore-mobile-kmp")
+                        .stream().map(GrantedAuthority::getAuthority)
+                        .collect(java.util.stream.Collectors.toSet()));
+        assertEquals(Set.of("SCOPE_openid", "SCOPE_patient/Patient.rs", "FACTOR_BEARER"),
+                auth.getAuthorities().stream().map(GrantedAuthority::getAuthority)
+                        .collect(java.util.stream.Collectors.toSet()));
+        assertTrue(auth.getAuthorities().stream().anyMatch(a ->
+                a instanceof org.springframework.security.core.authority.FactorGrantedAuthority
+                        && "FACTOR_BEARER".equals(a.getAuthority())));
     }
 
     @Test
@@ -1128,6 +1333,9 @@ class HealthCoreDomainSafetyTest {
         PatientService service = new PatientService(patRepo, identRepo, demoRepo);
         PatientController controller = new PatientController(service);
         UUID facId = UUID.randomUUID();
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
 
         // Validation rejects missing HumanName, invalid email, and future birthDate
         assertThrows(IllegalArgumentException.class, () ->
@@ -1280,6 +1488,34 @@ class HealthCoreDomainSafetyTest {
         ResponseEntity<Void> deactivated = controller.deactivatePatient(judeId);
         assertEquals(204, deactivated.getStatusCode().value());
         assertFalse(service.getPatientById(judeId).isActive());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void patientCreateForwardsOnlyActiveFacilityToValidationService() {
+        var service = org.mockito.Mockito.mock(PatientService.class);
+        var controller = new PatientController(service);
+        UUID active = UUID.randomUUID();
+        var validationFailure = new IllegalArgumentException("synthetic validation rejection");
+        org.mockito.Mockito.when(service.createFromFhirJson(active, "{}")).thenThrow(validationFailure);
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(active);
+            for (UUID query : new UUID[]{null, active}) {
+                for (UUID header : new UUID[]{null, active}) {
+                    assertSame(validationFailure, assertThrows(IllegalArgumentException.class,
+                            () -> controller.createPatient(query, header, "{}")));
+                }
+            }
+            org.mockito.Mockito.verify(service, org.mockito.Mockito.times(4)).createFromFhirJson(active, "{}");
+            org.mockito.Mockito.verifyNoMoreInteractions(service);
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
     }
 
     @Test
@@ -1324,6 +1560,8 @@ class HealthCoreDomainSafetyTest {
         assertTrue(patients.isEmpty());
 
         // Direct HAPI FHIR R4 schema validator check on valid Patient
+        assertNotNull(PatientService.class.getResource("/org/hl7/fhir/r4/model/schema/fhir-single.xsd"),
+                "FHIR R4 validation schema must be present on the runtime classpath");
         Patient validFhirPatient = patientService.parseFhirPatient("""
                 {
                   "resourceType": "Patient",
@@ -1349,7 +1587,8 @@ class HealthCoreDomainSafetyTest {
                         store.put(e.getId(), e);
                         yield e;
                     }
-                    case "findById" -> Optional.ofNullable(store.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(store.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
                     case "findByFacilityIdAndIdentifierSystemAndIdentifierValue" -> store.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0])
                                     && Objects.equals(e.getIdentifierSystem(), a[1])
@@ -1380,11 +1619,13 @@ class HealthCoreDomainSafetyTest {
 
         UUID facId = UUID.randomUUID();
         SecurityContextHolder.getContext().setAuthentication(
-                new UsernamePasswordAuthenticationToken("admin.nshome", "n/a", List.of(new SimpleGrantedAuthority("ROLE_FACILITY_ADMIN"))));
+                new UsernamePasswordAuthenticationToken("synthetic.admin", "n/a", List.of(new SimpleGrantedAuthority("ROLE_FACILITY_ADMIN"))));
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
         try {
             // Strict schema rejects unknown property and missing name
             assertThrows(IllegalArgumentException.class, () -> controller.createPractitioner(facId, null,
-                    "{\"resourceType\":\"Practitioner\",\"unknownField\":1,\"name\":[{\"family\":\"Mbarga\",\"given\":[\"Claire\"]}]}"));
+                    "{\"resourceType\":\"Practitioner\",\"unknownField\":1,\"name\":[{\"family\":\"Synthetic\",\"given\":[\"Invalid\"]}]}"));
             assertThrows(IllegalArgumentException.class, () -> controller.createPractitioner(facId, null,
                     "{\"resourceType\":\"Practitioner\",\"gender\":\"female\"}"));
 
@@ -1392,29 +1633,29 @@ class HealthCoreDomainSafetyTest {
                     {
                       "resourceType": "Practitioner",
                       "active": true,
-                      "identifier": [{"system": "urn:cm:onmc", "value": "ONMC-2026-101"}],
-                      "name": [{"prefix": ["Dr."], "family": "Nshome", "given": ["Jude"]}],
-                      "telecom": [{"system": "phone", "value": "+237677001122"}, {"system": "email", "value": "jude@opeshealthsystems.com"}],
+                      "identifier": [{"system": "urn:synthetic:license", "value": "TEST-LICENSE-101"}],
+                      "name": [{"prefix": ["Dr."], "family": "Synthetic", "given": ["Practitioner"]}],
+                      "telecom": [{"system": "phone", "value": "+12025550101"}, {"system": "email", "value": "practitioner@example.invalid"}],
                       "gender": "male",
                       "qualification": [{"code": {"coding": [{"system": "http://terminology.hl7.org/CodeSystem/v2-0360", "code": "MD", "display": "Doctor of Medicine"}]}}]
                     }
                     """);
             assertEquals(201, created.getStatusCode().value());
             String createdBody = Objects.requireNonNull(created.getBody());
-            assertTrue(createdBody.contains("ONMC-2026-101"));
+            assertTrue(createdBody.contains("TEST-LICENSE-101"));
 
             // Duplicate facility license rejected
             assertThrows(IllegalStateException.class, () -> controller.createPractitioner(facId, null, """
                     {
                       "resourceType": "Practitioner",
-                      "identifier": [{"system": "urn:cm:onmc", "value": "ONMC-2026-101"}],
+                      "identifier": [{"system": "urn:synthetic:license", "value": "TEST-LICENSE-101"}],
                       "name": [{"family": "Duplicate", "given": ["Doc"]}]
                     }
                     """));
 
             // Search with :contains modifier and qualification filter
             ResponseEntity<String> searchResp = controller.searchPractitioners(
-                    null, null, null, "shom", null,
+                    null, null, null, "thet", null,
                     null, null, null,
                     null, null, null,
                     "male", "MD", true, facId, null, 20, 0);
@@ -1427,12 +1668,12 @@ class HealthCoreDomainSafetyTest {
             ResponseEntity<String> updatedResp = controller.updatePractitioner(pracId, "W/\"0\"", """
                     {
                       "resourceType": "Practitioner",
-                      "name": [{"prefix": ["Prof."], "family": "Nshome", "given": ["Jude"]}],
-                      "telecom": [{"system": "phone", "value": "+237699112233"}]
+                      "name": [{"prefix": ["Prof."], "family": "Synthetic", "given": ["Practitioner"]}],
+                      "telecom": [{"system": "phone", "value": "+12025550102"}]
                     }
                     """);
             assertEquals(200, updatedResp.getStatusCode().value());
-            assertTrue(Objects.requireNonNull(updatedResp.getBody()).contains("+237699112233"));
+            assertTrue(Objects.requireNonNull(updatedResp.getBody()).contains("+12025550102"));
 
             ResponseEntity<Void> deletedResp = controller.deactivatePractitioner(pracId);
             assertEquals(204, deletedResp.getStatusCode().value());
@@ -1441,7 +1682,7 @@ class HealthCoreDomainSafetyTest {
             assertTrue(auditTrail.stream().anyMatch(r ->
                     "Practitioner".equals(r.resourceType())
                             && "HIPAA_PRACTITIONER_CREATE".equals(r.action())
-                            && "admin.nshome".equals(r.userId())
+                            && "synthetic.admin".equals(r.userId())
                             && "SUCCESS".equals(r.outcome())
                             && r.patientId() == null));
             assertTrue(auditTrail.stream().anyMatch(r ->
@@ -1456,6 +1697,11 @@ class HealthCoreDomainSafetyTest {
                             && "HIPAA_PRACTITIONER_DEACTIVATE".equals(r.action())));
         } finally {
             SecurityContextHolder.clearContext();
+            if (previousFacility.isPresent()) {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(previousFacility.get());
+            } else {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            }
         }
     }
 
@@ -1507,7 +1753,15 @@ class HealthCoreDomainSafetyTest {
         UUID patId = UUID.randomUUID();
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken("nurse.biya", "n/a", List.of(new SimpleGrantedAuthority("ROLE_NURSE"))));
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
         try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> controller.createObservation(facId, null, "{}"));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
+            UUID foreignFacility = UUID.randomUUID();
+            assertThrows(AccessDeniedException.class, () -> controller.createObservation(foreignFacility, null, "{}"));
+            assertThrows(AccessDeniedException.class, () -> controller.createObservation(facId, foreignFacility, "{}"));
+            assertTrue(store.isEmpty(), "Denied requests must not persist observations");
             // Strict schema rejects unknown property, missing subject, and inverted referenceRange
             assertThrows(IllegalArgumentException.class, () -> controller.createObservation(facId, null,
                     "{\"resourceType\":\"Observation\",\"badField\":true,\"status\":\"final\",\"code\":{\"coding\":[{\"code\":\"8867-4\"}]},\"subject\":{\"reference\":\"Patient/" + patId + "\"}}"));
@@ -1608,6 +1862,11 @@ class HealthCoreDomainSafetyTest {
                             && "HIPAA_OBSERVATION_DEACTIVATE".equals(r.action())));
         } finally {
             SecurityContextHolder.clearContext();
+            if (previousFacility.isPresent()) {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(previousFacility.get());
+            } else {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            }
         }
     }
 
@@ -1661,7 +1920,9 @@ class HealthCoreDomainSafetyTest {
         UUID pracId = UUID.randomUUID();
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken("dr.nshome", "n/a", List.of(new SimpleGrantedAuthority("ROLE_ATTENDING_PHYSICIAN"))));
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
         try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
             // HAPI FHIR StrictErrorHandler + Encounter validation rejects unknown property, missing Patient/<uuid>, and inverted period
             assertThrows(IllegalArgumentException.class, () -> controller.createEncounter(facId, null,
                     "{\"resourceType\":\"Encounter\",\"unexpectedAttr\":123,\"status\":\"arrived\",\"class\":{\"code\":\"EMER\"},\"subject\":{\"reference\":\"Patient/" + patId + "\"}}"));
@@ -1755,7 +2016,72 @@ class HealthCoreDomainSafetyTest {
                     "Encounter".equals(r.resourceType())
                             && "HIPAA_ENCOUNTER_DEACTIVATE".equals(r.action())));
         } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
             SecurityContextHolder.clearContext();
+        }
+    }
+
+    @Test
+    void encounterCreateRejectsAbsentAndConflictingFacilityBeforeValidation() {
+        var service = org.mockito.Mockito.mock(EncounterService.class);
+        var controller = new EncounterController(service);
+        UUID facility = UUID.randomUUID();
+        UUID foreign = UUID.randomUUID();
+        var previousFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> controller.createEncounter(facility, null, "{}"));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facility);
+            assertThrows(AccessDeniedException.class, () -> controller.createEncounter(foreign, null, "{}"));
+            assertThrows(AccessDeniedException.class, () -> controller.createEncounter(facility, foreign, "{}"));
+            org.mockito.Mockito.verifyNoInteractions(service);
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void cdsHooksControllerRejectsMissingAndForeignFacilityBeforeEvaluation() {
+        var service = org.mockito.Mockito.mock(CdsHooksService.class);
+        var controller = new CdsHooksV2Controller(service);
+        UUID facility = UUID.randomUUID();
+        UUID foreign = UUID.randomUUID();
+        var request = new CdsHookRequest("patient-view", UUID.randomUUID().toString(),
+                null, null, Map.of("patientId", UUID.randomUUID().toString()), Map.of());
+        var previous = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokeService(CdsHooksService.SERVICE_PATIENT_CARE_GAPS, facility, request));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokePatientCareGaps(facility, request));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokeObservationAlerts(facility, request));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokeEncounterTriage(facility, request));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facility);
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokeService(CdsHooksService.SERVICE_PATIENT_CARE_GAPS, foreign, request));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokePatientCareGaps(foreign, request));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokeObservationAlerts(foreign, request));
+            assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                    () -> controller.invokeEncounterTriage(foreign, request));
+            org.mockito.Mockito.verifyNoInteractions(service);
+            var response = new CdsHookResponse(List.of(), List.of());
+            org.mockito.Mockito.when(service.invokeService(CdsHooksService.SERVICE_PATIENT_CARE_GAPS, request, facility))
+                    .thenReturn(response);
+            assertSame(response, controller.invokeService(CdsHooksService.SERVICE_PATIENT_CARE_GAPS, null, request).getBody());
+            assertSame(response, controller.invokePatientCareGaps(facility, request).getBody());
+            org.mockito.Mockito.verify(service, org.mockito.Mockito.times(2))
+                    .invokeService(CdsHooksService.SERVICE_PATIENT_CARE_GAPS, request, facility);
+            org.mockito.Mockito.verifyNoMoreInteractions(service);
+        } finally {
+            previous.ifPresentOrElse(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
         }
     }
 
@@ -1819,91 +2145,98 @@ class HealthCoreDomainSafetyTest {
                         && "encounter-start".equals(s.hook())));
 
         UUID facId = UUID.randomUUID();
-        // 2. PatientController POST interaction automatically triggers patient-view preventive CDSS card
-        ResponseEntity<String> patResp = patientController.createPatient(facId, null, """
-                {
-                  "resourceType": "Patient",
-                  "identifier": [{"system": "urn:opes:mrn", "value": "DLA-CDS-01"}],
-                  "name": [{"family": "Muna", "given": ["Paul"]}],
-                  "gender": "male",
-                  "birthDate": "1972-04-12"
-                }
-                """);
-        assertEquals(201, patResp.getStatusCode().value());
-        assertEquals("1", patResp.getHeaders().getFirst("X-CDS-Hooks-Alert-Count"));
-        assertEquals("info", patResp.getHeaders().getFirst("X-CDS-Hooks-Max-Indicator"));
-        UUID patId = patients.keySet().iterator().next();
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
+        try {
+            // 2. PatientController POST interaction automatically triggers patient-view preventive CDSS card
+            ResponseEntity<String> patResp = patientController.createPatient(facId, null, """
+                    {
+                      "resourceType": "Patient",
+                      "identifier": [{"system": "urn:opes:mrn", "value": "DLA-CDS-01"}],
+                      "name": [{"family": "Muna", "given": ["Paul"]}],
+                      "gender": "male",
+                      "birthDate": "1972-04-12"
+                    }
+                    """);
+            assertEquals(201, patResp.getStatusCode().value());
+            assertEquals("1", patResp.getHeaders().getFirst("X-CDS-Hooks-Alert-Count"));
+            assertEquals("info", patResp.getHeaders().getFirst("X-CDS-Hooks-Max-Indicator"));
+            UUID patId = patients.keySet().iterator().next();
 
-        // 3. ObservationController POST critical hypertensive crisis BP panel triggers critical Card + Flag systemAction
-        ResponseEntity<String> bpResp = observationController.createObservation(facId, null, """
-                {
-                  "resourceType": "Observation",
-                  "status": "final",
-                  "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "vital-signs"}]}],
-                  "code": {"coding": [{"system": "http://loinc.org", "code": "85354-9", "display": "Blood pressure panel"}]},
-                  "subject": {"reference": "Patient/%s"},
-                  "component": [
-                    {"code": {"coding": [{"system": "http://loinc.org", "code": "8480-6", "display": "Systolic BP"}]}, "valueQuantity": {"value": 192, "unit": "mmHg"}},
-                    {"code": {"coding": [{"system": "http://loinc.org", "code": "8462-4", "display": "Diastolic BP"}]}, "valueQuantity": {"value": 124, "unit": "mmHg"}}
-                  ]
-                }
-                """.formatted(patId));
-        assertEquals(201, bpResp.getStatusCode().value());
-        assertEquals("critical", bpResp.getHeaders().getFirst("X-CDS-Hooks-Max-Indicator"));
+            // 3. ObservationController POST critical hypertensive crisis BP panel triggers critical Card + Flag systemAction
+            ResponseEntity<String> bpResp = observationController.createObservation(facId, null, """
+                    {
+                      "resourceType": "Observation",
+                      "status": "final",
+                      "category": [{"coding": [{"system": "http://terminology.hl7.org/CodeSystem/observation-category", "code": "vital-signs"}]}],
+                      "code": {"coding": [{"system": "http://loinc.org", "code": "85354-9", "display": "Blood pressure panel"}]},
+                      "subject": {"reference": "Patient/%s"},
+                      "component": [
+                        {"code": {"coding": [{"system": "http://loinc.org", "code": "8480-6", "display": "Systolic BP"}]}, "valueQuantity": {"value": 192, "unit": "mmHg"}},
+                        {"code": {"coding": [{"system": "http://loinc.org", "code": "8462-4", "display": "Diastolic BP"}]}, "valueQuantity": {"value": 124, "unit": "mmHg"}}
+                      ]
+                    }
+                    """.formatted(patId));
+            assertEquals(201, bpResp.getStatusCode().value());
+            assertEquals("critical", bpResp.getHeaders().getFirst("X-CDS-Hooks-Max-Indicator"));
 
-        // 4. Direct CDS Hooks 2.0 invocation with critical potassium LOINC 2823-3 in prefetch
-        CdsHookRequest obsHookReq = new CdsHookRequest(
-                "patient-view",
-                UUID.randomUUID().toString(),
-                "https://ehr.opeshealthsystems.com/fhir",
-                null,
-                Map.of("patientId", patId.toString()),
-                Map.of("observations", Map.of(
-                        "resourceType", "Observation",
-                        "status", "final",
-                        "code", Map.of("coding", List.of(Map.of("system", "http://loinc.org", "code", "2823-3"))),
-                        "subject", Map.of("reference", "Patient/" + patId),
-                        "valueQuantity", Map.of("value", 6.5, "unit", "mmol/L")
-                ))
-        );
-        CdsHookResponse obsHookResp = Objects.requireNonNull(cdsController.invokeObservationAlerts(facId, obsHookReq).getBody());
-        assertTrue(obsHookResp.cards().stream().anyMatch(c ->
-                "critical".equals(c.indicator())
-                        && c.summary().contains("PANIC LAB")
-                        && !c.suggestions().isEmpty()
-                        && !c.overrideReasons().isEmpty()));
+            // 4. Direct CDS Hooks 2.0 invocation with critical potassium LOINC 2823-3 in prefetch
+            CdsHookRequest obsHookReq = new CdsHookRequest(
+                    "patient-view",
+                    UUID.randomUUID().toString(),
+                    "https://ehr.opeshealthsystems.com/fhir",
+                    null,
+                    Map.of("patientId", patId.toString()),
+                    Map.of("observations", Map.of(
+                            "resourceType", "Observation",
+                            "status", "final",
+                            "code", Map.of("coding", List.of(Map.of("system", "http://loinc.org", "code", "2823-3"))),
+                            "subject", Map.of("reference", "Patient/" + patId),
+                            "valueQuantity", Map.of("value", 6.5, "unit", "mmol/L")
+                    ))
+            );
+            CdsHookResponse obsHookResp = Objects.requireNonNull(cdsController.invokeObservationAlerts(facId, obsHookReq).getBody());
+            assertTrue(obsHookResp.cards().stream().anyMatch(c ->
+                    "critical".equals(c.indicator())
+                            && c.summary().contains("PANIC LAB")
+                            && !c.suggestions().isEmpty()
+                            && !c.overrideReasons().isEmpty()));
 
-        // Direct patient-view invocation merges stored critical BP systemActions (Flag)
-        CdsHookResponse patViewResp = Objects.requireNonNull(cdsController.invokePatientCareGaps(
-                facId,
-                new CdsHookRequest("patient-view", UUID.randomUUID().toString(), null, null, Map.of("patientId", patId.toString()), Map.of())
-        ).getBody());
-        assertTrue(patViewResp.cards().size() >= 2);
-        assertEquals("critical", patViewResp.highestIndicator());
-        assertTrue(patViewResp.systemActions().stream().anyMatch(sa ->
-                "create".equals(sa.type()) && "Flag".equals(sa.resource().get("resourceType"))));
+            // Direct patient-view invocation merges stored critical BP systemActions (Flag)
+            CdsHookResponse patViewResp = Objects.requireNonNull(cdsController.invokePatientCareGaps(
+                    facId,
+                    new CdsHookRequest("patient-view", UUID.randomUUID().toString(), null, null, Map.of("patientId", patId.toString()), Map.of())
+            ).getBody());
+            assertTrue(patViewResp.cards().size() >= 2);
+            assertEquals("critical", patViewResp.highestIndicator());
+            assertTrue(patViewResp.systemActions().stream().anyMatch(sa ->
+                    "create".equals(sa.type()) && "Flag".equals(sa.resource().get("resourceType"))));
 
-        // 5. CDS Hooks 2.0 Feedback recording & validation
-        String cardUuid = obsHookResp.cards().get(0).uuid();
-        CdsFeedbackReceipt receipt = Objects.requireNonNull(cdsController.submitFeedback(
-                CdsHooksService.SERVICE_OBSERVATION_ALERTS,
-                new CdsFeedbackRequest(List.of(new CdsFeedbackItem(
-                        cardUuid,
-                        "overridden",
-                        List.of(),
-                        new CdsFeedbackOverrideReason(
-                                new CdsCoding("clinical-judgment", "https://www.opeshealthsystems.com/fhir/CodeSystem/cds-override", "Hemolyzed sample repeat ordered"),
-                                "Repeating stat serum potassium"
-                        ),
-                        Instant.now()
-                )))
-        ).getBody());
-        assertEquals(1, receipt.recordedCount());
-        assertEquals(1, cdsHooksService.getRecordedFeedback().size());
-        assertThrows(IllegalArgumentException.class, () -> cdsController.submitFeedback(
-                CdsHooksService.SERVICE_OBSERVATION_ALERTS,
-                new CdsFeedbackRequest(List.of(new CdsFeedbackItem(cardUuid, "invalid-status", List.of(), null, null)))));
-        assertTrue(executions.size() >= 4);
+            // 5. CDS Hooks 2.0 Feedback recording & validation
+            String cardUuid = obsHookResp.cards().get(0).uuid();
+            CdsFeedbackReceipt receipt = Objects.requireNonNull(cdsController.submitFeedback(
+                    CdsHooksService.SERVICE_OBSERVATION_ALERTS,
+                    new CdsFeedbackRequest(List.of(new CdsFeedbackItem(
+                            cardUuid,
+                            "overridden",
+                            List.of(),
+                            new CdsFeedbackOverrideReason(
+                                    new CdsCoding("clinical-judgment", "https://www.opeshealthsystems.com/fhir/CodeSystem/cds-override", "Hemolyzed sample repeat ordered"),
+                                    "Repeating stat serum potassium"
+                            ),
+                            Instant.now()
+                    )))
+            ).getBody());
+            assertEquals(1, receipt.recordedCount());
+            assertEquals(1, cdsHooksService.getRecordedFeedback().size());
+            assertThrows(IllegalArgumentException.class, () -> cdsController.submitFeedback(
+                    CdsHooksService.SERVICE_OBSERVATION_ALERTS,
+                    new CdsFeedbackRequest(List.of(new CdsFeedbackItem(cardUuid, "invalid-status", List.of(), null, null)))));
+            assertTrue(executions.size() >= 4);
+        } finally {
+            priorFacility.ifPresentOrElse(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
     }
 
     @Test
@@ -1976,6 +2309,7 @@ class HealthCoreDomainSafetyTest {
                 });
 
         // In-memory PlatformTransactionManager supporting commit & snapshot rollback
+        int[] transactionStarts = {0};
         PlatformTransactionManager txManager = new AbstractPlatformTransactionManager() {
             private final Deque<Map<String, Set<UUID>>> checkpoints = new ArrayDeque<>();
 
@@ -1986,6 +2320,7 @@ class HealthCoreDomainSafetyTest {
 
             @Override
             protected void doBegin(Object transaction, TransactionDefinition definition) {
+                transactionStarts[0]++;
                 checkpoints.push(Map.of(
                         "pat", new LinkedHashSet<>(patients.keySet()),
                         "prac", new LinkedHashSet<>(practitioners.keySet()),
@@ -2031,7 +2366,19 @@ class HealthCoreDomainSafetyTest {
         UUID facId = UUID.randomUUID();
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken("dr.nshome", "n/a", List.of(new SimpleGrantedAuthority("ROLE_ATTENDING_PHYSICIAN"))));
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
         try {
+            // Reject untrusted scope before parsing or starting any transaction at both boundaries.
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> rawController.processBundle(facId, null, "{}"));
+            assertThrows(AccessDeniedException.class, () -> bundleService.processBundleWithSummary(facId, "{}"));
+            UUID foreignFacility = UUID.randomUUID();
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignFacility);
+            assertThrows(AccessDeniedException.class, () -> rawController.processBundle(facId, null, "{}"));
+            assertThrows(AccessDeniedException.class, () -> bundleService.processBundleWithSummary(facId, "{}"));
+            assertEquals(0, transactionStarts[0]);
+            assertTrue(patients.isEmpty() && practitioners.isEmpty() && encounters.isEmpty() && observations.isEmpty());
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
             // 1. Atomic FHIR Transaction with cross-resource urn:uuid:* placeholders (Observation placed before Patient/Encounter to prove dependency ordering)
             String urnPat = "urn:uuid:" + UUID.randomUUID();
             String urnPrac = "urn:uuid:" + UUID.randomUUID();
@@ -2189,6 +2536,8 @@ class HealthCoreDomainSafetyTest {
                             && "HIPAA_BUNDLE_PROCESS".equals(r.action())
                             && "FAILURE".equals(r.outcome())));
         } finally {
+            priorFacility.ifPresentOrElse(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
             SecurityContextHolder.clearContext();
         }
     }
@@ -2295,6 +2644,8 @@ class HealthCoreDomainSafetyTest {
                         yield e;
                     }
                     case "findById" -> Optional.ofNullable(patients.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(patients.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
                     case "findByFacilityIdAndMrn" -> patients.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && Objects.equals(e.getMrn(), a[1]))
                             .findFirst();
@@ -2311,7 +2662,9 @@ class HealthCoreDomainSafetyTest {
                         practitioners.put(e.getId(), e);
                         yield e;
                     }
-                    case "findById" -> Optional.ofNullable(practitioners.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(practitioners.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
+                    case "findById" -> throw new AssertionError("GraphQL must not perform an unscoped practitioner lookup");
                     case "findByFacilityIdAndIdentifierSystemAndIdentifierValue" -> Optional.empty();
                     default -> new ArrayList<>(practitioners.values());
                 });
@@ -2388,6 +2741,7 @@ class HealthCoreDomainSafetyTest {
             ExecutionGraphQlServiceTester tester = ExecutionGraphQlServiceTester.create(graphQlService);
 
             UUID facId = UUID.randomUUID();
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
 
             // 1. GraphQL Mutations: create Practitioner, Patient, Encounter, Observation
             String pracId = tester.document("""
@@ -2519,6 +2873,45 @@ class HealthCoreDomainSafetyTest {
                     .path("patient.encounters[0].observations[0].id").entity(String.class).isEqualTo(obsId)
                     .path("patient.encounters[0].observations[0].component[0].valueQuantity.value").entity(Double.class).isEqualTo(186.0);
 
+            // A nested reference must not disclose a practitioner outside the active facility.
+            var encounterReference = com.opeshealth.healthcore.quickstart.graphql.FhirGraphQlTypes
+                    .fromEncounterEntity(encounters.get(UUID.fromString(encId)));
+            var observationReference = com.opeshealth.healthcore.quickstart.graphql.FhirGraphQlTypes
+                    .fromFhirObservation(ObservationService.toFhirObservation(observations.get(UUID.fromString(obsId))));
+            assertEquals(patId, rawController.encounterPatient(encounterReference).id());
+            assertEquals(patId, rawController.observationPatient(observationReference).id());
+            assertNotNull(rawController.encounterAttendingPractitioner(encounterReference));
+            try {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+                assertNull(rawController.encounterAttendingPractitioner(encounterReference));
+                assertNull(rawController.encounterPatient(encounterReference));
+                assertNull(rawController.observationPatient(observationReference));
+                tester.document("query($id: ID!) { patient(id: $id) { id } }")
+                        .variable("id", patId)
+                        .execute()
+                        .errors()
+                        .expect(err -> "NOT_FOUND".equals(err.getErrorType().toString())
+                                && "RESOURCE_NOT_FOUND".equals(err.getExtensions().get("errorCode")));
+                tester.document("query($id: ID!) { practitioner(id: $id) { id } }")
+                        .variable("id", pracId)
+                        .execute()
+                        .errors()
+                        .expect(err -> "NOT_FOUND".equals(err.getErrorType().toString())
+                                && "RESOURCE_NOT_FOUND".equals(err.getExtensions().get("errorCode")));
+                com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+                assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                        () -> rawController.encounterAttendingPractitioner(encounterReference));
+                assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                        () -> rawController.patient(UUID.fromString(patId)));
+                assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                        () -> rawController.encounterPatient(encounterReference));
+                assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                        () -> rawController.observationPatient(observationReference));
+            } finally {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
+            }
+            assertNotNull(rawController.encounterAttendingPractitioner(encounterReference));
+
             // 3. Paged search query & ExceptionResolver error translation (NOT_FOUND & BAD_REQUEST)
             tester.document("""
                     query($facId: ID!) {
@@ -2603,6 +2996,7 @@ class HealthCoreDomainSafetyTest {
                             && "HIPAA_GRAPHQL_PATIENT".equals(r.action())
                             && patId.equals(String.valueOf(r.patientId()))));
         } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
             SecurityContextHolder.clearContext();
         }
     }
@@ -2833,87 +3227,320 @@ class HealthCoreDomainSafetyTest {
                 () -> BloodBankStarter.BloodBankHemovigilanceService.validateIsbt128Barcode("12"));
 
         // 2. SurgeryOtStarter: Modified Aldrete PACU discharge scoring gate (>= 9/10 required)
-        List< com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.AnesthesiaPacuLogEntity > pacuStore = new ArrayList<>();
+        UUID surgeryFacility = UUID.randomUUID();
+        UUID foreignSurgeryFacility = UUID.randomUUID();
+        var schedule = new com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.SurgicalScheduleEntity();
+        schedule.setFacilityId(surgeryFacility);
+        schedule.setPatientId(UUID.randomUUID());
+        List<com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.AnesthesiaPacuLogEntity> pacuStore = new ArrayList<>();
+        List<UUID> queriedSurgeryFacilities = new ArrayList<>();
         HospitalOpsService.AnesthesiaPacuRepository pacuRepo = (HospitalOpsService.AnesthesiaPacuRepository) Proxy.newProxyInstance(
                 HospitalOpsService.AnesthesiaPacuRepository.class.getClassLoader(),
                 new Class<?>[]{HospitalOpsService.AnesthesiaPacuRepository.class},
-                (p, m, a) -> "save".equals(m.getName()) ? a[0] : pacuStore);
+                (p, m, a) -> {
+                    if (!"save".equals(m.getName())) {
+                        throw new AssertionError("Unexpected PACU repository call: " + m.getName());
+                    }
+                    var log = (com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.AnesthesiaPacuLogEntity) a[0];
+                    pacuStore.add(log);
+                    return log;
+                });
         HospitalOpsService.SurgicalScheduleRepository surgRepo = (HospitalOpsService.SurgicalScheduleRepository) Proxy.newProxyInstance(
                 HospitalOpsService.SurgicalScheduleRepository.class.getClassLoader(),
                 new Class<?>[]{HospitalOpsService.SurgicalScheduleRepository.class},
-                (p, m, a) -> "save".equals(m.getName()) ? a[0] : Optional.empty());
+                (p, m, a) -> {
+                    if (!"findByIdAndFacilityId".equals(m.getName())) {
+                        throw new AssertionError("Unexpected surgery repository call: " + m.getName());
+                    }
+                    queriedSurgeryFacilities.add((UUID) a[1]);
+                    return schedule.getId().equals(a[0]) && surgeryFacility.equals(a[1])
+                            ? Optional.of(schedule) : Optional.empty();
+                });
         HospitalOpsService dummyOps = new HospitalOpsService(null, null, null, surgRepo, pacuRepo, null, null, null, null, null, null, null);
         SurgeryOtStarter.SurgicalPerioperativeService surgService =
                 new SurgeryOtStarter.SurgicalPerioperativeService(dummyOps, surgRepo, pacuRepo);
-        SurgeryOtStarter.PacuDischargeDecision aldreteCleared = surgService.evaluateAndRecordPacuAldreteScore(
-                new SurgeryOtStarter.PacuAldreteAssessmentRequest(UUID.randomUUID(), 2, 2, 2, 2, 2, 150, "ASA_II"));
-        assertEquals(10, aldreteCleared.totalAldreteScore());
-        assertTrue(aldreteCleared.eligibleForWardDischarge());
+        var pacuRequest = new SurgeryOtStarter.PacuAldreteAssessmentRequest(
+                schedule.getId(), 2, 2, 2, 2, 2, 150, "ASA_II");
+        var previousSurgeryScope = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> surgService.evaluateAndRecordPacuAldreteScore(pacuRequest));
+            assertTrue(queriedSurgeryFacilities.isEmpty());
+            assertTrue(pacuStore.isEmpty());
 
-        // 3. TelemedicineStarter: 3G audio fallback & 2G store-and-forward bandwidth adaptation
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignSurgeryFacility);
+            assertThrows(NoSuchElementException.class, () -> surgService.evaluateAndRecordPacuAldreteScore(pacuRequest));
+            assertTrue(pacuStore.isEmpty());
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(surgeryFacility);
+            SurgeryOtStarter.PacuDischargeDecision aldreteCleared = surgService.evaluateAndRecordPacuAldreteScore(pacuRequest);
+            assertEquals(10, aldreteCleared.totalAldreteScore());
+            assertTrue(aldreteCleared.eligibleForWardDischarge());
+            assertEquals(List.of(foreignSurgeryFacility, surgeryFacility), queriedSurgeryFacilities);
+            assertEquals(1, pacuStore.size());
+            assertEquals(surgeryFacility, pacuStore.getFirst().getFacilityId());
+            assertEquals(schedule.getId(), pacuStore.getFirst().getSurgeryId());
+            assertEquals(aldreteCleared.logId(), pacuStore.getFirst().getId());
+        } finally {
+            previousSurgeryScope.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
+
+        // 3. TelemedicineStarter: scoped provisioning and 3G/2G bandwidth adaptation
+        UUID teleFacility = UUID.randomUUID();
+        UUID foreignTeleFacility = UUID.randomUUID();
+        UUID telePatient = UUID.randomUUID();
         Map<UUID, com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.TelemedicineSessionEntity> teleStore = new LinkedHashMap<>();
+        List<UUID> teleLookupFacilities = new ArrayList<>();
+        List<UUID> teleSaveFacilities = new ArrayList<>();
         HospitalOpsService.TelemedicineRepository teleRepo = (HospitalOpsService.TelemedicineRepository) Proxy.newProxyInstance(
                 HospitalOpsService.TelemedicineRepository.class.getClassLoader(),
                 new Class<?>[]{HospitalOpsService.TelemedicineRepository.class},
                 (p, m, a) -> switch (m.getName()) {
                     case "save" -> {
                         var s = (com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.TelemedicineSessionEntity) a[0];
+                        teleSaveFacilities.add(s.getFacilityId());
                         teleStore.put(s.getId(), s);
                         yield s;
                     }
-                    case "findById" -> Optional.ofNullable(teleStore.get((UUID) a[0]));
-                    default -> new ArrayList<>(teleStore.values());
+                    case "findByIdAndFacilityId" -> {
+                        teleLookupFacilities.add((UUID) a[1]);
+                        yield Optional.ofNullable(teleStore.get((UUID) a[0]))
+                                .filter(s -> s.getFacilityId().equals(a[1]));
+                    }
+                    default -> throw new AssertionError("Unexpected telemedicine repository call: " + m.getName());
                 });
         TelemedicineStarter.TelemedicineVirtualCareService teleService =
                 new TelemedicineStarter.TelemedicineVirtualCareService(teleRepo);
-        var provisionedSession = teleService.provisionVirtualSession(
-                new TelemedicineStarter.TelemedicineProvisionRequest(UUID.randomUUID(), UUID.randomUUID(), "dr.nshome", 1200));
-        var fallbackDecision = teleService.evaluateAndAdaptBandwidth(
-                provisionedSession.getId(), new TelemedicineStarter.NetworkTelemetryUpdate(120, 1.5, 220));
-        assertTrue(fallbackDecision.lowBandwidth3gFallbackActive());
-        assertEquals("ACTIVE_3G_AUDIO_FALLBACK", fallbackDecision.adaptedTransportMode());
+        var teleRequest = new TelemedicineStarter.TelemedicineProvisionRequest(
+                teleFacility, telePatient, "synthetic-clinician", 1200);
+        var teleTelemetry = new TelemedicineStarter.NetworkTelemetryUpdate(120, 1.5, 220);
+        var previousTeleScope = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> teleService.provisionVirtualSession(teleRequest));
+            assertThrows(AccessDeniedException.class, () -> teleService.evaluateAndAdaptBandwidth(UUID.randomUUID(), teleTelemetry));
+            assertTrue(teleLookupFacilities.isEmpty());
+            assertTrue(teleSaveFacilities.isEmpty());
 
-        // 4. BiomedicalColdChainStarter: WHO VVM freeze/heat excursion analysis
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignTeleFacility);
+            assertThrows(AccessDeniedException.class, () -> teleService.provisionVirtualSession(teleRequest));
+            assertTrue(teleStore.isEmpty());
+            assertTrue(teleSaveFacilities.isEmpty());
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(teleFacility);
+            var provisionedSession = teleService.provisionVirtualSession(teleRequest);
+            assertEquals(teleFacility, provisionedSession.getFacilityId());
+            assertEquals(telePatient, provisionedSession.getPatientId());
+            assertEquals("ACTIVE_WEBRTC_VIDEO", provisionedSession.getStatus());
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignTeleFacility);
+            assertThrows(NoSuchElementException.class,
+                    () -> teleService.evaluateAndAdaptBandwidth(provisionedSession.getId(), teleTelemetry));
+            assertEquals("ACTIVE_WEBRTC_VIDEO", provisionedSession.getStatus());
+            assertEquals(List.of(teleFacility), teleSaveFacilities);
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(teleFacility);
+            var fallbackDecision = teleService.evaluateAndAdaptBandwidth(provisionedSession.getId(), teleTelemetry);
+            assertTrue(fallbackDecision.lowBandwidth3gFallbackActive());
+            assertEquals("ACTIVE_3G_AUDIO_FALLBACK", fallbackDecision.adaptedTransportMode());
+            var asyncDecision = teleService.evaluateAndAdaptBandwidth(provisionedSession.getId(),
+                    new TelemedicineStarter.NetworkTelemetryUpdate(32, 12.0, 1500));
+            assertEquals("ASYNC_STORE_AND_FORWARD_2G", asyncDecision.adaptedTransportMode());
+            assertEquals("ASYNC_STORE_AND_FORWARD_2G", teleStore.get(provisionedSession.getId()).getStatus());
+            assertEquals(1, teleStore.size());
+            assertEquals(List.of(foreignTeleFacility, teleFacility, teleFacility), teleLookupFacilities);
+            assertEquals(List.of(teleFacility, teleFacility, teleFacility), teleSaveFacilities);
+        } finally {
+            previousTeleScope.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
+
+        // 4. BiomedicalColdChainStarter: scoped telemetry, quarantine review and no inferred VVM
+        UUID coldChainFacility = UUID.randomUUID();
+        UUID otherColdChainFacility = UUID.randomUUID();
         ColdChainTelemetryEntity freezeReading = new ColdChainTelemetryEntity();
-        freezeReading.setSensorId("SENS-EPI-01");
-        freezeReading.setTemperatureCelsius(new BigDecimal("-0.5"));
+        freezeReading.setFacilityId(coldChainFacility);
+        freezeReading.setEquipmentTag("SENS-EPI-01");
+        freezeReading.setTempCelsius(new BigDecimal("-0.5"));
+        ColdChainTelemetryEntity otherReading = new ColdChainTelemetryEntity();
+        otherReading.setFacilityId(otherColdChainFacility);
+        otherReading.setEquipmentTag("SENS-EPI-01");
+        otherReading.setTempCelsius(new BigDecimal("5.0"));
+        List<ColdChainTelemetryEntity> coldChainReadings = List.of(freezeReading, otherReading);
+        List<UUID> queriedFacilities = new ArrayList<>();
         ColdChainRepository ccRepo = (ColdChainRepository) Proxy.newProxyInstance(
                 ColdChainRepository.class.getClassLoader(),
                 new Class<?>[]{ColdChainRepository.class},
-                (p, m, a) -> List.of(freezeReading));
+                (p, m, a) -> {
+                    if (!"findByFacilityIdAndEquipmentTag".equals(m.getName())) {
+                        throw new AssertionError("Unexpected cold-chain repository call: " + m.getName());
+                    }
+                    queriedFacilities.add((UUID) a[0]);
+                    return coldChainReadings.stream()
+                            .filter(r -> r.getFacilityId().equals(a[0]) && r.getEquipmentTag().equals(a[1]))
+                            .toList();
+                });
         HospitalOpsService.BiomedMaintenanceRepository bmRepo = (HospitalOpsService.BiomedMaintenanceRepository) Proxy.newProxyInstance(
                 HospitalOpsService.BiomedMaintenanceRepository.class.getClassLoader(),
                 new Class<?>[]{HospitalOpsService.BiomedMaintenanceRepository.class},
                 (p, m, a) -> List.of());
         BiomedicalColdChainStarter.BiomedicalColdChainGovernanceService biomedService =
                 new BiomedicalColdChainStarter.BiomedicalColdChainGovernanceService(dummyOps, ccRepo, bmRepo);
-        var stability = biomedService.analyzeSensorThermalStability("SENS-EPI-01");
-        assertTrue(stability.vaccineLotQuarantineRequired());
-        assertEquals("FREEZE_COMPROMISED", stability.vvmStageEstimate());
+        var previousColdChainScope = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class,
+                    () -> biomedService.analyzeSensorThermalStability("SENS-EPI-01"));
+            assertTrue(queriedFacilities.isEmpty(), "Missing scope must fail before querying telemetry");
 
-        // 5. CrvsMortuaryStarter: WHO MCCD rejects R99 garbage code as sole underlying cause
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(coldChainFacility);
+            var stability = biomedService.analyzeSensorThermalStability("SENS-EPI-01");
+            assertEquals(1, stability.totalReadingsAnalyzed());
+            assertEquals(0, new BigDecimal("-0.5").compareTo(stability.minTempCelsius()));
+            assertEquals(1, stability.freezeExcursionReadingsBelow05C());
+            assertTrue(stability.vaccineLotQuarantineRequired());
+            assertEquals("VVM_NOT_ASSESSED", stability.vvmStageEstimate());
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(otherColdChainFacility);
+            var otherStability = biomedService.analyzeSensorThermalStability("SENS-EPI-01");
+            assertEquals(1, otherStability.totalReadingsAnalyzed());
+            assertEquals(0, new BigDecimal("5.0").compareTo(otherStability.minTempCelsius()));
+            assertEquals(0, otherStability.freezeExcursionReadingsBelow05C());
+            assertFalse(otherStability.vaccineLotQuarantineRequired());
+            assertEquals("VVM_NOT_ASSESSED", otherStability.vvmStageEstimate());
+            var missing = biomedService.analyzeSensorThermalStability("SENS-MISSING");
+            assertEquals(0, missing.totalReadingsAnalyzed());
+            assertTrue(missing.vaccineLotQuarantineRequired(), "Missing telemetry requires qualified review");
+            assertEquals("VVM_NOT_ASSESSED", missing.vvmStageEstimate());
+            assertEquals(List.of(coldChainFacility, otherColdChainFacility, otherColdChainFacility), queriedFacilities);
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousColdChainScope.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
+
+        // 5. CrvsMortuaryStarter: facility-scoped draft screening; registration remains unavailable.
         HospitalOpsService.CrvsRepository crvsRepo = (HospitalOpsService.CrvsRepository) Proxy.newProxyInstance(
                 HospitalOpsService.CrvsRepository.class.getClassLoader(),
                 new Class<?>[]{HospitalOpsService.CrvsRepository.class},
-                (p, m, a) -> "save".equals(m.getName()) ? a[0] : Optional.empty());
+                (p, m, a) -> { throw new AssertionError("CRVS draft screening must not access persistence: " + m.getName()); });
         CrvsMortuaryStarter.CrvsAndMortuaryChainOfCustodyService crvsService =
                 new CrvsMortuaryStarter.CrvsAndMortuaryChainOfCustodyService(dummyOps, crvsRepo);
-        assertThrows(IllegalArgumentException.class, () -> crvsService.validateAndRegisterWhoMccdDeath(
-                new CrvsMortuaryStarter.WhoMccdDeathRegistrationRequest(
-                        UUID.randomUUID(), UUID.randomUUID(), "R99", null, null, "dr.nshome", "BAY-1")));
+        UUID crvsFacility = UUID.randomUUID();
+        UUID crvsPatient = UUID.randomUUID();
+        var illDefinedDraft = new CrvsMortuaryStarter.WhoMccdDeathRegistrationRequest(
+                crvsFacility, crvsPatient, "R99", null, null, "synthetic-practitioner", "BAY-1");
+        var screenedDraft = new CrvsMortuaryStarter.WhoMccdDeathRegistrationRequest(
+                crvsFacility, crvsPatient, " a41.9 ", "j18.9", null, "synthetic-practitioner", "BAY-1");
+        var previousCrvsScope = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> crvsService.screenDeathDraft(screenedDraft));
+            assertThrows(AccessDeniedException.class, () -> crvsService.validateAndRegisterWhoMccdDeath(illDefinedDraft));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+            assertThrows(AccessDeniedException.class, () -> crvsService.screenDeathDraft(screenedDraft));
+            assertThrows(AccessDeniedException.class, () -> crvsService.validateAndRegisterWhoMccdDeath(screenedDraft));
 
-        // 6. DeidentificationResearchStarter: HIPAA Safe Harbor & k-anonymity equivalence class suppression
-        DeidentificationResearchStarter.HipaaSafeHarborDeidentificationService deidService =
-                new DeidentificationResearchStarter.HipaaSafeHarborDeidentificationService(dummyOps);
-        var cohortRes = deidService.exportSafeHarborCohort(new DeidentificationResearchStarter.SafeHarborCohortExportRequest(
-                "PROTO-2026", "SALT-99", 2, List.of(
-                        new DeidentificationResearchStarter.ClinicalResearchSourceRow(UUID.randomUUID(), 1980, "female", "23701", "B50.9", "Call +237 699112233"),
-                        new DeidentificationResearchStarter.ClinicalResearchSourceRow(UUID.randomUUID(), 1980, "female", "23799", "B50.9", "Normal follow up"),
-                        new DeidentificationResearchStarter.ClinicalResearchSourceRow(UUID.randomUUID(), 1930, "male", "10100", "I10", "Unique outlier")
-                )));
-        assertEquals(2, cohortRes.exportedRecordCount());
-        assertEquals(1, cohortRes.suppressedForKAnonymityCount());
-        assertTrue(cohortRes.kAnonymitySatisfied());
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(crvsFacility);
+            assertThrows(IllegalArgumentException.class, () -> crvsService.validateAndRegisterWhoMccdDeath(illDefinedDraft));
+            var screened = crvsService.screenDeathDraft(screenedDraft);
+            assertEquals(crvsFacility, screened.facilityId());
+            assertEquals(crvsPatient, screened.patientId());
+            assertEquals("A41.9", screened.immediateCauseLine1aIcd10());
+            assertEquals("J18.9", screened.antecedentCauseLine1bIcd10());
+            assertNull(screened.underlyingCauseLine1cIcd10());
+            assertEquals("synthetic-practitioner", screened.certifyingPractitionerId());
+            assertEquals("BAY-1", screened.mortuaryBayTag());
+            assertThrows(AccessDeniedException.class, () -> crvsService.validateAndRegisterWhoMccdDeath(screenedDraft));
+            assertThrows(AccessDeniedException.class, () -> crvsService.verifyAndReleaseMortuaryCustody(
+                    new CrvsMortuaryStarter.MortuaryChainOfCustodyReleaseRequest(
+                            UUID.randomUUID(), "synthetic-physician", "synthetic-officer", "Synthetic relative", "SYNTHETIC-ID")));
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousCrvsScope.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
+
+        // 6. DeidentificationResearchStarter: approved synthetic cohort and equivalence class suppression
+        var researchFacility = UUID.randomUUID();
+        var foreignResearchFacility = UUID.randomUUID();
+        String study = "SYNTHETIC-PROTOCOL";
+        int currentResearchYear = LocalDate.now(java.time.ZoneId.of("Africa/Douala")).getYear();
+        var approvedRows = new ArrayList<DeidentificationResearchStarter.ClinicalResearchSourceRow>();
+        for (int i = 0; i < 5; i++) {
+            approvedRows.add(new DeidentificationResearchStarter.ClinicalResearchSourceRow(
+                    UUID.randomUUID(), currentResearchYear - 45, "female", "SYNTHETIC-POSTAL",
+                    "B50.9", "Synthetic private note"));
+        }
+        approvedRows.add(new DeidentificationResearchStarter.ClinicalResearchSourceRow(
+                UUID.randomUUID(), currentResearchYear - 96, "male", "SYNTHETIC-OTHER", "I10", "Synthetic outlier"));
+        byte[] testKeyBytes = new byte[32];
+        new java.security.SecureRandom().nextBytes(testKeyBytes);
+        var studyKey = new javax.crypto.spec.SecretKeySpec(testKeyBytes, "HmacSHA256");
+        var actor = new UsernamePasswordAuthenticationToken("synthetic-researcher", null,
+                List.of(new SimpleGrantedAuthority("PERM_research:export")));
+        var authorityCalls = new java.util.concurrent.atomic.AtomicInteger();
+        DeidentificationResearchStarter.ResearchCohortAuthority syntheticAuthority = (authenticated, facility, protocol) -> {
+            authorityCalls.incrementAndGet();
+            assertSame(actor, authenticated);
+            if (!researchFacility.equals(facility) || !study.equals(protocol)) {
+                throw new AccessDeniedException("Synthetic fixture scope mismatch");
+            }
+            return new DeidentificationResearchStarter.AuthorizedCohort(
+                    researchFacility, study, List.copyOf(approvedRows), studyKey);
+        };
+        var deidService = new DeidentificationResearchStarter.HipaaSafeHarborDeidentificationService(
+                dummyOps, syntheticAuthority);
+        var validRequest = new DeidentificationResearchStarter.SafeHarborCohortExportRequest(
+                study, null, 5, List.of());
+        var previousResearchScope = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        var previousResearchSecurity = SecurityContextHolder.getContext();
+        try {
+            SecurityContextHolder.setContext(SecurityContextHolder.createEmptyContext());
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> deidService.exportSafeHarborCohort(validRequest));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(researchFacility);
+            assertThrows(AccessDeniedException.class, () -> deidService.exportSafeHarborCohort(validRequest));
+            SecurityContextHolder.getContext().setAuthentication(actor);
+            var unavailable = new DeidentificationResearchStarter.HipaaSafeHarborDeidentificationService(dummyOps);
+            assertThrows(AccessDeniedException.class, () -> unavailable.exportSafeHarborCohort(validRequest));
+            assertThrows(AccessDeniedException.class, () -> deidService.exportSafeHarborCohort(
+                    new DeidentificationResearchStarter.SafeHarborCohortExportRequest(study, null, 2, List.of())));
+            assertThrows(AccessDeniedException.class, () -> deidService.exportSafeHarborCohort(
+                    new DeidentificationResearchStarter.SafeHarborCohortExportRequest(study, null, 5, approvedRows)));
+            assertThrows(AccessDeniedException.class, () -> deidService.exportSafeHarborCohort(
+                    new DeidentificationResearchStarter.SafeHarborCohortExportRequest(study, "synthetic-caller-salt", 5, List.of())));
+            assertEquals(0, authorityCalls.get());
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignResearchFacility);
+            assertThrows(AccessDeniedException.class, () -> deidService.exportSafeHarborCohort(validRequest));
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(researchFacility);
+            var cohortRes = deidService.exportSafeHarborCohort(validRequest);
+            assertEquals(study, cohortRes.studyProtocolId());
+            assertEquals(6, cohortRes.inputRecordCount());
+            assertEquals(5, cohortRes.exportedRecordCount());
+            assertEquals(1, cohortRes.suppressedForKAnonymityCount());
+            assertEquals(5, cohortRes.achievedMinEquivalenceClassSize());
+            assertTrue(cohortRes.kAnonymitySatisfied());
+            assertEquals(5, cohortRes.cohort().size());
+            assertEquals(5L, cohortRes.cohort().stream().map(
+                    DeidentificationResearchStarter.DeidentifiedResearchRecord::researchSubjectHash).distinct().count());
+            for (var row : cohortRes.cohort()) {
+                assertTrue(row.researchSubjectHash().matches("[0-9a-f]{64}"));
+                assertEquals("40-49", row.ageBracketOrYear());
+                assertEquals("female", row.gender());
+                assertEquals("SUPPRESSED", row.region3DigitPrefix());
+                assertEquals("", row.diagnosisIcd10());
+                assertEquals("", row.scrubbedClinicalSummary());
+            }
+            assertEquals(cohortRes.cohort(), deidService.exportSafeHarborCohort(validRequest).cohort());
+            assertEquals(3, authorityCalls.get());
+        } finally {
+            SecurityContextHolder.setContext(previousResearchSecurity);
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            previousResearchScope.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
 
         // 7. Hl7AstmDicomStarter & LisDiagnosticsStarter: ASTM E1394 checksum + Westgard Multi-Rule QC
         String checksum = Hl7AstmDicomStarter.ClinicalDeviceAndImagingGatewayService.computeAstmModulo256Checksum("1H|\\^&||| Mindray");
@@ -2946,7 +3573,23 @@ class HealthCoreDomainSafetyTest {
                 new FhirHieStarter.FhirHieExchangeGatewayService(dummyHie, subRepo);
         String capJson = fhirHieService.buildFhirR4CapabilityStatementJson();
         assertTrue(capJson.contains("\"resourceType\": \"CapabilityStatement\""));
-        assertTrue(capJson.contains("\"AuditEvent\""));
+        // Assert the published HIE contract, not resources that have no HIE endpoint.
+        var capability = ca.uhn.fhir.context.FhirContext.forR4().newJsonParser()
+                .parseResource(org.hl7.fhir.r4.model.CapabilityStatement.class, capJson);
+        assertEquals("4.0.1", capability.getFhirVersion().toCode());
+        assertEquals(1, capability.getRest().size());
+        var rest = capability.getRest().getFirst();
+        assertEquals("server", rest.getMode().toCode());
+        assertEquals(List.of("batch", "transaction"), rest.getInteraction().stream()
+                .map(interaction -> interaction.getCode().toCode()).sorted().toList());
+        assertEquals(List.of("DocumentReference", "Location", "Organization", "Patient", "Subscription"),
+                rest.getResource().stream().map(resource -> resource.getType()).sorted().toList());
+        var patientResource = rest.getResource().stream()
+                .filter(resource -> "Patient".equals(resource.getType())).findFirst().orElseThrow();
+        assertEquals(List.of("export", "ihe-pix", "summary"), patientResource.getOperation().stream()
+                .map(operation -> operation.getName()).sorted().toList());
+        assertFalse(rest.getResource().stream().anyMatch(resource -> "AuditEvent".equals(resource.getType())),
+                "Internal audit logging must not be advertised as an implemented HIE resource endpoint");
     }
 
     @Test
@@ -3236,11 +3879,68 @@ class HealthCoreDomainSafetyTest {
     @Test
     @SuppressWarnings("unchecked")
     void fhirBulkDataExportEndpointExportsPractitionerCohortWithAopAuditAndRateLimiting() throws Exception {
-        var patCtx = buildInMemoryPatientTestContext();
-        PatientService patientService = patCtx.patientService();
-        PractitionerService practitionerService = buildInMemoryPractitionerService();
-        EncounterService encounterService = buildInMemoryEncounterService();
-        ObservationService observationService = buildInMemoryObservationService();
+        // Real services backed by isolated, scope-aware in-memory repositories.
+        // Unexpected repository operations fail instead of silently returning all rows.
+        Map<UUID, PatientAggregateEntity> patients = new LinkedHashMap<>();
+        PatientRepository patRepo = (PatientRepository) Proxy.newProxyInstance(
+                PatientRepository.class.getClassLoader(), new Class<?>[]{PatientRepository.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "save" -> {
+                        PatientAggregateEntity e = (PatientAggregateEntity) a[0];
+                        patients.put(e.getId(), e);
+                        yield e;
+                    }
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(patients.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
+                    case "findByFacilityIdAndMrn" -> patients.values().stream()
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && Objects.equals(e.getMrn(), a[1]))
+                            .findFirst();
+                    case "findAll" -> new ArrayList<>(patients.values());
+                    default -> throw new UnsupportedOperationException(m.getName());
+                });
+        Map<UUID, PractitionerEntity> practitioners = new LinkedHashMap<>();
+        PractitionerRepository pracRepo = (PractitionerRepository) Proxy.newProxyInstance(
+                PractitionerRepository.class.getClassLoader(), new Class<?>[]{PractitionerRepository.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "save" -> {
+                        PractitionerEntity e = (PractitionerEntity) a[0];
+                        practitioners.put(e.getId(), e);
+                        yield e;
+                    }
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(practitioners.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
+                    default -> throw new UnsupportedOperationException(m.getName());
+                });
+        Map<UUID, EncounterEntity> encounters = new LinkedHashMap<>();
+        EncounterRepository encRepo = (EncounterRepository) Proxy.newProxyInstance(
+                EncounterRepository.class.getClassLoader(), new Class<?>[]{EncounterRepository.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "save" -> {
+                        EncounterEntity e = (EncounterEntity) a[0];
+                        encounters.put(e.getId(), e);
+                        yield e;
+                    }
+                    case "findByFacilityIdOrderByStartedAtDesc" -> encounters.values().stream()
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[0])).toList();
+                    default -> throw new UnsupportedOperationException(m.getName());
+                });
+        Map<UUID, ObservationEntity> observations = new LinkedHashMap<>();
+        ObservationRepository obsRepo = (ObservationRepository) Proxy.newProxyInstance(
+                ObservationRepository.class.getClassLoader(), new Class<?>[]{ObservationRepository.class},
+                (p, m, a) -> switch (m.getName()) {
+                    case "save" -> {
+                        ObservationEntity e = (ObservationEntity) a[0];
+                        observations.put(e.getId(), e);
+                        yield e;
+                    }
+                    case "findByFacilityIdOrderByEffectiveAtDesc" -> observations.values().stream()
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[0])).toList();
+                    default -> throw new UnsupportedOperationException(m.getName());
+                });
+        PatientService patientService = new PatientService(patRepo);
+        PractitionerService practitionerService = new PractitionerService(pracRepo);
+        EncounterService encounterService = new EncounterService(encRepo);
+        ObservationService observationService = new ObservationService(obsRepo);
 
         FhirBulkDataExportService bulkExportService = new FhirBulkDataExportService(
                 patientService, practitionerService, encounterService, observationService);
@@ -3255,6 +3955,9 @@ class HealthCoreDomainSafetyTest {
         FhirBulkDataExportController controller = proxyFactory.getProxy();
 
         UUID facilityId = UUID.randomUUID();
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        var priorAuthentication = SecurityContextHolder.getContext().getAuthentication();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
         SecurityContextHolder.getContext().setAuthentication(
                 new UsernamePasswordAuthenticationToken("dr.nshome", "N/A",
                         List.of(new SimpleGrantedAuthority("ROLE_CLINICIAN"), new SimpleGrantedAuthority("PERM_patient:read"))));
@@ -3267,6 +3970,23 @@ class HealthCoreDomainSafetyTest {
             pract.setGender("male");
             pract.setActive(true);
             PractitionerEntity savedPract = practitionerService.createPractitioner(pract);
+
+            // A practitioner ID from another facility must not resolve or initiate a cohort export.
+            UUID foreignFacility = UUID.randomUUID();
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignFacility);
+            try {
+                assertThrows(NoSuchElementException.class,
+                        () -> practitionerService.getPractitionerById(savedPract.getId()));
+                assertThrows(NoSuchElementException.class,
+                        () -> controller.kickOffPractitionerCohortExport(
+                                savedPract.getId(), "Patient", null, "application/fhir+ndjson",
+                                null, false, foreignFacility, foreignFacility, "respond-async",
+                                new MockHttpServletResponse()));
+            } finally {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            }
+            assertEquals(savedPract.getId(), practitionerService.getPractitionerById(savedPract.getId()).getId());
+
 
             Patient pat1 = patientService.createFromFhirJson(facilityId, """
                     {"resourceType":"Patient","active":true,"name":[{"family":"Ekambi","given":["Marie"]}],"gender":"female","birthDate":"1988-04-12"}
@@ -3282,10 +4002,10 @@ class HealthCoreDomainSafetyTest {
             EncounterEntity enc1 = new EncounterEntity();
             enc1.setFacilityId(facilityId);
             enc1.setPatientId(pat1Id);
-            enc1.setPractitionerId(savedPract.getId());
-            enc1.setEncounterType("AMB");
+            enc1.setAttendingId(savedPract.getId().toString());
+            enc1.setEncounterClass("AMB");
             enc1.setStatus("FINISHED");
-            enc1.setChiefComplaint("Malaria follow-up");
+            // EncounterEntity has no chief-complaint field; cohort attribution uses attendingId.
             EncounterEntity savedEnc1 = encounterService.createEncounter(enc1);
 
             ObservationEntity obs1 = new ObservationEntity();
@@ -3335,6 +4055,19 @@ class HealthCoreDomainSafetyTest {
             assertEquals(200, patientNdjsonResp.getStatusCode().value());
             assertTrue(patientNdjsonResp.getBody().contains("\"family\":\"Ekambi\""));
             assertFalse(patientNdjsonResp.getBody().contains("Unattributed"));
+            assertFalse(patientNdjsonResp.getBody().contains(pat2Id.toString()));
+
+            // A valid job identifier alone must never authorize a foreign facility.
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+            try {
+                assertThrows(NoSuchElementException.class,
+                        () -> bulkExportService.downloadNdjsonFile(jobId, "Patient"));
+                assertThrows(NoSuchElementException.class,
+                        () -> bulkExportService.deleteExportJob(jobId));
+            } finally {
+                com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            }
+            assertEquals(4, bulkExportService.getExportJobManifest(jobId, null).totalExportedResources());
 
             ResponseEntity<String> bundleResp = controller.downloadExportAsBundle(jobId, httpResp);
             assertEquals(200, bundleResp.getStatusCode().value());
@@ -3344,6 +4077,23 @@ class HealthCoreDomainSafetyTest {
             ResponseEntity<Map<String, Object>> deleteResp = controller.deleteExportJob(jobId);
             assertEquals(202, deleteResp.getStatusCode().value());
             assertThrows(NoSuchElementException.class, () -> controller.getExportJobStatus(jobId, httpResp));
+
+            // A local encounter with a corrupt cross-facility patient reference must fail closed.
+            // Simulate this inconsistent persisted association only in the in-memory fixture.
+            PatientAggregateEntity foreignPatient = patients.get(pat2Id);
+            assertNotNull(foreignPatient);
+            foreignPatient.setFacilityId(foreignFacility);
+            savedEnc1.setPatientId(pat2Id);
+            try {
+                assertThrows(NoSuchElementException.class,
+                        () -> controller.kickOffPractitionerCohortExport(
+                                savedPract.getId(), "Patient", null, "application/fhir+ndjson",
+                                null, false, facilityId, facilityId, "respond-async",
+                                new MockHttpServletResponse()));
+            } finally {
+                savedEnc1.setPatientId(pat1Id);
+                foreignPatient.setFacilityId(facilityId);
+            }
 
             // 5. Verify PatientAuditAspect captured all Bulk Data Export actions with actor & jobId
             assertTrue(auditTrail.stream().anyMatch(r ->
@@ -3376,7 +4126,12 @@ class HealthCoreDomainSafetyTest {
             assertEquals(429, exportResp2.getStatus());
             assertTrue(exportResp2.getContentAsString().contains("RATE_LIMIT_EXCEEDED"));
         } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            priorFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
             SecurityContextHolder.clearContext();
+            if (priorAuthentication != null) {
+                SecurityContextHolder.getContext().setAuthentication(priorAuthentication);
+            }
         }
     }
 
@@ -3393,13 +4148,15 @@ class HealthCoreDomainSafetyTest {
                         yield e;
                     }
                     case "findById" -> Optional.ofNullable(patStore.get((UUID) a[0]));
+                    case "findByIdAndFacilityId" -> Optional.ofNullable(patStore.get((UUID) a[0]))
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[1]));
                     case "findByFacilityIdAndMrn" -> patStore.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && Objects.equals(e.getMrn(), a[1]))
                             .findFirst();
                     case "findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc" -> patStore.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && e.isActive())
                             .toList();
-                    default -> new ArrayList<>(patStore.values());
+                    default -> throw new UnsupportedOperationException(m.getName());
                 });
 
         PatientService patientService = new PatientService(patRepo);
@@ -3410,18 +4167,18 @@ class HealthCoreDomainSafetyTest {
 
         UUID facilityId = UUID.randomUUID();
 
-        // 1. Seed three patients: two near-duplicate records for the same patient ("Nshome Jude" vs "Nshomé Jud")
-        //    and one distinct patient ("Mbarga Clarisse")
+        // 1. Seed three patients: two near-duplicate records for the same patient ("Tavero Luma" vs "Taveró Lum")
+        //    and one distinct patient ("Zelqua Fiona")
         Patient p1 = patientService.createFromFhirJson(facilityId, """
                 {
                   "resourceType": "Patient",
                   "identifier": [{"system": "urn:opes:mrn", "value": "MRN-DUP-101"}],
-                  "name": [{"family": "Nshome", "given": ["Jude", "Emmanuel"]}],
+                  "name": [{"family": "Tavero", "given": ["Luma", "Example"]}],
                   "gender": "male",
                   "birthDate": "1988-04-11",
                   "telecom": [
-                    {"system": "phone", "value": "+237 677-11-22-33"},
-                    {"system": "email", "value": "jude.nshome@opeshealthsystems.com"}
+                    {"system": "phone", "value": "+1 202-555-0101"},
+                    {"system": "email", "value": "duplicate@example.invalid"}
                   ]
                 }
                 """);
@@ -3431,12 +4188,12 @@ class HealthCoreDomainSafetyTest {
                 {
                   "resourceType": "Patient",
                   "identifier": [{"system": "urn:opes:mrn", "value": "MRN-DUP-102"}],
-                  "name": [{"family": "Nshomé", "given": ["Jud", "E"]}],
+                  "name": [{"family": "Taveró", "given": ["Lum", "E"]}],
                   "gender": "male",
                   "birthDate": "1988-04-11",
                   "telecom": [
-                    {"system": "phone", "value": "677112233"},
-                    {"system": "email", "value": "jude.nshome@opeshealthsystems.com"}
+                    {"system": "phone", "value": "2025550101"},
+                    {"system": "email", "value": "duplicate@example.invalid"}
                   ]
                 }
                 """);
@@ -3446,90 +4203,125 @@ class HealthCoreDomainSafetyTest {
                 {
                   "resourceType": "Patient",
                   "identifier": [{"system": "urn:opes:mrn", "value": "MRN-DIST-201"}],
-                  "name": [{"family": "Mbarga", "given": ["Clarisse"]}],
+                  "name": [{"family": "Zelqua", "given": ["Fiona"]}],
                   "gender": "female",
                   "birthDate": "1995-09-23",
-                  "telecom": [{"system": "phone", "value": "+237699887766"}]
+                  "telecom": [{"system": "phone", "value": "+1 202-555-0199"}]
                 }
                 """);
         UUID p3Id = UUID.fromString(p3.getIdElement().getIdPart());
 
-        // 2. Verify Jaro-Winkler and Damerau-Levenshtein string similarity & pairwise score
-        assertTrue(com.opeshealth.healthcore.quickstart.service.IdentityMatchingService
-                .jaroWinklerSimilarity("Nshome", "Nshomé") >= 0.99);
-        assertTrue(com.opeshealth.healthcore.quickstart.service.IdentityMatchingService
-                .damerauLevenshteinSimilarity("Nshome", "Nshoeme") > 0.80);
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        var foreignFacility = UUID.randomUUID();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertEquals(403, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> controller.scanDatabaseForDuplicates(facilityId, facilityId, false, 0.65, null))
+                    .getStatusCode().value());
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            assertEquals(403, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> controller.scanDatabaseForDuplicates(foreignFacility, foreignFacility, false, 0.65, null))
+                    .getStatusCode().value());
+            assertEquals(403, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> controller.scanDatabaseForDuplicates(facilityId, facilityId, true, 0.65, null))
+                    .getStatusCode().value());
+            assertTrue(matchingService.listDuplicateFlags(facilityId, null).isEmpty());
+            assertEquals(3, patStore.size());
+            assertTrue(patStore.values().stream().allMatch(PatientAggregateEntity::isActive));
 
-        var pairwise = controller.compareTwoPatients(p1Id, p2Id).getBody();
-        assertNotNull(pairwise);
-        assertTrue(pairwise.compositeProbability() >= 0.85);
-        assertFalse(pairwise.fieldBreakdown().isEmpty());
+            // 2. Verify Jaro-Winkler and Damerau-Levenshtein string similarity & pairwise score
+            assertTrue(com.opeshealth.healthcore.quickstart.service.IdentityMatchingService
+                    .jaroWinklerSimilarity("Tavero", "Taveró") >= 0.99);
+            assertTrue(com.opeshealth.healthcore.quickstart.service.IdentityMatchingService
+                    .damerauLevenshteinSimilarity("Tavero", "Taveero") > 0.80);
 
-        var distinctPairwise = controller.compareTwoPatients(p1Id, p3Id).getBody();
-        assertNotNull(distinctPairwise);
-        assertTrue(distinctPairwise.compositeProbability() < 0.35);
+            var pairwise = controller.compareTwoPatients(p1Id, p2Id).getBody();
+            assertNotNull(pairwise);
+            assertTrue(pairwise.compositeProbability() >= 0.85);
+            assertFalse(pairwise.fieldBreakdown().isEmpty());
 
-        // 3. Execute HL7 FHIR R4 POST /api/v1/fhir/Patient/$match operation
-        MockHttpServletRequest matchReq = new MockHttpServletRequest("POST", "/api/v1/fhir/Patient/$match");
-        ResponseEntity<String> fhirMatchBundleResp = controller.fhirPatientMatchOperation(
-                facilityId,
-                false,
-                10,
-                true,
-                """
-                {
-                  "resourceType": "Parameters",
-                  "parameter": [
+            var distinctPairwise = controller.compareTwoPatients(p1Id, p3Id).getBody();
+            assertNotNull(distinctPairwise);
+            assertTrue(distinctPairwise.compositeProbability() < 0.35);
+
+            // 3. Execute HL7 FHIR R4 POST /api/v1/fhir/Patient/$match operation
+            MockHttpServletRequest matchReq = new MockHttpServletRequest("POST", "/api/v1/fhir/Patient/$match");
+            ResponseEntity<String> fhirMatchBundleResp = controller.fhirPatientMatchOperation(
+                    facilityId,
+                    false,
+                    10,
+                    true,
+                    """
                     {
-                      "name": "resource",
-                      "resource": {
-                        "resourceType": "Patient",
-                        "name": [{"family": "Nshome", "given": ["Jude"]}],
-                        "gender": "male",
-                        "birthDate": "1988-04-11",
-                        "telecom": [{"system": "phone", "value": "677112233"}]
-                      }
-                    },
-                    {"name": "count", "valueInteger": 5}
-                  ]
-                }
-                """,
-                matchReq
-        );
-        assertEquals(200, fhirMatchBundleResp.getStatusCode().value());
-        String matchBundleJson = Objects.requireNonNull(fhirMatchBundleResp.getBody());
-        assertTrue(matchBundleJson.contains("\"type\": \"searchset\""));
-        assertTrue(matchBundleJson.contains("http://hl7.org/fhir/StructureDefinition/match-grade"));
+                      "resourceType": "Parameters",
+                      "parameter": [
+                        {
+                          "name": "resource",
+                          "resource": {
+                            "resourceType": "Patient",
+                            "name": [{"family": "Tavero", "given": ["Luma"]}],
+                            "gender": "male",
+                            "birthDate": "1988-04-11",
+                            "telecom": [{"system": "phone", "value": "2025550101"}]
+                          }
+                        },
+                        {"name": "count", "valueInteger": 5}
+                      ]
+                    }
+                    """,
+                    matchReq
+            );
+            assertEquals(200, fhirMatchBundleResp.getStatusCode().value());
+            String matchBundleJson = Objects.requireNonNull(fhirMatchBundleResp.getBody());
+            assertTrue(matchBundleJson.contains("\"type\": \"searchset\""));
+            assertTrue(matchBundleJson.contains("http://hl7.org/fhir/StructureDefinition/match-grade"));
 
-        // 4. Scan the FHIR database for duplicate patient records and verify p1 <-> p2 is flagged for manual resolution
-        ResponseEntity<com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateDatabaseScanSummary> scanResp =
-                controller.scanDatabaseForDuplicates(facilityId, facilityId, true, 0.65, matchReq);
-        assertEquals(200, scanResp.getStatusCode().value());
-        var scanSummary = Objects.requireNonNull(scanResp.getBody());
-        assertEquals(3, scanSummary.totalActivePatientsScanned());
-        assertEquals(1, scanSummary.flaggedPairs().size());
+            // 4. Scan the FHIR database for duplicate patient records and verify p1 <-> p2 is flagged for manual resolution
+            ResponseEntity<com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateDatabaseScanSummary> scanResp =
+                    controller.scanDatabaseForDuplicates(facilityId, facilityId, false, 0.65, matchReq);
+            assertEquals(200, scanResp.getStatusCode().value());
+            var scanSummary = Objects.requireNonNull(scanResp.getBody());
+            assertEquals(facilityId, scanSummary.facilityId());
+            assertFalse(scanSummary.crossFacilityScan());
+            assertEquals(3, scanSummary.totalActivePatientsScanned());
+            assertEquals(1, scanSummary.flaggedPairs().size());
 
-        var flaggedPair = scanSummary.flaggedPairs().get(0);
-        assertEquals(
-                com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateFlagStatus.PENDING_MANUAL_RESOLUTION,
-                flaggedPair.status());
-        assertTrue(flaggedPair.compositeProbability() >= 0.85);
+            var flaggedPair = scanSummary.flaggedPairs().get(0);
+            assertEquals(
+                    com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateFlagStatus.PENDING_MANUAL_RESOLUTION,
+                    flaggedPair.status());
+            assertTrue(flaggedPair.compositeProbability() >= 0.85);
 
-        // 5. Resolve the flagged duplicate manually via CONFIRM_DUPLICATE_AND_MERGE (surviving = p1Id, retired = p2Id)
-        var resolveMergeReq = new com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.ManualResolutionRequest(
-                com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.ManualResolutionAction.CONFIRM_DUPLICATE_AND_MERGE,
-                p1Id,
-                "steward.douala@opeshealthsystems.com",
-                "Verified identical national ID and subscriber phone number; merged MRN-DUP-102 into MRN-DUP-101"
-        );
-        var resolvedFlag = controller.resolveDuplicateFlag(flaggedPair.flagId(), resolveMergeReq, matchReq).getBody();
-        assertNotNull(resolvedFlag);
-        assertEquals(
-                com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateFlagStatus.RESOLVED_MERGED,
-                resolvedFlag.status());
-        assertEquals(p1Id, resolvedFlag.survivingPatientId());
-        assertEquals(p2Id, resolvedFlag.retiredDuplicatePatientId());
-        assertFalse(patientService.getPatientById(p2Id).isActive());
+            // 5. Resolve the flagged duplicate manually via CONFIRM_DUPLICATE_AND_MERGE (surviving = p1Id, retired = p2Id)
+            var resolveMergeReq = new com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.ManualResolutionRequest(
+                    com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.ManualResolutionAction.CONFIRM_DUPLICATE_AND_MERGE,
+                    p1Id,
+                    "steward@example.invalid",
+                    "Synthetic steward reviewed matching demographics and test telephone; merged MRN-DUP-102 into MRN-DUP-101"
+            );
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignFacility);
+            assertThrows(java.util.NoSuchElementException.class, () -> controller.getDuplicateFlag(flaggedPair.flagId()));
+            assertThrows(java.util.NoSuchElementException.class,
+                    () -> controller.resolveDuplicateFlag(flaggedPair.flagId(), resolveMergeReq, matchReq));
+            assertTrue(patStore.get(p1Id).isActive());
+            assertTrue(patStore.get(p2Id).isActive());
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            assertEquals(com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateFlagStatus.PENDING_MANUAL_RESOLUTION,
+                    matchingService.getDuplicateFlag(flaggedPair.flagId()).status());
+            var resolvedFlag = controller.resolveDuplicateFlag(flaggedPair.flagId(), resolveMergeReq, matchReq).getBody();
+            assertNotNull(resolvedFlag);
+            assertEquals(
+                    com.opeshealth.healthcore.quickstart.service.IdentityMatchingService.DuplicateFlagStatus.RESOLVED_MERGED,
+                    resolvedFlag.status());
+            assertEquals(p1Id, resolvedFlag.survivingPatientId());
+            assertEquals(p2Id, resolvedFlag.retiredDuplicatePatientId());
+            assertFalse(patientService.getPatientById(p2Id).isActive());
+            assertTrue(patientService.getPatientById(p1Id).isActive());
+            assertTrue(patientService.getPatientById(p3Id).isActive());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            priorFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
     }
 
     @Test
@@ -3586,6 +4378,8 @@ class HealthCoreDomainSafetyTest {
         );
 
         UUID facilityId = UUID.randomUUID();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
         Patient createdPatient = patientService.createFromFhirJson(facilityId, """
                 {
                   "resourceType": "Patient",
@@ -3599,7 +4393,34 @@ class HealthCoreDomainSafetyTest {
         UUID patientId = UUID.fromString(createdPatient.getIdElement().getIdPart());
 
         // Capability 4: Register R5-Backport Topic Subscriptions
-        assertEquals(6, controller.listSubscriptionTopics().getBody().size());
+        // Assert the actual canonical contract, not a stale count. The medication
+        // safety alert is part of the same default catalog as the original six.
+        var canonicalTopics = controller.listSubscriptionTopics().getBody();
+        assertNotNull(canonicalTopics);
+        var expectedTopicResources = Map.of(
+                "encounter-admit", "Encounter",
+                "critical-observation-alert", "Observation",
+                "critical-radiology-finding", "DiagnosticReport",
+                "break-the-glass-invoked", "AuditEvent",
+                "mdro-outbreak-detected", "DiagnosticReport",
+                "prom-suicide-risk-alert", "QuestionnaireResponse",
+                "bcma-adverse-medication-alert", "MedicationAdministration");
+        assertEquals(expectedTopicResources.size(), canonicalTopics.size());
+        var actualTopicResources = canonicalTopics.stream().collect(
+                java.util.stream.Collectors.toMap(
+                        topic -> topic.code(), topic -> topic.triggerResourceType()));
+        assertEquals(expectedTopicResources, actualTopicResources);
+        for (var topic : canonicalTopics) {
+            assertEquals("https://opeshealthsystems.com/fhir/SubscriptionTopic/" + topic.code(),
+                    topic.topicUrl());
+            assertEquals("active", topic.status());
+            assertTrue(topic.supportedFilterParameters().containsAll(List.of("facilityId", "patientId")));
+        }
+        var medicationSafetyTopic = canonicalTopics.stream()
+                .filter(topic -> "bcma-adverse-medication-alert".equals(topic.code()))
+                .findFirst().orElseThrow();
+        assertEquals(Set.of("facilityId", "patientId", "violationType"),
+                Set.copyOf(medicationSafetyTopic.supportedFilterParameters()));
         controller.createSubscription(new com.opeshealth.healthcore.quickstart.service.FhirSubscriptionTopicService.SubscriptionRegistrationRequest(
                 facilityId,
                 com.opeshealth.healthcore.quickstart.service.FhirSubscriptionTopicService.TOPIC_CRITICAL_OBSERVATION_ALERT,
@@ -3660,22 +4481,29 @@ class HealthCoreDomainSafetyTest {
         assertTrue(pgxAlert.blockAdministrationWithoutOverride());
 
         // Capability 3: Remote Patient Monitoring (RPM) & NEWS2 / MEWS / qSOFA
-        var wearable = controller.registerWearableDevice(
-                new com.opeshealth.healthcore.quickstart.service.RemotePatientMonitoringService.WearableDeviceRegistrationRequest(
-                        facilityId, patientId, "SN-OPES-PATCH-900", "SMART_PATCH", "Opes BioTelemetry", false
-                )).getBody();
-        assertNotNull(wearable);
-        var ews = controller.ingestRpmTelemetry(
-                new com.opeshealth.healthcore.quickstart.service.RemotePatientMonitoringService.RpmVitalTelemetryPacket(
-                        facilityId, patientId, null, wearable.deviceId(),
-                        26, 89, true, false, 86, 54, 134,
-                        com.opeshealth.healthcore.quickstart.service.RemotePatientMonitoringService.ConsciousnessAcvpu.CONFUSION,
-                        39.2
-                )).getBody();
-        assertNotNull(ews);
-        assertTrue(ews.news2TotalScore() >= 14);
-        assertEquals(3, ews.qsofaTotalScore());
-        assertTrue(ews.rapidResponseTeamTriggered());
+        var priorRpmFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            var wearable = controller.registerWearableDevice(
+                    new com.opeshealth.healthcore.quickstart.service.RemotePatientMonitoringService.WearableDeviceRegistrationRequest(
+                            facilityId, patientId, "SN-OPES-PATCH-900", "SMART_PATCH", "Opes BioTelemetry", false
+                    )).getBody();
+            assertNotNull(wearable);
+            var ews = controller.ingestRpmTelemetry(
+                    new com.opeshealth.healthcore.quickstart.service.RemotePatientMonitoringService.RpmVitalTelemetryPacket(
+                            facilityId, patientId, null, wearable.deviceId(),
+                            26, 89, true, false, 86, 54, 134,
+                            com.opeshealth.healthcore.quickstart.service.RemotePatientMonitoringService.ConsciousnessAcvpu.CONFUSION,
+                            39.2
+                    )).getBody();
+            assertNotNull(ews);
+            assertTrue(ews.news2TotalScore() >= 14);
+            assertEquals(3, ews.qsofaTotalScore());
+            assertTrue(ews.rapidResponseTeamTriggered());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            priorRpmFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
 
         // Capability 5: Closed-Loop BCMA 5-Rights & High-Alert LASA Dual-Nurse Verification
         var insulinOrder = controller.scheduleEmarOrder(
@@ -3707,30 +4535,48 @@ class HealthCoreDomainSafetyTest {
                 verifiedBcma.outcome());
 
         // Capability 6: Antimicrobial Stewardship (WHO AWaRe & Cumulative Antibiogram)
-        var blockedReserve = controller.evaluateAntibioticOrder(
-                new com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.AntibioticStewardshipOrderRequest(
-                        facilityId, patientId, "Colistin", "Gram-negative sepsis", 7, true, null, "dr.nshome"
-                )).getBody();
-        assertNotNull(blockedReserve);
-        assertEquals(
-                com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.WhoAwareCategory.RESERVE,
-                blockedReserve.awareCategory());
-        assertFalse(blockedReserve.approvedForDispensing());
+        var priorAmsFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            var blockedReserve = controller.evaluateAntibioticOrder(
+                    new com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.AntibioticStewardshipOrderRequest(
+                            facilityId, patientId, "Colistin", "Gram-negative sepsis", 7, true, null, "dr.nshome"
+                    )).getBody();
+            assertNotNull(blockedReserve);
+            assertEquals(
+                    com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.WhoAwareCategory.RESERVE,
+                    blockedReserve.awareCategory());
+            assertFalse(blockedReserve.approvedForDispensing());
 
-        var mrsaIsolate = controller.recordIsolateSusceptibility(
-                new com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.MicrobiologyIsolateRequest(
-                        facilityId, patientId, "Blood", "Staphylococcus aureus", "3092008",
-                        "Oxacillin", 8.0,
-                        com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.SusceptibilityInterpretation.R,
-                        true
-                )).getBody();
-        assertNotNull(mrsaIsolate);
-        assertEquals(
-                com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.MdroClassification.MRSA,
-                mrsaIsolate.mdroClassification());
-        assertEquals(1, controller.generateCumulativeAntibiogram(facilityId).getBody().totalIsolatesAnalyzed());
+            var mrsaIsolate = controller.recordIsolateSusceptibility(
+                    new com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.MicrobiologyIsolateRequest(
+                            facilityId, patientId, "Blood", "Staphylococcus aureus", "3092008",
+                            "Oxacillin", 8.0,
+                            com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.SusceptibilityInterpretation.R,
+                            true
+                    )).getBody();
+            assertNotNull(mrsaIsolate);
+            assertEquals(
+                    com.opeshealth.healthcore.quickstart.service.AntimicrobialStewardshipService.MdroClassification.MRSA,
+                    mrsaIsolate.mdroClassification());
+            assertEquals(1, controller.generateCumulativeAntibiogram(facilityId).getBody().totalIsolatesAnalyzed());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            priorAmsFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
 
         // Capability 7: International Patient Summary (Patient/{id}/$summary) with DS4P & JWS RS256/EdDSA verification
+        var emptyIps = controller.generatePatientIpsSummary(patientId, "dr.routine", null, null, "RS256").getBody();
+        assertNotNull(emptyIps);
+        var emptyBundle = (org.hl7.fhir.r4.model.Bundle) ca.uhn.fhir.context.FhirContext.forR4()
+                .newJsonParser().parseResource(emptyIps.fhirIpsDocumentBundleJson());
+        assertTrue(emptyBundle.getEntry().stream().noneMatch(e -> e.getResource() instanceof org.hl7.fhir.r4.model.Condition
+                || e.getResource() instanceof org.hl7.fhir.r4.model.AllergyIntolerance
+                || e.getResource() instanceof org.hl7.fhir.r4.model.MedicationStatement
+                || e.getResource() instanceof org.hl7.fhir.r4.model.Immunization));
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService(patientService)
+                        .generateSignedPatientSummary(patientId, "dr.routine", null, "RS256"));
         controller.seedPatientIpsData(new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService.IpsSeedClinicalSummaryRequest(
                 patientId,
                 List.of(
@@ -3763,39 +4609,61 @@ class HealthCoreDomainSafetyTest {
         assertNotNull(verifyResult);
         assertTrue(verifyResult.signatureValid());
         assertEquals("EdDSA", verifyResult.signingAlgorithm());
+        var tamperedIps = ipsService.verifySignedIpsBundle(unlockedIps.jwsCompactSignature() + "x");
+        assertFalse(tamperedIps.signatureValid());
+        assertNull(tamperedIps.patientId());
+        assertNull(tamperedIps.decodedIpsBundleJson());
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+        try {
+            assertThrows(java.util.NoSuchElementException.class,
+                    () -> ipsService.getSignedIpsBundle(unlockedIps.documentBundleId()));
+            var foreignIps = ipsService.verifySignedIpsBundle(unlockedIps.jwsCompactSignature());
+            assertFalse(foreignIps.signatureValid());
+            assertNull(foreignIps.patientId());
+            assertNull(foreignIps.decodedIpsBundleJson());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        }
 
-        // Capability 8: Electronic Prior Authorization (Da Vinci PAS) & Coverage Eligibility
-        var eligibility = controller.verifyCoverageEligibility(
-                new com.opeshealth.healthcore.quickstart.service.PriorAuthAndEligibilityService.EligibilityCheckRequest(
-                        facilityId, patientId, "MRI", new BigDecimal("185000.00")
-                )).getBody();
-        assertNotNull(eligibility);
-        assertTrue(eligibility.benefitCovered());
-        assertTrue(eligibility.priorAuthorizationRequired());
+        // Capability 8: No authoritative payer adapter is available in the reference host.
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var eligibilityFailure = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> controller.verifyCoverageEligibility(
+                            new com.opeshealth.healthcore.quickstart.service.PriorAuthAndEligibilityService.EligibilityCheckRequest(
+                                    facilityId, patientId, "MRI", new BigDecimal("185000.00"))));
+            assertEquals(503, eligibilityFailure.getStatusCode().value());
+            var priorAuthFailure = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> controller.submitPriorAuthorization(
+                            new com.opeshealth.healthcore.quickstart.service.PriorAuthAndEligibilityService.PriorAuthSubmissionRequest(
+                                    facilityId, patientId, "CPT-70553", "Brain MRI with and without contrast",
+                                    "G43.909", "Refractory neurological deficit after 6 weeks of conservative therapy",
+                                    true, new BigDecimal("185000.00"), "synthetic-clinician")));
+            assertEquals(503, priorAuthFailure.getStatusCode().value());
+            assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> controller.listPatientPriorAuthorizations(patientId)).getStatusCode().value());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
 
-        var priorAuth = controller.submitPriorAuthorization(
-                new com.opeshealth.healthcore.quickstart.service.PriorAuthAndEligibilityService.PriorAuthSubmissionRequest(
-                        facilityId, patientId, "CPT-70553", "Brain MRI with and without contrast",
-                        "G43.909", "Refractory neurological deficit after 6 weeks of conservative therapy",
-                        true, new BigDecimal("185000.00"), "dr.nshome"
-                )).getBody();
-        assertNotNull(priorAuth);
-        assertEquals(
-                com.opeshealth.healthcore.quickstart.service.PriorAuthAndEligibilityService.PriorAuthDecision.APPROVED,
-                priorAuth.decision());
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            // Capability 9: PROMs (PHQ-9 with Item 9 suicide risk alert)
+            var phq9Result = controller.submitPromQuestionnaire(
+                    new com.opeshealth.healthcore.quickstart.service.PromQuestionnaireEngineService.PromSubmissionRequest(
+                            facilityId, patientId, null,
+                            com.opeshealth.healthcore.quickstart.service.PromQuestionnaireEngineService.PromInstrumentCode.PHQ_9,
+                            Map.of("q1", 3, "q2", 3, "q3", 2, "q4", 2, "q5", 2, "q6", 2, "q7", 2, "q8", 1, "q9", 2)
+                    )).getBody();
+            assertNotNull(phq9Result);
+            assertEquals(19, phq9Result.normalizedScore());
+            assertTrue(phq9Result.suicideOrSelfHarmRiskFlagged());
+            assertNotNull(phq9Result.derivedObservationId());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
 
-        // Capability 9: PROMs (PHQ-9 with Item 9 suicide risk alert)
-        var phq9Result = controller.submitPromQuestionnaire(
-                new com.opeshealth.healthcore.quickstart.service.PromQuestionnaireEngineService.PromSubmissionRequest(
-                        facilityId, patientId, null,
-                        com.opeshealth.healthcore.quickstart.service.PromQuestionnaireEngineService.PromInstrumentCode.PHQ_9,
-                        Map.of("q1", 3, "q2", 3, "q3", 2, "q4", 2, "q5", 2, "q6", 2, "q7", 2, "q8", 1, "q9", 2)
-                )).getBody();
-        assertNotNull(phq9Result);
-        assertEquals(19, phq9Result.normalizedScore());
-        assertTrue(phq9Result.suicideOrSelfHarmRiskFlagged());
-        assertNotNull(phq9Result.derivedObservationId());
-
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
         // Capability 10: SDoH Gravity Project Screening & Closed-Loop CHW Referral
         var sdohEval = controller.evaluateSdohScreening(
                 new com.opeshealth.healthcore.quickstart.service.SdohGravityReferralService.SdohScreeningRequest(
@@ -3824,11 +4692,15 @@ class HealthCoreDomainSafetyTest {
                 closedReferral.status());
         assertNotNull(closedReferral.closedAt());
 
-        // Confirm FHIR R5-Backport Subscription notifications were delivered with HMAC-SHA256 signatures
+        // Confirm signed preparation without claiming transport delivery
         var deliveredNotifications = controller.listSubscriptionDeliveries(null, patientId).getBody();
         assertNotNull(deliveredNotifications);
         assertTrue(deliveredNotifications.size() >= 2);
         assertTrue(deliveredNotifications.get(0).hmacSha256Signature().startsWith("sha256="));
+        assertTrue(deliveredNotifications.stream().allMatch(n -> "PREPARED_NOT_DELIVERED".equals(n.deliveryStatus()) && n.deliveredAt() == null));
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
     }
 
     @Test
@@ -3855,6 +4727,9 @@ class HealthCoreDomainSafetyTest {
         var controller = new com.opeshealth.healthcore.quickstart.web.CertificateController(certService);
 
         UUID facilityId = UUID.randomUUID();
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
         Patient createdPatient = patientService.createFromFhirJson(facilityId, """
                 {
                   "resourceType": "Patient",
@@ -3949,6 +4824,33 @@ class HealthCoreDomainSafetyTest {
         assertNotNull(jwks);
         assertEquals(2, ((List<?>) jwks.get("keys")).size());
 
+        // A tampered signature must not disclose patient data or stored metadata.
+        String token = rs256Cert.jwsCompactToken();
+        int signatureStart = token.lastIndexOf('.') + 1;
+        String tampered = token.substring(0, signatureStart)
+                + (token.charAt(signatureStart) == 'A' ? 'B' : 'A')
+                + token.substring(signatureStart + 1);
+        var invalid = certService.verifyCertificate(tampered);
+        assertFalse(invalid.valid());
+        assertNull(invalid.patientId());
+        assertNull(invalid.decodedPayloadJson());
+
+        // A different institution cannot retrieve, list, revoke, or verify the owner's certificate.
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+        assertThrows(java.util.NoSuchElementException.class, () -> certService.getCertificate(rs256Cert.certificateId()));
+        assertTrue(certService.listPatientCertificates(patientId).isEmpty());
+        assertThrows(java.util.NoSuchElementException.class, () -> certService.revokeCertificate(rs256Cert.certificateId(), "synthetic"));
+        var foreign = certService.verifyCertificate(token);
+        assertFalse(foreign.valid());
+        assertNull(foreign.patientId());
+        assertNull(foreign.decodedPayloadJson());
+        com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> certService.verifyCertificate(token));
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> certService.getCertificate(rs256Cert.certificateId()));
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+
         // 6. Revoke the RS256 certificate and confirm subsequent mobile verification rejects it as REVOKED
         controller.revokeCertificate(
                 rs256Cert.certificateId(),
@@ -3966,6 +4868,11 @@ class HealthCoreDomainSafetyTest {
         assertEquals(
                 com.opeshealth.healthcore.quickstart.service.DigitalHealthCertificateService.CertificateStatus.REVOKED,
                 verifyAfterRevoke.status());
+        } finally {
+            priorFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
     }
 
     @Test
@@ -3988,7 +4895,9 @@ class HealthCoreDomainSafetyTest {
                 });
 
         PatientService patientService = new PatientService(patRepo);
-        var ipsService = new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService(patientService);
+        var consentService = new com.opeshealth.healthcore.quickstart.service.FhirConsentEnforcementService();
+        var ipsService = new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService(
+                patientService, null, consentService, null);
         var ipsController = new com.opeshealth.healthcore.quickstart.web.InternationalPatientSummaryController(ipsService);
 
         UUID facilityId = UUID.randomUUID();
@@ -3996,17 +4905,15 @@ class HealthCoreDomainSafetyTest {
                 {
                   "resourceType": "Patient",
                   "identifier": [{"system": "urn:opes:mrn", "value": "MRN-IPS-888"}],
-                  "name": [{"family": "Eto'o", "given": ["David"]}],
+                  "name": [{"family": "Synthetic-IPS", "given": ["Test"]}],
                   "gender": "male",
-                  "birthDate": "1983-02-19",
-                  "telecom": [{"system": "phone", "value": "+237670112233"}]
+                  "birthDate": "1983-02-19"
                 }
                 """);
         UUID patientId = UUID.fromString(createdPatient.getIdElement().getIdPart());
 
-        // 1. Seed IPS clinical sections including active problems, allergies, medications, immunizations, and procedures
-        ipsController.seedPatientIpsData(
-                new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService.IpsSeedClinicalSummaryRequest(
+        // 1. Seed only under an explicit facility context.
+        var seed = new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService.IpsSeedClinicalSummaryRequest(
                         patientId,
                         List.of(new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService.IpsClinicalProblemItem(
                                 "44054006", "Type 2 diabetes mellitus", "active", null)),
@@ -4014,11 +4921,31 @@ class HealthCoreDomainSafetyTest {
                         List.of("Metformin 500 mg twice daily"),
                         List.of("Yellow Fever Vaccine — WHO ICVP"),
                         List.of("Laparoscopic appendectomy")
-                ));
+                );
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+        com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> ipsController.seedPatientIpsData(seed));
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> ipsController.generatePatientIpsSummary(patientId, "synthetic-ips-actor", null, null, "RS256", false));
+
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+        assertThrows(java.util.NoSuchElementException.class, () -> ipsController.seedPatientIpsData(seed));
+        assertThrows(java.util.NoSuchElementException.class,
+                () -> ipsController.generatePatientIpsSummary(patientId, "synthetic-ips-actor", null, null, "RS256", false));
+
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        // The legacy constructor must not silently bypass consent evaluation.
+        var noConsentService = new com.opeshealth.healthcore.quickstart.service.InternationalPatientSummaryService(patientService);
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> noConsentService.generateSignedPatientSummary(patientId, "synthetic-ips-actor", null, "RS256"));
+        assertTrue(ipsService.listPatientIpsBundles(patientId).isEmpty());
+        ipsController.seedPatientIpsData(seed);
 
         // 2. Generate Ed25519 (EdDSA) JWS-signed IPS Document Bundle with DEFLATE compression and QR code payloads
         var ed25519Ips = ipsController.generatePatientIpsSummary(
-                patientId, "dr.nshome", null, null, "Ed25519", true
+                patientId, "synthetic-ips-actor", null, null, "Ed25519", true
         ).getBody();
         assertNotNull(ed25519Ips);
         assertEquals("EdDSA", ed25519Ips.signingAlgorithm());
@@ -4032,7 +4959,7 @@ class HealthCoreDomainSafetyTest {
 
         // 3. Generate RS256 JWS-signed IPS Document Bundle
         var rs256Ips = ipsController.generatePatientIpsSummary(
-                patientId, "dr.nshome", null, null, "RS256", false
+                patientId, "synthetic-ips-actor", null, null, "RS256", false
         ).getBody();
         assertNotNull(rs256Ips);
         assertEquals("RS256", rs256Ips.signingAlgorithm());
@@ -4060,6 +4987,36 @@ class HealthCoreDomainSafetyTest {
         assertEquals(200, ipsController.getIpsBundleQrPng(ed25519Ips.documentBundleId()).getStatusCode().value());
         assertEquals(2, ipsController.listPatientIpsBundles(patientId).getBody().size());
         assertEquals(2, ((List<?>) ipsController.getPublicIpsJwks().getBody().get("keys")).size());
+
+        // A signed token does not authorize a different facility to retrieve decoded clinical data.
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(UUID.randomUUID());
+        assertThrows(java.util.NoSuchElementException.class,
+                () -> ipsController.getSignedIpsBundle(ed25519Ips.documentBundleId()));
+        assertThrows(java.util.NoSuchElementException.class,
+                () -> ipsController.getIpsBundleQrSvg(ed25519Ips.documentBundleId()));
+        assertThrows(java.util.NoSuchElementException.class,
+                () -> ipsController.getIpsBundleQrPng(ed25519Ips.documentBundleId()));
+        assertThrows(java.util.NoSuchElementException.class,
+                () -> ipsController.listPatientIpsBundles(patientId));
+        var foreign = ipsController.verifySignedIpsBundle(
+                Map.of("jwsCompactSignature", rs256Ips.jwsCompactSignature())).getBody();
+        assertNotNull(foreign);
+        assertFalse(foreign.signatureValid());
+        assertNull(foreign.patientId());
+        assertNull(foreign.documentBundleId());
+        assertNull(foreign.decodedIpsBundleJson());
+
+        com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> ipsController.verifySignedIpsBundle(
+                        Map.of("jwsCompactSignature", rs256Ips.jwsCompactSignature())));
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        assertEquals(2, ipsController.listPatientIpsBundles(patientId).getBody().size());
+        } finally {
+            priorFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
     }
 
     @Test
@@ -4073,6 +5030,8 @@ class HealthCoreDomainSafetyTest {
         var consentController = new com.opeshealth.healthcore.quickstart.web.ConsentController(consentService);
 
         UUID facilityId = UUID.randomUUID();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
         UUID patientId = UUID.randomUUID();
 
         // 1. Register an HL7 FHIR R4 Consent directive from raw FHIR R4 Consent JSON restricting HIV, PSY, and ETH
@@ -4219,19 +5178,34 @@ class HealthCoreDomainSafetyTest {
         ).getBody();
         assertNotNull(revokedConsent);
         assertEquals("inactive", revokedConsent.status());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
+    }
+
+    private static java.nio.file.Path mobileContractRepositoryRoot(java.nio.file.Path workingDirectory) {
+        java.nio.file.Path current = workingDirectory.toAbsolutePath().normalize();
+        for (java.nio.file.Path candidate : java.util.List.of(current, current.resolve("..").normalize())) {
+            if (java.nio.file.Files.isDirectory(candidate.resolve("healthcore-mobile-kmp/healthcore-mobile-sdk/src/commonMain"))) {
+                return candidate;
+            }
+        }
+        throw new AssertionError("Cannot locate HealthCore mobile source from " + current);
+    }
+
+    @Test
+    void mobileSourceContractResolvesFromRepositoryAndQuickstartDirectories() {
+        java.nio.file.Path root = mobileContractRepositoryRoot(java.nio.file.Path.of(""));
+        assertEquals(root, mobileContractRepositoryRoot(root));
+        assertEquals(root, mobileContractRepositoryRoot(root.resolve("healthcore-quickstart-host")));
     }
 
     @Test
     void kmpDataSyncManagerAndSqlDelightSchemaOfflineQueueAndConflictResolutionContractVerified() throws Exception {
-        java.nio.file.Path sqPath = java.nio.file.Path.of(
-                "..", "healthcore-mobile-kmp", "healthcore-mobile-sdk",
-                "src", "commonMain", "sqldelight", "com", "opeshealth", "healthcore", "mobile", "db", "HealthCoreOffline.sq");
-        if (!java.nio.file.Files.exists(sqPath)) {
-            sqPath = java.nio.file.Path.of(
-                    "healthcore-mobile-kmp", "healthcore-mobile-sdk",
-                    "src", "commonMain", "sqldelight", "com", "opeshealth", "healthcore", "mobile", "db", "HealthCoreOffline.sq");
-        }
-        assertTrue(java.nio.file.Files.exists(sqPath));
+        java.nio.file.Path commonMain = mobileContractRepositoryRoot(java.nio.file.Path.of(""))
+                .resolve("healthcore-mobile-kmp/healthcore-mobile-sdk/src/commonMain");
+        java.nio.file.Path sqPath = commonMain.resolve("sqldelight/com/opeshealth/healthcore/mobile/db/HealthCoreOffline.sq");
+        assertTrue(java.nio.file.Files.isRegularFile(sqPath), "Missing SQLDelight source: " + sqPath);
         String sqContent = java.nio.file.Files.readString(sqPath);
         assertTrue(sqContent.contains("CREATE TABLE local_fhir_resource"));
         assertTrue(sqContent.contains("CREATE TABLE local_fhir_sync_queue"));
@@ -4240,8 +5214,8 @@ class HealthCoreDomainSafetyTest {
         assertTrue(sqContent.contains("coalescePendingFhirSyncQueuePayload:"));
         assertTrue(sqContent.contains("resolveFhirSyncConflict:"));
 
-        java.nio.file.Path managerPath = sqPath.getParent().resolve("../../../../../../../../kotlin/com/opeshealth/healthcore/mobile/sync/DataSyncManager.kt").normalize();
-        assertTrue(java.nio.file.Files.exists(managerPath));
+        java.nio.file.Path managerPath = commonMain.resolve("kotlin/com/opeshealth/healthcore/mobile/sync/DataSyncManager.kt");
+        assertTrue(java.nio.file.Files.isRegularFile(managerPath), "Missing Kotlin source: " + managerPath);
         String managerSource = java.nio.file.Files.readString(managerPath);
         assertTrue(managerSource.contains("class DataSyncManager"));
         assertTrue(managerSource.contains("fun enqueueOfflineFhirResource"));
@@ -4265,210 +5239,315 @@ class HealthCoreDomainSafetyTest {
         UUID patientId = UUID.randomUUID();
 
         // 1. SMART Health Links (shlink:/) — AES-256-GCM encryption, passcode manifest, decryption & revocation
-        var shlController = new com.opeshealth.healthcore.quickstart.web.SmartHealthLinkController(
-                new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService(auditLogging));
-        var shlCreated = shlController.createSmartHealthLink(
-                "https://healthcore.opeshealthsystems.com",
-                new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.CreateSmartHealthLinkRequest(
-                        facilityId, patientId, "Emergency Travel IPS", "994411", true, 48, 5,
-                        List.of(new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.ShlFileInput(
-                                "application/fhir+json", "ips.json", "{\"resourceType\":\"Bundle\",\"type\":\"document\"}"))
-                )).getBody();
-        assertNotNull(shlCreated);
-        assertTrue(shlCreated.shlinkUri().startsWith("shlink:/"));
-        assertThrows(SecurityException.class, () -> shlController.resolveManifest(
-                shlCreated.shlId(), "https://healthcore.opeshealthsystems.com",
-                new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.ShlManifestRequest("BorderClinic", "WRONG", 0)));
-        var shlManifest = shlController.resolveManifest(
-                shlCreated.shlId(), "https://healthcore.opeshealthsystems.com",
-                new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.ShlManifestRequest("BorderClinic", "994411", 0)).getBody();
-        assertNotNull(shlManifest);
-        assertEquals(1, shlManifest.files().size());
-        var decryptedShl = shlController.decryptFile(
-                shlCreated.shlId(), shlManifest.files().getFirst().fileId(), shlCreated.symmetricKeyBase64Url()).getBody();
-        assertNotNull(decryptedShl);
-        assertTrue(decryptedShl.digestVerified());
-        assertTrue(decryptedShl.plainContent().contains("\"Bundle\""));
-        shlController.revokeSmartHealthLink(shlCreated.shlId(), "Trip ended", "https://healthcore.opeshealthsystems.com");
+        var priorShlFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var shlController = new com.opeshealth.healthcore.quickstart.web.SmartHealthLinkController(
+                    new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService(auditLogging));
+            var shlCreated = shlController.createSmartHealthLink(
+                    "https://healthcore.opeshealthsystems.com",
+                    new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.CreateSmartHealthLinkRequest(
+                            facilityId, patientId, "Emergency Travel IPS", "994411", true, 48, 5,
+                            List.of(new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.ShlFileInput(
+                                    "application/fhir+json", "ips.json", "{\"resourceType\":\"Bundle\",\"type\":\"document\"}"))
+                    )).getBody();
+            assertNotNull(shlCreated);
+            assertTrue(shlCreated.shlinkUri().startsWith("shlink:/"));
+            assertThrows(SecurityException.class, () -> shlController.resolveManifest(
+                    shlCreated.shlId(), "https://healthcore.opeshealthsystems.com",
+                    new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.ShlManifestRequest("BorderClinic", "WRONG", 0)));
+            var shlManifest = shlController.resolveManifest(
+                    shlCreated.shlId(), "https://healthcore.opeshealthsystems.com",
+                    new com.opeshealth.healthcore.quickstart.service.SmartHealthLinkService.ShlManifestRequest("BorderClinic", "994411", 0)).getBody();
+            assertNotNull(shlManifest);
+            assertEquals(1, shlManifest.files().size());
+            var decryptedShl = shlController.decryptFile(
+                    shlCreated.shlId(), shlManifest.files().getFirst().fileId(), shlCreated.symmetricKeyBase64Url()).getBody();
+            assertNotNull(decryptedShl);
+            assertTrue(decryptedShl.digestVerified());
+            assertTrue(decryptedShl.plainContent().contains("\"Bundle\""));
+            shlController.revokeSmartHealthLink(shlCreated.shlId(), "Trip ended", "https://healthcore.opeshealthsystems.com");
+        } finally {
+            priorShlFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
 
         // 2. FHIR Chart Portability (Patient/$everything & Compartment Search)
+        var chartPatients = org.mockito.Mockito.mock(PatientService.class);
+        var chartPatient = new Patient();
+        chartPatient.setId(patientId.toString());
+        var chartMatches = new Bundle().setTotal(1);
+        chartMatches.addEntry().setResource(chartPatient);
+        org.mockito.Mockito.when(chartPatients.searchFhirBundle(org.mockito.ArgumentMatchers.any()))
+                .thenAnswer(invocation -> {
+                    PatientService.PatientSearchCriteria criteria = invocation.getArgument(0);
+                    return facilityId.equals(criteria.facilityId()) && patientId.equals(criteria.id())
+                            ? chartMatches : new Bundle().setTotal(0);
+                });
         var portabilityController = new com.opeshealth.healthcore.quickstart.web.FhirChartPortabilityController(
-                new com.opeshealth.healthcore.quickstart.service.FhirChartPortabilityService(null, null, null, consentService, auditLogging));
-        var everythingResp = portabilityController.exportPatientEverything(patientId, "dr.nshome", null, null, null, null).getBody();
-        assertNotNull(everythingResp);
-        assertEquals("Patient/$everything", everythingResp.scope());
-        assertTrue(everythingResp.fhirBundleJson().contains("\"resourceType\": \"Bundle\""));
+                new com.opeshealth.healthcore.quickstart.service.FhirChartPortabilityService(chartPatients, null, null, consentService, auditLogging));
+        var previousChartFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            assertEquals(403, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> portabilityController.exportPatientEverything(patientId, "dr.nshome", null, null, null, null))
+                    .getStatusCode().value());
+            org.mockito.Mockito.verifyNoInteractions(chartPatients);
 
-        // 3. Federated HIE Exchange (UDAP / TEFCA Trust Anchors / IHE XCPD & XCA)
+            UUID foreignChartFacility = UUID.randomUUID();
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(foreignChartFacility);
+            assertThrows(java.util.NoSuchElementException.class,
+                    () -> portabilityController.exportPatientEverything(patientId, "dr.nshome", null, null, null, null));
+
+            com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+            var everythingResp = portabilityController.exportPatientEverything(patientId, "dr.nshome", null, null, null, null).getBody();
+            assertNotNull(everythingResp);
+            assertEquals("Patient/$everything", everythingResp.scope());
+            assertTrue(everythingResp.fhirBundleJson().contains("\"resourceType\": \"Bundle\""));
+            assertEquals(patientId, everythingResp.patientId());
+            assertEquals(1, everythingResp.totalResourcesExported());
+            assertEquals(1, everythingResp.resourceCountsByType().get("Patient").intValue());
+
+            var chartScope = org.mockito.ArgumentCaptor.forClass(PatientService.PatientSearchCriteria.class);
+            org.mockito.Mockito.verify(chartPatients, org.mockito.Mockito.times(2)).searchFhirBundle(chartScope.capture());
+            assertEquals(foreignChartFacility, chartScope.getAllValues().get(0).facilityId());
+            assertEquals(facilityId, chartScope.getAllValues().get(1).facilityId());
+            assertTrue(chartScope.getAllValues().stream().allMatch(criteria -> patientId.equals(criteria.id())));
+        } finally {
+            previousChartFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
+
+        // 3. Federated HIE: an unconfigured transport must not fabricate clinical evidence.
         var hieController = new com.opeshealth.healthcore.quickstart.web.FederatedHieExchangeController(
                 new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService(auditLogging));
-        var udapClient = hieController.registerUdapClient(
-                new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService.UdapClientRegistrationRequest(
-                        "2.16.120.1.100.1", "Douala EHR Gateway", "hdr.payload.sig", "https://ehr.local/cb",
-                        java.util.Set.of("system/Patient.rs"), "TREAT")).getBody();
-        assertNotNull(udapClient);
-        var xcpd = hieController.discoverPatientAcrossCommunities(
-                new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService.XcpdPatientDiscoveryRequest(
-                        facilityId, "Mbarga", "Clarisse", "1988-03-19", "female", "CM-ID-001", "TREAT", List.of())).getBody();
-        assertNotNull(xcpd);
-        assertTrue(xcpd.matchedCommunitiesCount() >= 2);
-        var firstMatch = xcpd.matches().getFirst();
-        var xcaQuery = hieController.queryCrossCommunityDocuments(
-                new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService.XcaDocumentQueryRequest(
-                        facilityId, firstMatch.communityOid(), firstMatch.remotePatientId(), "TREAT", "60591-5", null)).getBody();
-        assertNotNull(xcaQuery);
-        assertEquals(1, xcaQuery.documents().size());
-        var xcaDoc = hieController.retrieveCrossCommunityDocument(
-                firstMatch.communityOid(), xcaQuery.documents().getFirst().documentUniqueId()).getBody();
-        assertNotNull(xcaDoc);
-        assertEquals(64, xcaDoc.sha256Checksum().length());
+        assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> hieController.listTrustAnchors()).getStatusCode().value());
+        assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> hieController.registerUdapClient(
+                        new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService.UdapClientRegistrationRequest(
+                                "1.2.3.4", "Synthetic Gateway", "hdr.payload.sig", "https://example.invalid/cb",
+                                java.util.Set.of("system/Patient.rs"), "TREAT"))).getStatusCode().value());
+        assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> hieController.discoverPatientAcrossCommunities(
+                        new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService.XcpdPatientDiscoveryRequest(
+                                facilityId, "Synthetic", "Patient", "2000-01-01", null, null, "TREAT", List.of("1.2.3.4")))).getStatusCode().value());
+        assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> hieController.queryCrossCommunityDocuments(
+                        new com.opeshealth.healthcore.quickstart.service.FederatedHieExchangeService.XcaDocumentQueryRequest(
+                                facilityId, "1.2.3.4", "synthetic-patient", "TREAT", "60591-5", null))).getStatusCode().value());
+        assertEquals(503, assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                () -> hieController.retrieveCrossCommunityDocument("1.2.3.4", "synthetic-document")).getStatusCode().value());
 
         // 4. Clinical Quality Measures (eCQM / $evaluate-measure)
-        var cqmController = new com.opeshealth.healthcore.quickstart.web.ClinicalQualityMeasureController(
-                new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService(auditLogging));
-        var cqmEval = cqmController.evaluateMeasure(
-                "CMS122-HBA1C-CONTROL",
-                new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.EvaluateMeasureRequest(
-                        facilityId, java.time.LocalDate.of(2026, 1, 1), java.time.LocalDate.of(2026, 12, 31), "summary",
-                        List.of(
-                                new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.PatientMeasureEvidence(
-                                        UUID.randomUUID(), true, false, false, 6.3, null, "URBAN"),
-                                new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.PatientMeasureEvidence(
-                                        UUID.randomUUID(), true, false, false, 8.4, null, "URBAN"),
-                                new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.PatientMeasureEvidence(
-                                        UUID.randomUUID(), true, true, false, 9.2, null, "URBAN")
-                        ))).getBody();
-        assertNotNull(cqmEval);
-        assertEquals(2, cqmEval.denominatorCount());
-        assertEquals(1, cqmEval.numeratorCount());
-        assertEquals(50.0, cqmEval.performanceScorePercent());
-        assertTrue(cqmEval.fhirMeasureReportJson().contains("\"MeasureReport\""));
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var cqmController = new com.opeshealth.healthcore.quickstart.web.ClinicalQualityMeasureController(
+                    new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService(auditLogging));
+            var cqmEval = cqmController.evaluateMeasure(
+                    "CMS122-HBA1C-CONTROL",
+                    new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.EvaluateMeasureRequest(
+                            facilityId, java.time.LocalDate.of(2026, 1, 1), java.time.LocalDate.of(2026, 12, 31), "summary",
+                            List.of(
+                                    new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.PatientMeasureEvidence(
+                                            UUID.randomUUID(), true, false, false, 6.3, null, "URBAN"),
+                                    new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.PatientMeasureEvidence(
+                                            UUID.randomUUID(), true, false, false, 8.4, null, "URBAN"),
+                                    new com.opeshealth.healthcore.quickstart.service.ClinicalQualityMeasureService.PatientMeasureEvidence(
+                                            UUID.randomUUID(), true, true, false, 9.2, null, "URBAN")
+                            ))).getBody();
+            assertNotNull(cqmEval);
+            assertEquals(2, cqmEval.denominatorCount());
+            assertEquals(1, cqmEval.numeratorCount());
+            assertEquals(50.0, cqmEval.performanceScorePercent());
+            assertTrue(cqmEval.fhirMeasureReportJson().contains("\"MeasureReport\""));
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
 
         // 5. Omnichannel Patient Messaging & USSD Recall Engine
         var msgController = new com.opeshealth.healthcore.quickstart.web.PatientMessagingController(
                 new com.opeshealth.healthcore.quickstart.service.PatientMessagingService(auditLogging));
-        var msgSent = msgController.sendMessage(
-                new com.opeshealth.healthcore.quickstart.service.PatientMessagingService.SendPatientMessageRequest(
-                        facilityId, patientId,
-                        com.opeshealth.healthcore.quickstart.service.PatientMessagingService.MessagingChannel.WHATSAPP,
-                        com.opeshealth.healthcore.quickstart.service.PatientMessagingService.MessageTemplateCode.EPI_IMMUNIZATION_RECALL,
-                        "fr", "+237670112233", Map.of("vaccine", "Yellow Fever"), null, false)).getBody();
-        assertNotNull(msgSent);
-        assertTrue(msgSent.renderedBody().contains("PEV"));
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            assertThrows(IllegalStateException.class, () -> msgController.sendMessage(
+                    new com.opeshealth.healthcore.quickstart.service.PatientMessagingService.SendPatientMessageRequest(
+                            facilityId, patientId,
+                            com.opeshealth.healthcore.quickstart.service.PatientMessagingService.MessagingChannel.WHATSAPP,
+                            com.opeshealth.healthcore.quickstart.service.PatientMessagingService.MessageTemplateCode.EPI_IMMUNIZATION_RECALL,
+                            "fr", "+237670112233", Map.of("vaccine", "Yellow Fever"), null, false)));
+            assertThrows(IllegalStateException.class, () -> msgController.listPatientMessages(patientId));
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
         var ussdResp = msgController.handleUssdSession(
                 new com.opeshealth.healthcore.quickstart.service.PatientMessagingService.UssdSessionRequest("sess-1", "+237670112233", "")).getBody();
         assertNotNull(ussdResp);
         assertFalse(ussdResp.endSession());
+        var ussdUnavailable = msgController.handleUssdSession(
+                new com.opeshealth.healthcore.quickstart.service.PatientMessagingService.UssdSessionRequest("sess-1", "+237670112233", "3")).getBody();
+        assertNotNull(ussdUnavailable);
+        assertTrue(ussdUnavailable.endSession());
+        assertTrue(ussdUnavailable.menuText().contains("unavailable"));
 
         // 6. Longitudinal CarePlan, Goal & Care-Gap Closure Engine
         var carePlanController = new com.opeshealth.healthcore.quickstart.web.CarePlanPathwayController(
                 new com.opeshealth.healthcore.quickstart.service.CarePlanPathwayService(auditLogging));
-        var carePlan = carePlanController.enrollPatient(
-                new com.opeshealth.healthcore.quickstart.service.CarePlanPathwayService.EnrollCarePlanRequest(
-                        facilityId, patientId,
-                        com.opeshealth.healthcore.quickstart.service.CarePlanPathwayService.ClinicalPathwayCode.DIABETES_T2,
-                        "dr.nshome", java.time.LocalDate.of(2026, 1, 1))).getBody();
-        assertNotNull(carePlan);
-        var gaps = carePlanController.evaluateCareGaps(patientId, "2026-06-01").getBody();
-        assertNotNull(gaps);
-        assertTrue(gaps.overdueCareGapsCount() >= 1);
+        var previousCarePlanFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var carePlan = carePlanController.enrollPatient(
+                    new com.opeshealth.healthcore.quickstart.service.CarePlanPathwayService.EnrollCarePlanRequest(
+                            facilityId, patientId,
+                            com.opeshealth.healthcore.quickstart.service.CarePlanPathwayService.ClinicalPathwayCode.DIABETES_T2,
+                            "dr.nshome", java.time.LocalDate.of(2026, 1, 1))).getBody();
+            assertNotNull(carePlan);
+            var gaps = carePlanController.evaluateCareGaps(patientId, "2026-06-01").getBody();
+            assertNotNull(gaps);
+            assertTrue(gaps.overdueCareGapsCount() >= 1);
+        } finally {
+            previousCarePlanFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
 
         // 7. Radiology DICOM MWL, MPPS & Closed-Loop Critical Findings Escalation
-        var radController = new com.opeshealth.healthcore.quickstart.web.RadiologyWorklistController(
-                new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService(auditLogging, subscriptions));
-        var mwlOrder = radController.scheduleOrder(
-                new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.ScheduleImagingOrderRequest(
-                        facilityId, patientId, "dr.ed",
-                        com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.ImagingModality.CT,
-                        "71260", "CT Chest Angiogram", "CHEST", "Rule out PE", "CT_SCANNER_1", true)).getBody();
-        assertNotNull(mwlOrder);
-        radController.updateMpps(mwlOrder.orderId(),
-                new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.MppsUpdateRequest(
-                        com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.MppsStatus.COMPLETED, "tech.1", 4, 320));
-        var radReport = radController.signReport(
-                new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.RadiologyReportSignOffRequest(
-                        mwlOrder.orderId(), "dr.rad", "Saddle embolus seen", "Acute saddle pulmonary embolism",
-                        true, "PULMONARY_EMBOLISM", false)).getBody();
-        assertNotNull(radReport);
-        assertEquals(1, radController.listUnacknowledgedCritical().getBody().size());
-        var ackReport = radController.acknowledgeCriticalFinding(radReport.reportId(), "dr.ed").getBody();
-        assertNotNull(ackReport);
-        assertEquals("ACKNOWLEDGED_CLOSED_LOOP", ackReport.acknowledgmentStatus());
+        var priorRadiologyFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var radController = new com.opeshealth.healthcore.quickstart.web.RadiologyWorklistController(
+                    new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService(auditLogging, subscriptions));
+            var mwlOrder = radController.scheduleOrder(
+                    new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.ScheduleImagingOrderRequest(
+                            facilityId, patientId, "dr.ed",
+                            com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.ImagingModality.CT,
+                            "71260", "CT Chest Angiogram", "CHEST", "Rule out PE", "CT_SCANNER_1", true)).getBody();
+            assertNotNull(mwlOrder);
+            radController.updateMpps(mwlOrder.orderId(),
+                    new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.MppsUpdateRequest(
+                            com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.MppsStatus.COMPLETED, "tech.1", 4, 320));
+            var radReport = radController.signReport(
+                    new com.opeshealth.healthcore.quickstart.service.RadiologyWorklistService.RadiologyReportSignOffRequest(
+                            mwlOrder.orderId(), "dr.rad", "Saddle embolus seen", "Acute saddle pulmonary embolism",
+                            true, "PULMONARY_EMBOLISM", false)).getBody();
+            assertNotNull(radReport);
+            assertEquals(1, radController.listUnacknowledgedCritical().getBody().size());
+            var ackReport = radController.acknowledgeCriticalFinding(radReport.reportId(), "dr.ed").getBody();
+            assertNotNull(ackReport);
+            assertEquals("ACKNOWLEDGED_CLOSED_LOOP", ackReport.acknowledgmentStatus());
+        } finally {
+            priorRadiologyFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
 
         // 8. Clinical Research, Dynamic eConsent & HIPAA Safe-Harbor OMOP CDM v5.4 Export
-        var researchController = new com.opeshealth.healthcore.quickstart.web.ClinicalResearchOmopController(
-                new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService(auditLogging));
-        researchController.signEConsent(
-                new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService.ResearchEConsentRequest(
-                        facilityId, patientId, "OPES-CARDIO-2026", true, true, null));
-        var omopExport = researchController.exportOmopCdm(
-                "OPES-CARDIO-2026",
-                List.of(new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService.CandidateResearchPatient(
-                        patientId, 94, "female", java.util.Set.of("I10", "E11.9"), 7.2, java.time.LocalDate.of(2026, 5, 10)))).getBody();
-        assertNotNull(omopExport);
-        assertEquals(1, omopExport.consentedSubjectsExported());
-        assertEquals(2, omopExport.conditionOccurrenceTable().size());
+        var previousResearchFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var researchController = new com.opeshealth.healthcore.quickstart.web.ClinicalResearchOmopController(
+                    new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService(auditLogging));
+            researchController.registerStudy(new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService.ResearchStudyProtocol(
+                    "OPES-CARDIO-2026", "Synthetic study", "SYNTHETIC-ONLY", 18, 100,
+                    java.util.Set.of("I10", "E11"), java.util.Set.of("C00", "C99"), true));
+            researchController.signEConsent(
+                    new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService.ResearchEConsentRequest(
+                            facilityId, patientId, "OPES-CARDIO-2026", true, true, "synthetic-signature-evidence"));
+            var omopExport = researchController.exportOmopCdm(
+                    "OPES-CARDIO-2026",
+                    List.of(new com.opeshealth.healthcore.quickstart.service.ClinicalResearchOmopService.CandidateResearchPatient(
+                            patientId, 94, "female", java.util.Set.of("I10", "E11.9"), 7.2, java.time.LocalDate.of(2026, 5, 10)))).getBody();
+            assertNotNull(omopExport);
+            assertEquals(1, omopExport.consentedSubjectsExported());
+            assertEquals(2, omopExport.conditionOccurrenceTable().size());
+            assertEquals("UNVERIFIED_PSEUDONYMIZED_PREVIEW", omopExport.deidentificationStandard());
+        } finally {
+            previousResearchFacility.ifPresentOrElse(
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId,
+                    com.opeshealth.healthcore.security.tenant.FacilityContext::clear);
+        }
 
         // 9. Resumable Chunked Encrypted Offline Media Sync
-        var mediaController = new com.opeshealth.healthcore.quickstart.web.OfflineMediaSyncController(
-                new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService(auditLogging));
-        byte[] chunk0 = "encrypted-wound-part-1-".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        byte[] chunk1 = "encrypted-wound-part-2".getBytes(java.nio.charset.StandardCharsets.UTF_8);
-        var initMedia = mediaController.initiateUpload(
-                new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService.InitMediaUploadRequest(
-                        facilityId, patientId, "kmp-android-01", "wound.jpg.enc", "image/jpeg", "WOUND_PHOTO",
-                        2, chunk0.length + chunk1.length, null, true)).getBody();
-        assertNotNull(initMedia);
-        mediaController.uploadChunk(initMedia.uploadId(),
-                new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService.MediaChunkUploadRequest(
-                        0, java.util.Base64.getEncoder().encodeToString(chunk0), null));
-        mediaController.uploadChunk(initMedia.uploadId(),
-                new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService.MediaChunkUploadRequest(
-                        1, java.util.Base64.getEncoder().encodeToString(chunk1), null));
-        var completedMedia = mediaController.completeUpload(initMedia.uploadId()).getBody();
-        assertNotNull(completedMedia);
-        assertEquals("COMPLETED_VERIFIED", completedMedia.status());
-        assertNotNull(completedMedia.fhirDocumentReferenceId());
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var mediaController = new com.opeshealth.healthcore.quickstart.web.OfflineMediaSyncController(
+                    new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService(auditLogging));
+            byte[] chunk0 = "encrypted-wound-part-1-".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            byte[] chunk1 = "encrypted-wound-part-2".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            var initMedia = mediaController.initiateUpload(
+                    new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService.InitMediaUploadRequest(
+                            facilityId, patientId, "kmp-android-01", "wound.jpg.enc", "image/jpeg", "WOUND_PHOTO",
+                            2, chunk0.length + chunk1.length, null, true)).getBody();
+            assertNotNull(initMedia);
+            mediaController.uploadChunk(initMedia.uploadId(),
+                    new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService.MediaChunkUploadRequest(
+                            0, java.util.Base64.getEncoder().encodeToString(chunk0), null));
+            mediaController.uploadChunk(initMedia.uploadId(),
+                    new com.opeshealth.healthcore.quickstart.service.OfflineMediaSyncService.MediaChunkUploadRequest(
+                            1, java.util.Base64.getEncoder().encodeToString(chunk1), null));
+            var completedMedia = mediaController.completeUpload(initMedia.uploadId()).getBody();
+            assertNotNull(completedMedia);
+            assertEquals("COMPLETED_VERIFIED", completedMedia.status());
+            assertNotNull(completedMedia.fhirDocumentReferenceId());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
 
-        // 10. Payer Clearinghouse, EDI X12 837/835 & Denial Appeals
+        // 10. Payer Clearinghouse: reject unverified submission, remittance and appeal evidence.
         var clearinghouseController = new com.opeshealth.healthcore.quickstart.web.PayerClearinghouseController(
                 new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService(auditLogging));
-        var claim = clearinghouseController.submitClaim(
-                new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.ClaimSubmissionRequest(
-                        facilityId, patientId, "PAYER-CNPS", "MEM-8821", "837P", "NPI-123456",
-                        java.time.LocalDate.now(), List.of("I10"),
-                        List.of(new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.ClaimServiceLine(
-                                "99214", "Cardiology Follow-up", 1, 25000L)),
-                        "XAF")).getBody();
-        assertNotNull(claim);
-        assertTrue(claim.scrubbingResult().passed());
-        assertTrue(claim.ediX12837Payload().contains("ST*837*"));
-        var denied = clearinghouseController.reconcileRemittance(
-                new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.Edi835RemittanceRequest(
-                        claim.claimId(), "TR-835-01", 0L, 25000L, "96", "N130", "DENIED")).getBody();
-        assertNotNull(denied);
-        assertTrue(denied.fhirExplanationOfBenefitJson().contains("\"ExplanationOfBenefit\""));
-        var appealed = clearinghouseController.appealClaim(
-                claim.claimId(),
-                new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.ClaimAppealRequest(
-                        "billing.lead", "Attached specialist referral and signed ECG clinical documentation.", List.of("DocumentReference/1"))).getBody();
-        assertNotNull(appealed);
-        assertEquals("APPEAL_SUBMITTED", appealed.status());
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var submissionUnavailable = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> clearinghouseController.submitClaim(
+                            new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.ClaimSubmissionRequest(
+                                    facilityId, patientId, "PAYER-SYNTHETIC", "MEM-SYNTHETIC", "837P", "LICENSE-SYNTHETIC",
+                                    java.time.LocalDate.now(), List.of("I10"),
+                                    List.of(new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.ClaimServiceLine(
+                                            "99214", "Synthetic follow-up", 1, 25000L)), "XAF")));
+            assertEquals(503, submissionUnavailable.getStatusCode().value());
+            UUID syntheticClaim = UUID.randomUUID();
+            var remittanceUnavailable = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> clearinghouseController.reconcileRemittance(
+                            new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.Edi835RemittanceRequest(
+                                    syntheticClaim, "TR-SYNTHETIC", 0L, 25000L, "96", "N130", "DENIED")));
+            assertEquals(503, remittanceUnavailable.getStatusCode().value());
+            var appealUnavailable = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> clearinghouseController.appealClaim(syntheticClaim,
+                            new com.opeshealth.healthcore.quickstart.service.PayerClearinghouseService.ClaimAppealRequest(
+                                    "synthetic-actor", "Synthetic supporting documentation.", List.of("DocumentReference/1"))));
+            assertEquals(503, appealUnavailable.getStatusCode().value());
+            var historyUnavailable = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> clearinghouseController.listClaims(null));
+            assertEquals(503, historyUnavailable.getStatusCode().value());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
 
         // 11. Integration DLQ & Webhook/MLLP Replay Management
-        var dlqController = new com.opeshealth.healthcore.quickstart.web.IntegrationDlqReplayController(
-                new com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService(auditLogging));
-        var dlqEntry = dlqController.recordDeadLetter(
-                new com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService.RecordDeadLetterRequest(
-                        facilityId,
-                        com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService.IntegrationChannelType.FHIR_SUBSCRIPTION_WEBHOOK,
-                        "https://regional-hie.local/webhook", "Observation", "obs-99", "corr-1", "{}", 503, "Downstream 503")).getBody();
-        assertNotNull(dlqEntry);
-        var bulkReplay = dlqController.replayBulk(
-                com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService.IntegrationChannelType.FHIR_SUBSCRIPTION_WEBHOOK,
-                "ops.admin").getBody();
-        assertNotNull(bulkReplay);
-        assertEquals(1, bulkReplay.succeededCount());
+        var dlqService = new com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService(auditLogging);
+        var dlqController = new com.opeshealth.healthcore.quickstart.web.IntegrationDlqReplayController(dlqService);
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
+        try {
+            var dlqEntry = dlqController.recordDeadLetter(
+                    new com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService.RecordDeadLetterRequest(
+                            facilityId,
+                            com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService.IntegrationChannelType.FHIR_SUBSCRIPTION_WEBHOOK,
+                            "https://regional-hie.local/webhook", "Observation", "obs-99", "corr-1", "{}", 503, "Downstream 503")).getBody();
+            assertNotNull(dlqEntry);
+            var unavailable = assertThrows(org.springframework.web.server.ResponseStatusException.class,
+                    () -> dlqController.replayBulk(
+                            com.opeshealth.healthcore.quickstart.service.IntegrationDlqReplayService.IntegrationChannelType.FHIR_SUBSCRIPTION_WEBHOOK,
+                            "ops.admin"));
+            assertEquals(503, unavailable.getStatusCode().value());
+            assertEquals(dlqEntry, dlqService.getDeadLetter(dlqEntry.dlqId()));
+            assertEquals("DEAD_LETTER_OPEN", dlqService.getDeadLetter(dlqEntry.dlqId()).status());
+            assertEquals(0, dlqService.getDeadLetter(dlqEntry.dlqId()).replayAttempts());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        }
 
         // 12. Multi-Tenant SaaS Onboarding & Feature-Flag Governance
         var tenantController = new com.opeshealth.healthcore.quickstart.web.TenantGovernanceController(

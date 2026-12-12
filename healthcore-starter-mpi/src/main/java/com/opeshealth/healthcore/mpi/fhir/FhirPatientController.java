@@ -17,7 +17,7 @@ import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientIdentifierEntity;
 import com.opeshealth.healthcore.mpi.match.FellegiSunterMatcher.MatchCandidate;
 import com.opeshealth.healthcore.mpi.service.MpiCommandService;
 import com.opeshealth.healthcore.mpi.service.MpiCommandService.RegisterPatientCommand;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.hl7.fhir.r4.model.Address;
@@ -37,6 +37,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.net.URI;
 import java.time.Instant;
@@ -87,6 +88,10 @@ public class FhirPatientController {
     @PreAuthorize("hasAuthority('PERM_patient:write') or hasAuthority('PERM_facility:manage')")
     @Operation(summary = "Register a new patient Golden Record with encrypted National ID blind index")
     public PatientAggregateEntity register(@RequestBody RegisterPatientCommand cmd) {
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility == null || cmd == null || !activeFacility.equals(cmd.facilityId())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Facility scope required");
+        }
         return mpiService.registerPatient(cmd);
     }
 
@@ -99,7 +104,11 @@ public class FhirPatientController {
             @RequestParam LocalDate birthDate,
             @RequestParam String gender,
             @RequestParam(required = false) String phone) {
-        return mpiService.findProbabilisticMatches(familyName, givenName, birthDate, gender, phone);
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility == null) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Facility scope required");
+        }
+        return mpiService.findProbabilisticMatchesInFacility(activeFacility, familyName, givenName, birthDate, gender, phone);
     }
 
     @GetMapping("/api/v1/mpi/patients/fuzzy-search")
@@ -109,7 +118,11 @@ public class FhirPatientController {
             @RequestParam UUID facilityId,
             @RequestParam String query,
             @RequestParam(defaultValue = "20") int limit) {
-        return mpiService.findByFacilityAndFuzzyName(facilityId, query, limit);
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility == null || !activeFacility.equals(facilityId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Facility scope required");
+        }
+        return mpiService.findByFacilityAndFuzzyName(activeFacility, query, limit);
     }
 
     @PostMapping("/api/v1/mpi/patients/merge")
@@ -121,7 +134,11 @@ public class FhirPatientController {
             @RequestParam UUID survivingId,
             @RequestParam String mergedBy,
             @RequestParam(defaultValue = "Duplicate registration") String reason) {
-        return mpiService.mergePatients(facilityId, sourceId, survivingId, mergedBy, reason);
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility == null || !activeFacility.equals(facilityId)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Facility scope required");
+        }
+        return mpiService.mergePatientsInFacility(activeFacility, sourceId, survivingId, mergedBy, reason);
     }
 
     @PostMapping("/api/v1/mpi/patients/unmerge")
@@ -131,7 +148,11 @@ public class FhirPatientController {
             @RequestParam UUID mergeHistoryId,
             @RequestParam String reversedBy,
             @RequestParam(defaultValue = "False positive merge") String reason) {
-        return mpiService.unmergePatients(mergeHistoryId, reversedBy, reason);
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility == null) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Facility scope required");
+        }
+        return mpiService.unmergePatientsInFacility(activeFacility, mergeHistoryId, reversedBy, reason);
     }
 
     @PostMapping(value = "/fhir/r4/Patient", consumes = {"application/fhir+json", "application/json"}, produces = "application/fhir+json")
@@ -140,14 +161,12 @@ public class FhirPatientController {
     public ResponseEntity<String> createFhirPatient(
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @RequestBody String fhirPatientJson) {
+        UUID facilityId = FacilityContext.getFacilityId().orElse(null);
+        if (facilityId == null || (headerFacilityId != null && !facilityId.equals(headerFacilityId))) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         IParser json = FHIR_R4.newJsonParser().setPrettyPrint(true);
         Patient incoming = json.parseResource(Patient.class, fhirPatientJson);
-        UUID facilityId = headerFacilityId != null
-                ? headerFacilityId
-                : FacilityTenantInterceptor.currentFacility();
-        if (facilityId == null) {
-            facilityId = new UUID(0L, 1L);
-        }
 
         RegisterPatientCommand cmd = toRegisterCommand(facilityId, incoming);
         PatientAggregateEntity saved = mpiService.registerPatient(cmd);
@@ -167,11 +186,29 @@ public class FhirPatientController {
     }
 
     @GetMapping(value = "/fhir/r4/Patient/{id}", produces = "application/fhir+json")
+    @PreAuthorize("hasAuthority('PERM_patient:read')")
     @Operation(summary = "Read HL7 FHIR R4 Patient resource with ETag")
     public ResponseEntity<String> readFhirPatient(@PathVariable UUID id) {
-        PatientAggregateEntity entity = patientRepository.findById(id)
-                .map(mpiService::resolveSurviving)
+        UUID facilityId = FacilityContext.getFacilityId().orElse(null);
+        if (facilityId == null) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        PatientAggregateEntity entity = patientRepository.findByIdAndFacilityId(id, facilityId)
+                .filter(patient -> facilityId.equals(patient.getFacilityId()) && id.equals(patient.getId()))
                 .orElse(null);
+        if (entity != null) {
+            UUID pointer = entity.getSurvivingPatientId();
+            if (entity.isGoldenRecord()) {
+                if (pointer != null) return ResponseEntity.notFound().build();
+            } else {
+                if (pointer == null || id.equals(pointer)) return ResponseEntity.notFound().build();
+                entity = patientRepository.findByIdAndFacilityId(pointer, facilityId)
+                        .filter(patient -> facilityId.equals(patient.getFacilityId()) && pointer.equals(patient.getId())
+                                && patient.isActive() && patient.isGoldenRecord()
+                                && patient.getSurvivingPatientId() == null)
+                        .orElse(null);
+            }
+        }
         if (entity == null) {
             return ResponseEntity.notFound().build();
         }
@@ -196,7 +233,13 @@ public class FhirPatientController {
             @PathVariable UUID id,
             @RequestHeader(value = "If-Match", required = false) String ifMatch,
             @RequestBody String fhirPatientJson) {
-        PatientAggregateEntity entity = patientRepository.findById(id).orElse(null);
+        UUID facilityId = FacilityContext.getFacilityId().orElse(null);
+        if (facilityId == null) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
+        PatientAggregateEntity entity = patientRepository.findByIdAndFacilityId(id, facilityId)
+                .filter(patient -> facilityId.equals(patient.getFacilityId()) && id.equals(patient.getId()))
+                .orElse(null);
         if (entity == null) {
             return ResponseEntity.notFound().build();
         }
@@ -409,7 +452,7 @@ public class FhirPatientController {
         String middle = null;
         if (!incoming.getName().isEmpty()) {
             HumanName hn = incoming.getNameFirstRep();
-            if (!hn.getPrefix().isEmpty()) prefix = hn.getPrefixAsSingleText();
+            if (!hn.getPrefix().isEmpty()) prefix = FhirNameText.prefixes(hn);
             if (hn.hasFamily()) family = hn.getFamily();
             List<StringType> givens = hn.getGiven();
             if (!givens.isEmpty()) {
@@ -471,7 +514,7 @@ public class FhirPatientController {
         if (!incoming.getContact().isEmpty()) {
             Patient.ContactComponent cc = incoming.getContactFirstRep();
             if (cc.hasName()) {
-                ecName = cc.getName().hasText() ? cc.getName().getText() : cc.getName().getNameAsSingleText();
+                ecName = FhirNameText.display(cc.getName());
             }
             for (ContactPoint cp : cc.getTelecom()) {
                 if (!cp.hasValue()) continue;
@@ -496,7 +539,7 @@ public class FhirPatientController {
     private static void applyFhirUpdates(PatientAggregateEntity entity, Patient incoming) {
         if (!incoming.getName().isEmpty()) {
             HumanName hn = incoming.getNameFirstRep();
-            if (!hn.getPrefix().isEmpty()) entity.setNamePrefix(hn.getPrefixAsSingleText());
+            if (!hn.getPrefix().isEmpty()) entity.setNamePrefix(FhirNameText.prefixes(hn));
             if (hn.hasFamily()) entity.setFamilyName(hn.getFamily());
             List<StringType> givens = hn.getGiven();
             if (!givens.isEmpty()) {
@@ -567,7 +610,7 @@ public class FhirPatientController {
         if (!incoming.getContact().isEmpty()) {
             Patient.ContactComponent cc = incoming.getContactFirstRep();
             if (cc.hasName()) {
-                demo.setEmergencyContactName(cc.getName().hasText() ? cc.getName().getText() : cc.getName().getNameAsSingleText());
+                demo.setEmergencyContactName(FhirNameText.display(cc.getName()));
             }
             for (ContactPoint cp : cc.getTelecom()) {
                 if (!cp.hasValue()) continue;

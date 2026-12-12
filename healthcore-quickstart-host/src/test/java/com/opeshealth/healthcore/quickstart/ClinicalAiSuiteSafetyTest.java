@@ -12,6 +12,7 @@ package com.opeshealth.healthcore.quickstart;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import com.opeshealth.healthcore.ai.audit.ClinicalAuditLogger;
 import com.opeshealth.healthcore.ai.audit.ClinicalAuditLogger.AuditChainVerificationReport;
 import com.opeshealth.healthcore.ai.audit.ClinicalAuditLogger.AuditEventType;
@@ -1405,11 +1406,20 @@ class ClinicalAiSuiteSafetyTest {
 
     @Test
     void consentServiceAiAssistedProcessingFlagsAndFhirValidationIntegration() {
+        UUID facilityId = UUID.randomUUID();
+        FacilityContext.setFacilityId(facilityId);
+        try {
+            verifyAiConsentAndEncounterValidation(facilityId);
+        } finally {
+            FacilityContext.clear();
+        }
+    }
+
+    private void verifyAiConsentAndEncounterValidation(UUID facilityId) {
         var auditService = new com.opeshealth.healthcore.quickstart.service.FhirAuditLoggingService();
         var consentService = new com.opeshealth.healthcore.quickstart.service.ConsentService(auditService);
         var consentController = new com.opeshealth.healthcore.quickstart.web.ConsentController(consentService);
 
-        UUID facilityId = UUID.randomUUID();
         UUID patientId = UUID.randomUUID();
 
         // 1. Configure granular AI-Assisted Processing flags: opt-in to SUMMARIZATION & CDS, opt-out of PREDICTIVE_ANALYTICS
@@ -1467,10 +1477,10 @@ class ClinicalAiSuiteSafetyTest {
         assertThrows(IllegalStateException.class, () -> consentService.assertFhirResourceAiConsentValid(optedOutObs));
 
         // 4. Validate EncounterService.validateFhirEncounter integration enforces AI consent automatically
-        var encounterRepoProxy = (com.opeshealth.healthcore.quickstart.repository.EncounterRepository)
+        var encounterRepoProxy = (com.opeshealth.healthcore.quickstart.domain.EncounterRepository)
                 java.lang.reflect.Proxy.newProxyInstance(
                         getClass().getClassLoader(),
-                        new Class<?>[]{com.opeshealth.healthcore.quickstart.repository.EncounterRepository.class},
+                        new Class<?>[]{com.opeshealth.healthcore.quickstart.domain.EncounterRepository.class},
                         (proxy, method, args) -> null
                 );
         var encounterService = new com.opeshealth.healthcore.quickstart.service.EncounterService(
@@ -1482,6 +1492,23 @@ class ClinicalAiSuiteSafetyTest {
         standardEncounter.setSubject(new org.hl7.fhir.r4.model.Reference("Patient/" + patientId));
         // Standard FHIR Encounter without AI tags passes cleanly
         assertDoesNotThrow(() -> encounterService.validateFhirEncounter(standardEncounter));
+
+        // The same patient identifier at another facility must not inherit this consent.
+        org.hl7.fhir.r4.model.Encounter scopedAiEncounter = standardEncounter.copy();
+        scopedAiEncounter.getMeta().addTag(new org.hl7.fhir.r4.model.Coding()
+                .setSystem(com.opeshealth.healthcore.quickstart.service.ConsentService.AI_CONSENT_TAG_SYSTEM)
+                .setCode(com.opeshealth.healthcore.quickstart.service.ConsentService.AiProcessingScope.CLINICAL_SUMMARIZATION.code()));
+        assertDoesNotThrow(() -> encounterService.validateFhirEncounter(scopedAiEncounter));
+        FacilityContext.setFacilityId(UUID.randomUUID());
+        try {
+            var foreignOutcome = consentService.validateFhirResourceAiConsent(scopedAiEncounter, Set.of());
+            assertFalse(foreignOutcome.allowed());
+            assertEquals("AI_CONSENT_NOT_GRANTED", foreignOutcome.reasonCode());
+            assertThrows(IllegalStateException.class, () -> encounterService.validateFhirEncounter(scopedAiEncounter));
+        } finally {
+            FacilityContext.setFacilityId(facilityId);
+        }
+        assertDoesNotThrow(() -> encounterService.validateFhirEncounter(scopedAiEncounter));
 
         // Encounter tagged with NOAI security label rejects AI_CDS processing
         org.hl7.fhir.r4.model.Encounter noAiEncounter = standardEncounter.copy();

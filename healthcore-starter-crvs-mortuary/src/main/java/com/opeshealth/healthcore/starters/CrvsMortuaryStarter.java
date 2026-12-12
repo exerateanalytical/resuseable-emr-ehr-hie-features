@@ -14,6 +14,8 @@ import com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.CrvsBirthDeathEn
 import com.opeshealth.healthcore.ops.service.HospitalOpsService;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.CrvsRepository;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -26,17 +28,15 @@ import org.springframework.web.bind.annotation.*;
 import java.util.*;
 
 /**
- * End-to-end Civil Registration and Vital Statistics (CRVS), WHO Medical Certificate
- * of Cause of Death (MCCD), and Mortuary Chain-of-Custody module enforcing ICD-10
- * underlying cause validation (rejecting non-specific terminal mode-of-dying codes
- * as sole underlying cause) and two-witness mortuary release verification.
+ * CRVS and mortuary draft validation. Registration and custody release are unavailable
+ * until authenticated evidence, patient membership, and durable approval workflows exist.
  */
 @AutoConfiguration(after = HospitalOpsAutoConfiguration.class)
 public class CrvsMortuaryStarter {
 
     /**
-     * WHO ICD-10 ill-defined / terminal mode-of-dying codes that cannot serve as the sole
-     * underlying cause of death without an antecedent etiology on Line 1b/1c.
+     * Existing local draft screening list; not a comprehensive or clinically approved
+     * WHO mortality coding rule set.
      */
     private static final Set<String> WHO_MCCD_ILL_DEFINED_SOLE_CODES = Set.of(
             "R99", "I46.9", "R09.2", "R57.9", "R54", "R68.8"
@@ -96,79 +96,67 @@ public class CrvsMortuaryStarter {
         }
 
         /**
-         * Validates a WHO MCCD causal sequence (Line 1a immediate -> Line 1b intermediate -> Line 1c underlying)
-         * against WHO ICD-10 mortality coding rules and registers the civil death record in PostgreSQL.
+         * Non-persistent input screening only. Retains all submitted cause lines and
+         * claimed practitioner/compartment; none is authenticated or certified here.
          */
+        public WhoMccdDeathRegistrationRequest screenDeathDraft(WhoMccdDeathRegistrationRequest req) {
+            Objects.requireNonNull(req, "Death registration request required");
+            UUID facility = FacilityContext.getFacilityId()
+                    .orElseThrow(() -> new AccessDeniedException("Active facility required"));
+            if (!facility.equals(req.facilityId())) {
+                throw new AccessDeniedException("Explicit matching facility required");
+            }
+            if (req.patientId() == null) {
+                throw new IllegalArgumentException("Patient identifier required");
+            }
+            String line1a = screenCode(req.immediateCauseLine1aIcd10());
+            String line1b = screenCode(req.antecedentCauseLine1bIcd10());
+            String line1c = screenCode(req.underlyingCauseLine1cIcd10());
+            if (line1a == null || (line1c != null && line1b == null)) {
+                throw new IllegalArgumentException("Immediate cause required; cause lines must not contain gaps");
+            }
+            String candidate = line1c != null ? line1c : (line1b != null ? line1b : line1a);
+            if (WHO_MCCD_ILL_DEFINED_SOLE_CODES.contains(candidate)) {
+                throw new IllegalArgumentException("Submitted cause requires mortality coding review");
+            }
+            if (req.certifyingPractitionerId() == null || req.certifyingPractitionerId().isBlank()
+                    || req.certifyingPractitionerId().length() > 120) {
+                throw new IllegalArgumentException("Claimed practitioner identifier required");
+            }
+            if (req.mortuaryBayTag() != null && (req.mortuaryBayTag().isBlank() || req.mortuaryBayTag().length() > 48)) {
+                throw new IllegalArgumentException("Invalid submitted compartment");
+            }
+            return new WhoMccdDeathRegistrationRequest(facility, req.patientId(), line1a, line1b, line1c,
+                    req.certifyingPractitionerId(), req.mortuaryBayTag());
+        }
+
+        private static String screenCode(String raw) {
+            if (raw == null || raw.isBlank()) return null;
+            String code = raw.trim().toUpperCase(Locale.ROOT);
+            if (!code.matches("[A-Z][0-9]{2}(\\.[A-Z0-9]{1,4})?")) {
+                throw new IllegalArgumentException("Invalid submitted code syntax");
+            }
+            return code;
+        }
+
         @Transactional
         @ClinicalAudit(action = "CRVS_WHO_MCCD_REGISTER", resourceType = "CrvsBirthDeath")
         public CrvsBirthDeathEntity validateAndRegisterWhoMccdDeath(WhoMccdDeathRegistrationRequest req) {
-            Objects.requireNonNull(req, "WhoMccdDeathRegistrationRequest must not be null");
-            if (req.patientId() == null) {
-                throw new IllegalArgumentException("patientId is required for WHO MCCD death registration");
-            }
-            if (req.immediateCauseLine1aIcd10() == null || req.immediateCauseLine1aIcd10().isBlank()) {
-                throw new IllegalArgumentException("WHO MCCD Line 1a (immediate cause of death ICD-10) is required");
-            }
-
-            String line1a = req.immediateCauseLine1aIcd10().trim().toUpperCase(Locale.ROOT);
-            String line1b = req.antecedentCauseLine1bIcd10() != null ? req.antecedentCauseLine1bIcd10().trim().toUpperCase(Locale.ROOT) : "";
-            String line1c = req.underlyingCauseLine1cIcd10() != null ? req.underlyingCauseLine1cIcd10().trim().toUpperCase(Locale.ROOT) : "";
-
-            String resolvedUnderlying = !line1c.isEmpty() ? line1c : (!line1b.isEmpty() ? line1b : line1a);
-            if (WHO_MCCD_ILL_DEFINED_SOLE_CODES.contains(resolvedUnderlying)) {
-                throw new IllegalArgumentException("WHO MCCD Mortality Rule violation: ICD-10 code '"
-                        + resolvedUnderlying + "' is a terminal mode of dying / ill-defined code and cannot be the sole underlying cause of death. Specify antecedent etiology on Line 1b or 1c.");
-            }
-
-            CrvsBirthDeathEntity entity = new CrvsBirthDeathEntity();
-            entity.setFacilityId(req.facilityId() != null ? req.facilityId() : new UUID(0L, 1L));
-            entity.setPatientId(req.patientId());
-            entity.setEventType("DEATH");
-            entity.setMccdUnderlyingCauseIcd10(resolvedUnderlying);
-            entity.setMortuaryBayTag(req.mortuaryBayTag() != null && !req.mortuaryBayTag().isBlank()
-                    ? req.mortuaryBayTag().trim()
-                    : "MORT-BAY-A1");
-
-            return hospitalOpsService.registerCrvsEvent(entity);
+            screenDeathDraft(req);
+            // The current entity cannot retain the full causal sequence or authenticated
+            // certifier, and requires a certificate number. Do not invent one or drop evidence.
+            throw new AccessDeniedException("Registration unavailable pending verified evidence workflow");
         }
 
-        /**
-         * Verifies dual-custodian chain of custody (certifying physician + mortuary officer + next-of-kin ID)
-         * before releasing a decedent from the mortuary bay.
-         */
         @Transactional
         @ClinicalAudit(action = "MORTUARY_CUSTODY_RELEASE", resourceType = "CrvsBirthDeath")
         public MortuaryReleaseReceipt verifyAndReleaseMortuaryCustody(MortuaryChainOfCustodyReleaseRequest req) {
-            Objects.requireNonNull(req, "MortuaryChainOfCustodyReleaseRequest must not be null");
-            if (req.attendingPhysicianId() == null || req.attendingPhysicianId().isBlank()
-                    || req.mortuaryOfficerId() == null || req.mortuaryOfficerId().isBlank()
-                    || req.attendingPhysicianId().trim().equalsIgnoreCase(req.mortuaryOfficerId().trim())) {
-                throw new SecurityException("Mortuary release requires distinct attendingPhysicianId and mortuaryOfficerId signoffs");
-            }
-            if (req.nextOfKinFullName() == null || req.nextOfKinFullName().isBlank()
-                    || req.nextOfKinNationalId() == null || req.nextOfKinNationalId().isBlank()) {
-                throw new IllegalArgumentException("Verified next-of-kin full name and national ID are required for mortuary custody release");
-            }
-
-            CrvsBirthDeathEntity record = crvsRepository.findById(req.crvsRecordId())
-                    .orElseThrow(() -> new NoSuchElementException("CRVS Death / Mortuary record not found: " + req.crvsRecordId()));
-
-            if (!"DEATH".equalsIgnoreCase(record.getEventType())) {
-                throw new IllegalStateException("Mortuary release applies only to DEATH CRVS records");
-            }
-
-            String bayTag = record.getMortuaryBayTag();
-            record.setMortuaryBayTag("RELEASED:" + bayTag + ":NOK:" + req.nextOfKinNationalId().trim());
-            crvsRepository.save(record);
-
-            return new MortuaryReleaseReceipt(
-                    record.getId(),
-                    record.getCertificateNumber(),
-                    bayTag,
-                    req.nextOfKinFullName().trim(),
-                    "CUSTODY_RELEASED_AND_AUDITED"
-            );
+            Objects.requireNonNull(req, "Custody request required");
+            // Distinct caller-supplied strings are not independent authenticated approvals.
+            // Never read or mutate custody records or concatenate national ID into compartment.
+            throw new AccessDeniedException("Custody release unavailable pending authenticated approvals");
         }
+
     }
 
     @RestController
@@ -184,14 +172,14 @@ public class CrvsMortuaryStarter {
 
         @PostMapping("/mccd-validate-and-register")
         @PreAuthorize("hasAuthority('PERM_crvs:certify')")
-        @Operation(summary = "Validate WHO MCCD causal chain and issue signed CRVS death certificate")
+        @Operation(summary = "Registration unavailable pending verified evidence workflow")
         public CrvsBirthDeathEntity registerMccdDeath(@RequestBody WhoMccdDeathRegistrationRequest request) {
             return crvsMortuaryService.validateAndRegisterWhoMccdDeath(request);
         }
 
         @PostMapping("/chain-of-custody/release")
         @PreAuthorize("hasAuthority('PERM_crvs:certify') or hasAuthority('PERM_facility:manage')")
-        @Operation(summary = "Verify two-custodian and next-of-kin identity to release mortuary custody")
+        @Operation(summary = "Custody release unavailable pending authenticated approvals")
         public MortuaryReleaseReceipt releaseMortuaryCustody(@RequestBody MortuaryChainOfCustodyReleaseRequest request) {
             return crvsMortuaryService.verifyAndReleaseMortuaryCustody(request);
         }

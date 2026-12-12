@@ -1,0 +1,102 @@
+package com.opeshealth.healthcore.service;
+
+import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientAggregateEntity;
+import com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientRepository;
+import com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientIdentifierRepository;
+import com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientDemographicsRepository;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.junit.jupiter.api.*;
+import java.util.*;
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+class PatientServiceScopedSurvivorTest {
+    private static final UUID FACILITY = new UUID(0, 101);
+    private static final UUID ALIAS = new UUID(0, 201);
+    private static final UUID SURVIVOR = new UUID(0, 202);
+    private final PatientRepository repo = mock(PatientRepository.class);
+    private final PatientIdentifierRepository identifiers = mock(PatientIdentifierRepository.class);
+    private final PatientDemographicsRepository demographics = mock(PatientDemographicsRepository.class);
+    private final PatientService service = new PatientService(repo, identifiers, demographics);
+    private UUID previous;
+
+    @BeforeEach void setScope() {
+        previous = FacilityContext.getFacilityId().orElse(null);
+        FacilityContext.setFacilityId(FACILITY);
+    }
+
+    @AfterEach void restoreScope() {
+        FacilityContext.clear();
+        if (previous != null) FacilityContext.setFacilityId(previous);
+    }
+
+    private PatientAggregateEntity patient(UUID id, boolean active, boolean golden, UUID pointer) {
+        PatientAggregateEntity p = mock(PatientAggregateEntity.class);
+        when(p.getId()).thenReturn(id);
+        when(p.getFacilityId()).thenReturn(FACILITY);
+        when(p.isActive()).thenReturn(active);
+        when(p.isGoldenRecord()).thenReturn(golden);
+        when(p.getSurvivingPatientId()).thenReturn(pointer);
+        return p;
+    }
+
+    private PatientService.PatientSearchCriteria criteria(UUID id) {
+        return new PatientService.PatientSearchCriteria(id, FACILITY, null, null,
+                null, null, null, null, null, null, null, 0, 20);
+    }
+
+    @Test void malformedSourceRejectedByReadAndSearchBeforeHydration() {
+        for (var bad : List.of(patient(ALIAS, false, false, null),
+                patient(ALIAS, false, false, ALIAS),
+                patient(ALIAS, true, true, SURVIVOR))) {
+            when(repo.findByIdAndFacilityId(ALIAS, FACILITY)).thenReturn(Optional.of(bad));
+            when(repo.findByFacilityId(FACILITY)).thenReturn(List.of(bad));
+            assertThrows(NoSuchElementException.class,
+                    () -> service.getFhirPatientByIdInFacility(ALIAS, FACILITY));
+            assertTrue(service.searchPatients(criteria(ALIAS)).patients().isEmpty());
+            assertTrue(service.searchPatients(criteria(null)).patients().isEmpty());
+        }
+        verify(repo, never()).findByIdAndFacilityId(SURVIVOR, FACILITY);
+        verify(repo, never()).findById(any());
+        verifyNoInteractions(identifiers, demographics);
+    }
+
+    @Test void invalidSurvivorsRejectedByReadAndSearchBeforeHydration() {
+        var alias = patient(ALIAS, false, false, SURVIVOR);
+        when(repo.findByIdAndFacilityId(ALIAS, FACILITY)).thenReturn(Optional.of(alias));
+        when(repo.findByFacilityId(FACILITY)).thenReturn(List.of(alias));
+        var foreign = patient(SURVIVOR, true, true, null);
+        when(foreign.getFacilityId()).thenReturn(new UUID(0, 999));
+        for (var bad : List.of(patient(SURVIVOR, false, true, null),
+                patient(SURVIVOR, true, false, null),
+                patient(SURVIVOR, true, true, ALIAS), foreign,
+                patient(new UUID(0, 998), true, true, null))) {
+            when(repo.findByIdAndFacilityId(SURVIVOR, FACILITY)).thenReturn(Optional.of(bad));
+            assertThrows(NoSuchElementException.class,
+                    () -> service.getFhirPatientByIdInFacility(ALIAS, FACILITY));
+            assertTrue(service.searchPatients(criteria(ALIAS)).patients().isEmpty());
+            assertTrue(service.searchPatients(criteria(null)).patients().isEmpty());
+        }
+        when(repo.findByIdAndFacilityId(SURVIVOR, FACILITY)).thenReturn(Optional.empty());
+        assertThrows(NoSuchElementException.class,
+                () -> service.getFhirPatientByIdInFacility(ALIAS, FACILITY));
+        assertTrue(service.searchPatients(criteria(null)).patients().isEmpty());
+        verify(repo, never()).findById(any());
+        verifyNoInteractions(identifiers, demographics);
+    }
+
+    @Test void eligibleSurvivorAndDirectInactiveGoldenRemainReadable() {
+        var alias = patient(ALIAS, false, false, SURVIVOR);
+        var survivor = patient(SURVIVOR, true, true, null);
+        when(repo.findByIdAndFacilityId(ALIAS, FACILITY)).thenReturn(Optional.of(alias));
+        when(repo.findByIdAndFacilityId(SURVIVOR, FACILITY)).thenReturn(Optional.of(survivor));
+        when(repo.findByFacilityId(FACILITY)).thenReturn(List.of(alias, survivor));
+        assertSame(survivor, service.getPatientByIdInFacility(ALIAS, FACILITY));
+        assertEquals(List.of(survivor), service.searchPatients(criteria(ALIAS)).patients());
+        assertEquals(List.of(survivor), service.searchPatients(criteria(null)).patients());
+        var inactive = patient(ALIAS, false, true, null);
+        when(repo.findByIdAndFacilityId(ALIAS, FACILITY)).thenReturn(Optional.of(inactive));
+        assertSame(inactive, service.getPatientByIdInFacility(ALIAS, FACILITY));
+        verify(repo, never()).findById(any());
+    }
+}

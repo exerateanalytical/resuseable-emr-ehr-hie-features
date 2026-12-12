@@ -9,17 +9,17 @@
  */
 package com.opeshealth.healthcore.quickstart.service;
 
-import com.opeshealth.healthcore.quickstart.service.FhirAuditLoggingService.FhirAccessAuditCommand;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.UUID;
@@ -82,12 +82,11 @@ public class IntegrationDlqReplayService {
             Instant executedAt
     ) {}
 
-    private final FhirAuditLoggingService fhirAuditLoggingService;
     private final Map<UUID, DeadLetterEntry> dlqEntriesById = new ConcurrentHashMap<>();
 
     @Autowired
     public IntegrationDlqReplayService(@Autowired(required = false) FhirAuditLoggingService fhirAuditLoggingService) {
-        this.fhirAuditLoggingService = fhirAuditLoggingService;
+        // Retain constructor compatibility; no transport receipt is available to audit as delivered.
     }
 
     public IntegrationDlqReplayService() {
@@ -103,7 +102,7 @@ public class IntegrationDlqReplayService {
             throw new IllegalArgumentException("RecordDeadLetterRequest with channelType and destinationEndpoint is required");
         }
         UUID dlqId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         DeadLetterEntry entry = new DeadLetterEntry(
                 dlqId,
                 facilityId,
@@ -125,8 +124,19 @@ public class IntegrationDlqReplayService {
         return entry;
     }
 
+    private UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId().orElseThrow(() ->
+                new AccessDeniedException("Active facility context required for DLQ access"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
+        return active;
+    }
+
     public List<DeadLetterEntry> listDeadLetters(IntegrationChannelType channelType, String status) {
+        UUID facility = requireFacility(null);
         return dlqEntriesById.values().stream()
+                .filter(e -> facility.equals(e.facilityId()))
                 .filter(e -> channelType == null || e.channelType() == channelType)
                 .filter(e -> status == null || status.isBlank() || status.trim().equalsIgnoreCase(e.status()))
                 .sorted(Comparator.comparing(DeadLetterEntry::failedAt).reversed())
@@ -134,79 +144,35 @@ public class IntegrationDlqReplayService {
     }
 
     public DeadLetterEntry getDeadLetter(UUID dlqId) {
-        DeadLetterEntry entry = dlqEntriesById.get(dlqId);
-        if (entry == null) {
+        UUID facility = requireFacility(null);
+        DeadLetterEntry entry = dlqId == null ? null : dlqEntriesById.get(dlqId);
+        if (entry == null || !facility.equals(entry.facilityId())) {
             throw new NoSuchElementException("Dead-Letter Queue entry not found: " + dlqId);
         }
         return entry;
     }
 
     /**
-     * Replays a single Dead-Letter Queue entry with operator attribution and updates its delivery state.
+     * Rejects replay until a verified transport can produce an actual delivery receipt.
      */
     @ClinicalAudit(action = "DLQ_REPLAY_SINGLE", resourceType = "OperationOutcome")
     public DeadLetterEntry replayDeadLetter(UUID dlqId, String operatorId) {
-        DeadLetterEntry existing = getDeadLetter(dlqId);
-        String actor = (operatorId != null && !operatorId.isBlank()) ? operatorId.trim() : "ops.admin";
-        DeadLetterEntry replayed = new DeadLetterEntry(
-                existing.dlqId(),
-                existing.facilityId(),
-                existing.channelType(),
-                existing.destinationEndpoint(),
-                existing.resourceType(),
-                existing.resourceId(),
-                existing.correlationId(),
-                existing.payloadBody(),
-                200,
-                null,
-                "REPLAYED_DELIVERED",
-                existing.replayAttempts() + 1,
-                existing.failedAt(),
-                Instant.now(),
-                actor
-        );
-        dlqEntriesById.put(dlqId, replayed);
-
-        if (fhirAuditLoggingService != null) {
-            fhirAuditLoggingService.recordFhirAccess(new FhirAccessAuditCommand(
-                    existing.facilityId().toString(),
-                    actor,
-                    "ROLE_INTEGRATION_ADMIN",
-                    "DLQ_EVENT_REPLAYED",
-                    existing.resourceType(),
-                    dlqId.toString(),
-                    null,
-                    "POST",
-                    "/api/v1/ops/dlq/" + dlqId + "/replay",
-                    "127.0.0.1",
-                    existing.correlationId(),
-                    "SUCCESS",
-                    0L,
-                    "Replayed DLQ channel=" + existing.channelType() + " endpoint=" + existing.destinationEndpoint()
-            ));
-        }
-        return replayed;
+        getDeadLetter(dlqId); // Enforce scope before reporting transport availability.
+        throw replayUnavailable();
     }
 
     /**
-     * Replays all open Dead-Letter Queue entries for a given integration channel (or all channels).
+     * Rejects bulk replay until a verified transport is available.
      */
     @ClinicalAudit(action = "DLQ_REPLAY_BULK", resourceType = "OperationOutcome")
     public BulkReplaySummary bulkReplayOpenDeadLetters(IntegrationChannelType channelType, String operatorId) {
-        List<DeadLetterEntry> openEntries = listDeadLetters(channelType, "DEAD_LETTER_OPEN");
-        List<UUID> replayedIds = new ArrayList<>();
-        for (DeadLetterEntry entry : openEntries) {
-            replayDeadLetter(entry.dlqId(), operatorId);
-            replayedIds.add(entry.dlqId());
-        }
-        return new BulkReplaySummary(
-                channelType,
-                openEntries.size(),
-                replayedIds.size(),
-                0,
-                List.copyOf(replayedIds),
-                Instant.now()
-        );
+        requireFacility(null);
+        throw replayUnavailable();
+    }
+
+    private ResponseStatusException replayUnavailable() {
+        return new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                "Verified integration replay transport unavailable; original failure retained");
     }
 
     /**
@@ -237,15 +203,16 @@ public class IntegrationDlqReplayService {
     }
 
     public Map<String, Object> getDlqHealthSummary() {
-        long open = dlqEntriesById.values().stream().filter(e -> "DEAD_LETTER_OPEN".equals(e.status())).count();
-        long replayed = dlqEntriesById.values().stream().filter(e -> "REPLAYED_DELIVERED".equals(e.status())).count();
-        long dismissed = dlqEntriesById.values().stream().filter(e -> "RESOLVED_DISMISSED".equals(e.status())).count();
+        List<DeadLetterEntry> scoped = listDeadLetters(null, null);
+        long open = scoped.stream().filter(e -> "DEAD_LETTER_OPEN".equals(e.status())).count();
+        long replayed = scoped.stream().filter(e -> "REPLAYED_DELIVERED".equals(e.status())).count();
+        long dismissed = scoped.stream().filter(e -> "RESOLVED_DISMISSED".equals(e.status())).count();
         return Map.of(
-                "totalTracked", dlqEntriesById.size(),
+                "totalTracked", scoped.size(),
                 "openDeadLetters", open,
                 "replayedDelivered", replayed,
                 "resolvedDismissed", dismissed,
-                "circuitBreakerState", open > 100 ? "HALF_OPEN_DEGRADED" : "CLOSED_HEALTHY"
+                "circuitBreakerState", "UNKNOWN_TRANSPORT_UNAVAILABLE"
         );
     }
 }

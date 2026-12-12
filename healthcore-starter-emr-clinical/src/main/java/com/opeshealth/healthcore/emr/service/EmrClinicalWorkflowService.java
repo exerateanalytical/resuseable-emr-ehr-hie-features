@@ -27,7 +27,13 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
@@ -79,8 +85,12 @@ public class EmrClinicalWorkflowService {
             BigDecimal patientEgfr,
             boolean allergiesVerifiedAsNone
     ) {}
-    public interface WardBedRepository extends JpaRepository<WardBedEntity, UUID> {}
-    public interface AdmissionRepository extends JpaRepository<AdmissionEntity, UUID> {}
+    public interface WardBedRepository extends JpaRepository<WardBedEntity, UUID> {
+        Optional<WardBedEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+    }
+    public interface AdmissionRepository extends JpaRepository<AdmissionEntity, UUID> {
+        Optional<AdmissionEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+    }
     public interface EmarRepository extends JpaRepository<EmarAdministrationEntity, UUID> {}
     public interface CarePlanRepository extends JpaRepository<CarePlanEntity, UUID> {
         @Modifying
@@ -613,18 +623,45 @@ public class EmrClinicalWorkflowService {
     @Transactional
     @ClinicalAudit(action = "EMR_DISCHARGE_PATIENT", resourceType = "Admission")
     public AdmissionEntity dischargePatient(UUID admissionId, String disposition, String summary, LocalDate followUpDate) {
-        AdmissionEntity adm = admissionRepo.findById(admissionId)
-                .orElseThrow(() -> new NoSuchElementException("Admission not found"));
+        UUID facilityId = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Active facility scope required for discharge"));
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken
+                || auth.getName() == null || auth.getName().isBlank()
+                || auth.getAuthorities().stream().noneMatch(a -> "PERM_encounter:sign".equals(a.getAuthority()))) {
+            throw new AccessDeniedException("Authenticated discharge clinician with encounter signing permission required");
+        }
+        if (admissionId == null) {
+            throw new IllegalArgumentException("Admission identifier is required");
+        }
+        AdmissionEntity adm = admissionRepo.findByIdAndFacilityId(admissionId, facilityId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Admission not found"));
+        if (!admissionId.equals(adm.getId()) || !facilityId.equals(adm.getFacilityId())
+                || adm.getPatientId() == null || adm.getEncounterId() == null || adm.getWardBedId() == null) {
+            throw new AccessDeniedException("Unexpected admission identity or ownership");
+        }
+        if (adm.getDischargedAt() != null) {
+            throw new IllegalStateException("Admission already discharged");
+        }
+
+        // Verify the assigned bed before changing any clinical state. Never release
+        // a foreign bed, a bed reassigned to another patient, or an inconsistent record.
+        WardBedEntity bed = bedRepo.findByIdAndFacilityId(adm.getWardBedId(), facilityId)
+                .orElseThrow(() -> new IllegalStateException("Assigned ward bed requires reconciliation"));
+        if (!adm.getWardBedId().equals(bed.getId()) || !facilityId.equals(bed.getFacilityId())) {
+            throw new AccessDeniedException("Unexpected ward bed identity or ownership");
+        }
+        if (!bed.isOccupied() || !admissionId.equals(bed.getActiveAdmissionId())) {
+            throw new IllegalStateException("Assigned ward bed requires reconciliation");
+        }
         adm.setDischargedAt(Instant.now());
         adm.setDischargeDisposition(disposition);
         adm.setDischargeSummary(summary);
         admissionRepo.save(adm);
 
-        bedRepo.findById(adm.getWardBedId()).ifPresent(bed -> {
-            bed.setOccupied(false);
-            bed.setActiveAdmissionId(null);
-            bedRepo.save(bed);
-        });
+        bed.setOccupied(false);
+        bed.setActiveAdmissionId(null);
+        bedRepo.save(bed);
 
         CarePlanEntity followUp = new CarePlanEntity();
         followUp.setFacilityId(adm.getFacilityId());

@@ -10,6 +10,7 @@
 package com.opeshealth.healthcore.quickstart.service;
 
 import ca.uhn.fhir.context.FhirContext;
+import com.opeshealth.healthcore.emr.domain.EmrEntities.EncounterEntity;
 import com.opeshealth.healthcore.quickstart.domain.EncounterRepository;
 import com.opeshealth.healthcore.quickstart.domain.ObservationEntity;
 import com.opeshealth.healthcore.quickstart.domain.ObservationRepository;
@@ -21,6 +22,9 @@ import com.opeshealth.healthcore.quickstart.service.FhirConsentEnforcementServic
 import com.opeshealth.healthcore.quickstart.service.FhirConsentEnforcementService.SensitivityCategory;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
 import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 import org.hl7.fhir.r4.model.Bundle;
 import org.hl7.fhir.r4.model.Bundle.BundleType;
 import org.hl7.fhir.r4.model.CodeableConcept;
@@ -111,6 +115,10 @@ public class FhirChartPortabilityService {
             throw new IllegalArgumentException("patientId is required for Patient/$everything");
         }
 
+        UUID facilityId = requireFacility();
+        if (consentService == null) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Chart consent service unavailable");
+        }
         UUID bundleId = UUID.randomUUID();
         Bundle bundle = new Bundle();
         bundle.setId(bundleId.toString());
@@ -122,7 +130,7 @@ public class FhirChartPortabilityService {
         Map<String, Resource> stagedResourcesByKey = new LinkedHashMap<>();
 
         // 1. Root Patient resource
-        Patient patient = resolvePatientResource(patientId);
+        Patient patient = resolvePatientResource(patientId, facilityId);
         if (isTypeAllowed("Patient", allowedResourceTypes)) {
             stagedResourcesByKey.put("Patient/" + patientId, patient);
             sensitivityCandidates.add(new ClinicalSegmentItem(
@@ -131,33 +139,21 @@ public class FhirChartPortabilityService {
 
         // 2. Patient Encounters
         if (isTypeAllowed("Encounter", allowedResourceTypes) && encounterRepository != null) {
-            encounterRepository.findAll().stream()
-                    .filter(e -> patientId.equals(e.getPatientId()))
+            encounterRepository.findByFacilityIdAndPatientIdOrderByStartedAtDesc(facilityId, patientId).stream()
+                    .filter(e -> facilityId.equals(e.getFacilityId()) && patientId.equals(e.getPatientId()))
                     .filter(e -> sinceInstant == null || e.getStartedAt() == null || !e.getStartedAt().isBefore(sinceInstant))
                     .forEach(encEntity -> {
-                        Encounter enc = new Encounter();
-                        enc.setId(encEntity.getId().toString());
-                        enc.setSubject(new Reference("Patient/" + patientId));
-                        enc.setStatus(Encounter.EncounterStatus.FINISHED);
-                        enc.setClass_(new Coding()
-                                .setSystem("http://terminology.hl7.org/CodeSystem/v3-ActCode")
-                                .setCode(encEntity.getEncounterClass() != null ? encEntity.getEncounterClass() : "AMB"));
+                        Encounter enc = toFhirEncounter(encEntity);
                         String key = "Encounter/" + encEntity.getId();
                         stagedResourcesByKey.put(key, enc);
-                        SensitivityCategory cat = detectSensitivityFromText(encEntity.getChiefComplaint());
-                        sensitivityCandidates.add(new ClinicalSegmentItem(
-                                encEntity.getId().toString(),
-                                "Encounter",
-                                encEntity.getChiefComplaint() != null ? encEntity.getChiefComplaint() : "Encounter",
-                                cat,
-                                cat != null ? cat.defaultConfidentiality() : ConfidentialityLevel.N));
+                        sensitivityCandidates.add(encounterSegment(encEntity));
                     });
         }
 
         // 3. Patient Observations
         if (isTypeAllowed("Observation", allowedResourceTypes) && observationRepository != null) {
-            observationRepository.findAll().stream()
-                    .filter(o -> patientId.equals(o.getPatientId()))
+            observationRepository.findByFacilityIdAndPatientIdOrderByEffectiveAtDesc(facilityId, patientId).stream()
+                    .filter(o -> facilityId.equals(o.getFacilityId()) && patientId.equals(o.getPatientId()))
                     .filter(o -> sinceInstant == null || o.getEffectiveAt() == null || !o.getEffectiveAt().isBefore(sinceInstant))
                     .forEach(obsEntity -> {
                         Observation obs = toFhirObservation(obsEntity);
@@ -165,7 +161,7 @@ public class FhirChartPortabilityService {
                         stagedResourcesByKey.put(key, obs);
                         SensitivityCategory cat = detectSensitivityFromText(
                                 (obsEntity.getCodeDisplay() != null ? obsEntity.getCodeDisplay() : "")
-                                        + " " + (obsEntity.getCodeValue() != null ? obsEntity.getCodeValue() : ""));
+                                        + " " + (obsEntity.getCode() != null ? obsEntity.getCode() : ""));
                         sensitivityCandidates.add(new ClinicalSegmentItem(
                                 obsEntity.getId().toString(),
                                 "Observation",
@@ -211,10 +207,6 @@ public class FhirChartPortabilityService {
                     addBundleEntry(bundle, counts, entry.getValue(), entry.getKey());
                 }
             }
-        } else {
-            for (Map.Entry<String, Resource> entry : stagedResourcesByKey.entrySet()) {
-                addBundleEntry(bundle, counts, entry.getValue(), entry.getKey());
-            }
         }
 
         bundle.setTotal(bundle.getEntry().size());
@@ -231,7 +223,7 @@ public class FhirChartPortabilityService {
 
         if (fhirAuditLoggingService != null) {
             fhirAuditLoggingService.recordFhirAccess(new FhirAccessAuditCommand(
-                    PatientService.DEFAULT_FACILITY_ID.toString(),
+                    facilityId.toString(),
                     actorId != null ? actorId : "PORTABILITY_CLIENT",
                     "ROLE_CLINICIAN",
                     "FHIR_PATIENT_EVERYTHING_EXPORT",
@@ -276,7 +268,18 @@ public class FhirChartPortabilityService {
         if (encounterId == null) {
             throw new IllegalArgumentException("encounterId is required for Encounter/$everything");
         }
-        var encEntity = (encounterRepository != null ? encounterRepository.findById(encounterId) : java.util.Optional.<com.opeshealth.healthcore.emr.entity.ClinicalEntities.EncounterEntity>empty())
+        UUID facilityId = requireFacility();
+        if (consentService == null) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Chart consent service unavailable");
+        }
+        if (actorId == null || actorId.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Chart export actor required");
+        }
+        if (encounterRepository == null) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Encounter repository unavailable");
+        }
+        var encEntity = encounterRepository.findById(encounterId)
+                .filter(e -> facilityId.equals(e.getFacilityId()) && encounterId.equals(e.getId()))
                 .orElseThrow(() -> new NoSuchElementException("Encounter not found for $everything: " + encounterId));
 
         UUID patientId = encEntity.getPatientId();
@@ -288,21 +291,52 @@ public class FhirChartPortabilityService {
 
         Map<String, Integer> counts = new LinkedHashMap<>();
 
-        Encounter enc = new Encounter();
-        enc.setId(encEntity.getId().toString());
-        enc.setSubject(new Reference("Patient/" + patientId));
-        enc.setStatus(Encounter.EncounterStatus.FINISHED);
-        addBundleEntry(bundle, counts, enc, "Encounter/" + encounterId);
-
-        Patient patient = resolvePatientResource(patientId);
-        addBundleEntry(bundle, counts, patient, "Patient/" + patientId);
+        Map<String, Resource> staged = new LinkedHashMap<>();
+        List<ClinicalSegmentItem> candidates = new ArrayList<>();
+        String encounterKey = "Encounter/" + encounterId;
+        String patientKey = "Patient/" + patientId;
+        staged.put(encounterKey, toFhirEncounter(encEntity));
+        candidates.add(encounterSegment(encEntity));
+        staged.put(patientKey, resolvePatientResource(patientId, facilityId));
+        candidates.add(new ClinicalSegmentItem(patientId.toString(), "Patient",
+                "Patient Demographics", null, ConfidentialityLevel.N));
 
         if (observationRepository != null) {
-            observationRepository.findAll().stream()
-                    .filter(o -> encounterId.equals(o.getEncounterId()) || patientId.equals(o.getPatientId()))
-                    .forEach(o -> addBundleEntry(bundle, counts, toFhirObservation(o), "Observation/" + o.getId()));
+            observationRepository.findByFacilityIdAndEncounterIdOrderByEffectiveAtDesc(facilityId, encounterId).stream()
+                    .filter(o -> facilityId.equals(o.getFacilityId()) && encounterId.equals(o.getEncounterId()) && patientId.equals(o.getPatientId()))
+                    .forEach(o -> {
+                        staged.put("Observation/" + o.getId(), toFhirObservation(o));
+                        SensitivityCategory cat = detectSensitivityFromText(
+                                (o.getCodeDisplay() != null ? o.getCodeDisplay() : "") + " "
+                                        + (o.getCode() != null ? o.getCode() : ""));
+                        candidates.add(new ClinicalSegmentItem(o.getId().toString(), "Observation",
+                                "Observation", cat, cat != null ? cat.defaultConfidentiality() : ConfidentialityLevel.N));
+                    });
         }
 
+        SegmentedAccessEvaluationResult eval = consentService.evaluateSegmentedAccess(
+                patientId, actorId,
+                breakTheGlassToken != null && !breakTheGlassToken.isBlank() ? "ETREAT" : "TREAT",
+                breakTheGlassToken, candidates);
+        if (eval == null || !patientId.equals(eval.patientId()) || !actorId.trim().equals(eval.actorId())
+                || eval.permittedItems() == null || eval.appliedSecurityLabels() == null) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Chart consent evaluation unavailable");
+        }
+        Set<String> permitted = eval.permittedItems().stream()
+                .map(i -> i.resourceType() + "/" + i.itemId())
+                .collect(java.util.stream.Collectors.toSet());
+        if (!permitted.contains(encounterKey) || !permitted.contains(patientKey)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Encounter chart access denied");
+        }
+        staged.forEach((key, resource) -> {
+            if (permitted.contains(key)) addBundleEntry(bundle, counts, resource, key);
+        });
+        Meta meta = new Meta().setLastUpdated(new Date());
+        for (String label : eval.appliedSecurityLabels()) {
+            String[] parts = label.split("\\|", 2);
+            if (parts.length == 2) meta.addSecurity(new Coding().setSystem(parts[0]).setCode(parts[1]));
+        }
+        bundle.setMeta(meta);
         bundle.setTotal(bundle.getEntry().size());
         String bundleJson = FHIR_R4.newJsonParser().setPrettyPrint(true).encodeResourceToString(bundle);
 
@@ -312,10 +346,10 @@ public class FhirChartPortabilityService {
                 encounterId,
                 patientId,
                 bundle.getTotal(),
-                0,
-                breakTheGlassToken != null && !breakTheGlassToken.isBlank(),
+                staged.size() - bundle.getTotal(),
+                eval.breakTheGlassApplied(),
                 Map.copyOf(counts),
-                List.of("http://terminology.hl7.org/CodeSystem/v3-Confidentiality|N"),
+                eval.appliedSecurityLabels(),
                 bundleJson,
                 Instant.now()
         );
@@ -335,32 +369,90 @@ public class FhirChartPortabilityService {
         return exportPatientEverything(patientId, actorId, breakTheGlassToken, Set.of(resourceType.trim()), null);
     }
 
-    private Patient resolvePatientResource(UUID patientId) {
-        if (patientService != null) {
-            try {
-                return patientService.getFhirPatientById(patientId);
-            } catch (Exception ignored) {
-                // Fallback synthetic reference if patient was seeded outside JPA
-            }
-        }
-        Patient fallback = new Patient();
-        fallback.setId(patientId.toString());
-        fallback.setActive(true);
-        return fallback;
+    private static UUID requireFacility() {
+        return FacilityContext.getFacilityId().orElseThrow(() ->
+                new ResponseStatusException(HttpStatus.FORBIDDEN, "Active facility scope required"));
     }
 
-    private static Observation toFhirObservation(ObservationEntity entity) {
+    private Patient resolvePatientResource(UUID patientId, UUID facilityId) {
+        if (patientService == null) {
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE, "Patient service unavailable");
+        }
+        var criteria = new PatientService.PatientSearchCriteria(
+                patientId, facilityId, null, null, null, null, null, null, null, null, null, 0, 1);
+        Bundle matches = patientService.searchFhirBundle(criteria);
+        if (matches == null || matches.getTotal() != 1 || matches.getEntry().size() != 1
+                || !(matches.getEntryFirstRep().getResource() instanceof Patient patient)
+                || !patientId.toString().equals(patient.getIdElement().getIdPart())) {
+            throw new NoSuchElementException("Patient not found in active facility");
+        }
+        return patient;
+    }
+
+    // The encounter entity has no chief complaint; that field belongs to triage evidence.
+    private static ClinicalSegmentItem encounterSegment(EncounterEntity entity) {
+        SensitivityCategory cat = detectSensitivityFromText(entity.getPrimaryIcd10());
+        return new ClinicalSegmentItem(entity.getId().toString(), "Encounter", "Encounter",
+                cat, cat != null ? cat.defaultConfidentiality() : ConfidentialityLevel.N);
+    }
+
+    static Encounter toFhirEncounter(EncounterEntity entity) {
+        if (entity.getStatus() == null || entity.getStatus().isBlank()
+                || entity.getEncounterClass() == null || entity.getEncounterClass().isBlank()) {
+            throw new IllegalArgumentException("Encounter status and class are required for chart export");
+        }
+        Encounter.EncounterStatus status = switch (entity.getStatus().trim().toUpperCase(Locale.ROOT).replace('-', '_')) {
+            case "PLANNED" -> Encounter.EncounterStatus.PLANNED;
+            case "ARRIVED" -> Encounter.EncounterStatus.ARRIVED;
+            case "TRIAGED" -> Encounter.EncounterStatus.TRIAGED;
+            case "IN_PROGRESS", "INPROGRESS" -> Encounter.EncounterStatus.INPROGRESS;
+            case "ONLEAVE", "ON_LEAVE" -> Encounter.EncounterStatus.ONLEAVE;
+            case "FINISHED", "COMPLETED", "DISCHARGED" -> Encounter.EncounterStatus.FINISHED;
+            case "CANCELLED" -> Encounter.EncounterStatus.CANCELLED;
+            case "ENTERED_IN_ERROR", "ENTEREDINERROR" -> Encounter.EncounterStatus.ENTEREDINERROR;
+            case "UNKNOWN" -> Encounter.EncounterStatus.UNKNOWN;
+            default -> throw new IllegalArgumentException("Unsupported encounter status for chart export");
+        };
+        Encounter enc = new Encounter();
+        enc.setId(entity.getId().toString());
+        enc.setSubject(new Reference("Patient/" + entity.getPatientId()));
+        enc.setStatus(status);
+        enc.setClass_(new Coding().setSystem("http://terminology.hl7.org/CodeSystem/v3-ActCode")
+                .setCode(entity.getEncounterClass()));
+        if (entity.getStartedAt() != null) enc.getPeriod().setStart(Date.from(entity.getStartedAt()));
+        if (entity.getEndedAt() != null) enc.getPeriod().setEnd(Date.from(entity.getEndedAt()));
+        return enc;
+    }
+
+    static Observation toFhirObservation(ObservationEntity entity) {
         Observation obs = new Observation();
         obs.setId(entity.getId().toString());
-        obs.setStatus(Observation.ObservationStatus.FINAL);
+        if (entity.getStatus() == null || entity.getStatus().isBlank()) {
+            throw new IllegalArgumentException("Observation status is required for chart export");
+        }
+        obs.setStatus(Observation.ObservationStatus.fromCode(entity.getStatus()));
+        if (!obs.hasStatus()) {
+            throw new IllegalArgumentException("Invalid observation status for chart export");
+        }
         obs.setSubject(new Reference("Patient/" + entity.getPatientId()));
         if (entity.getEncounterId() != null) {
             obs.setEncounter(new Reference("Encounter/" + entity.getEncounterId()));
         }
-        obs.setCode(new CodeableConcept().addCoding(new Coding()
-                .setSystem(entity.getCodeSystem() != null ? entity.getCodeSystem() : "http://loinc.org")
-                .setCode(entity.getCodeValue() != null ? entity.getCodeValue() : "8867-4")
-                .setDisplay(entity.getCodeDisplay() != null ? entity.getCodeDisplay() : "Clinical Observation")));
+        if (entity.getCode() == null || entity.getCode().isBlank()) {
+            throw new IllegalArgumentException("Observation code is required for chart export");
+        }
+        Coding coding = new Coding().setCode(entity.getCode());
+        if (entity.getCodeSystem() != null && !entity.getCodeSystem().isBlank()) {
+            coding.setSystem(entity.getCodeSystem());
+        }
+        if (entity.getCodeDisplay() != null && !entity.getCodeDisplay().isBlank()) {
+            coding.setDisplay(entity.getCodeDisplay());
+        }
+        CodeableConcept concept = new CodeableConcept().addCoding(coding);
+        if (entity.getCodeText() != null && !entity.getCodeText().isBlank()) {
+            concept.setText(entity.getCodeText());
+        }
+        obs.setCode(concept);
         return obs;
     }
 

@@ -22,6 +22,8 @@ import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
 import com.opeshealth.healthcore.quickstart.domain.PractitionerEntity;
 import com.opeshealth.healthcore.quickstart.domain.PractitionerRepository;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import com.opeshealth.healthcore.service.PatientService.StringMatchModifier;
 import com.opeshealth.healthcore.service.PatientService.StringSearchFilter;
 import org.hl7.fhir.r4.model.Address;
@@ -273,13 +275,19 @@ public class PractitionerService {
     @Transactional(readOnly = true)
     @ClinicalAudit(action = "PRACTITIONER_READ", resourceType = "Practitioner")
     public PractitionerEntity getPractitionerById(UUID id) {
-        return practitionerRepo.findById(id)
+        return findPractitionerById(id)
                 .orElseThrow(() -> new NoSuchElementException("Practitioner not found: " + id));
     }
 
     @Transactional(readOnly = true)
     public Optional<PractitionerEntity> findPractitionerById(UUID id) {
-        return practitionerRepo.findById(id);
+        UUID facility = FacilityContext.getFacilityId().orElseThrow(() ->
+                new AccessDeniedException("Active facility context required for Practitioner lookup"));
+        if (id == null) {
+            throw new IllegalArgumentException("Practitioner identifier is required");
+        }
+        return practitionerRepo.findByIdAndFacilityId(id, facility)
+                .filter(record -> id.equals(record.getId()) && facility.equals(record.getFacilityId()));
     }
 
     @Transactional(readOnly = true)
@@ -646,14 +654,16 @@ public class PractitionerService {
         }
         if (!incoming.getName().isEmpty()) {
             HumanName hn = incoming.getNameFirstRep();
-            if (!hn.getPrefix().isEmpty()) entity.setNamePrefix(hn.getPrefixAsSingleText());
+            if (!hn.getPrefix().isEmpty()) entity.setNamePrefix(String.join(" ", hn.getPrefix().stream()
+                    .map(StringType::getValue).filter(v -> !isBlank(v)).toList()));
             if (hn.hasFamily()) entity.setFamilyName(hn.getFamily());
             if (!hn.getGiven().isEmpty()) {
                 entity.setGivenName(String.join(" ", hn.getGiven().stream().map(StringType::getValue).toList()));
             } else if (hn.hasText() && isBlank(entity.getGivenName())) {
                 entity.setGivenName(hn.getText());
             }
-            if (!hn.getSuffix().isEmpty()) entity.setNameSuffix(hn.getSuffixAsSingleText());
+            if (!hn.getSuffix().isEmpty()) entity.setNameSuffix(String.join(" ", hn.getSuffix().stream()
+                    .map(StringType::getValue).filter(v -> !isBlank(v)).toList()));
         }
         if (incoming.hasActive()) entity.setActive(incoming.getActive());
         if (incoming.hasGender()) entity.setGender(incoming.getGender().toCode().toUpperCase(Locale.ROOT));

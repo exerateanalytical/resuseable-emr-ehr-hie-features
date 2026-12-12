@@ -6,6 +6,7 @@ import com.opeshealth.healthcore.orders.service.UnifiedOrdersResultsService.*;
 import com.opeshealth.healthcore.security.audit.ClinicalAuditService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.security.access.AccessDeniedException;
 
 import java.math.BigDecimal;
 import java.util.*;
@@ -67,8 +68,76 @@ class UnifiedOrdersResultsServiceTest {
 
         ClinicalResultEntity acked = service.acknowledgeCriticalResult(facId, prelim.getId(), "dr.attending",
                 "Verbal read-back completed and calcium gluconate ordered");
-        assertTrue(acked.isCriticalAcknowledged());
+        assertTrue(acked.isCriticalAckRequired());
+        assertEquals("dr.attending", acked.getCriticalAckBy());
+        assertNotNull(acked.getCriticalAckAt());
+        assertEquals("Verbal read-back completed and calcium gluconate ordered", acked.getCriticalAckNotes());
+        var firstAckAt = acked.getCriticalAckAt();
+        assertThrows(IllegalStateException.class, () -> service.acknowledgeCriticalResult(
+                facId, prelim.getId(), "dr.other", "second acknowledgment"));
+        assertEquals(firstAckAt, acked.getCriticalAckAt());
+        assertEquals("dr.attending", acked.getCriticalAckBy());
+        assertEquals("Verbal read-back completed and calcium gluconate ordered", acked.getCriticalAckNotes());
         assertNotNull(service.toFhirServiceRequest(order));
         assertNotNull(service.toFhirDiagnosticReport(acked));
+    }
+
+    @Test
+    void missingScopeIsDeniedBeforeRepositoryAccess() {
+        assertThrows(AccessDeniedException.class, () -> service.verifyResult(null, UUID.randomUUID(), "synthetic"));
+        assertThrows(AccessDeniedException.class, () -> service.cancelOrder(null, UUID.randomUUID(), "synthetic"));
+        verifyNoInteractions(resultRepo, orderRepo);
+    }
+
+    @Test
+    void foreignOrMismatchedResultsCannotBeAcknowledged() {
+        UUID facility = UUID.randomUUID();
+        UUID requested = UUID.randomUUID();
+        ClinicalResultEntity row = new ClinicalResultEntity();
+        row.setFacilityId(UUID.randomUUID());
+        row.setCriticalAckRequired(true);
+        when(resultRepo.findByIdAndFacilityId(requested, facility)).thenReturn(Optional.of(row));
+        assertThrows(AccessDeniedException.class, () -> service.acknowledgeCriticalResult(facility, requested, "synthetic", null));
+        row.setFacilityId(facility);
+        assertThrows(AccessDeniedException.class, () -> service.acknowledgeCriticalResult(facility, requested, "synthetic", null));
+        row.setId(requested);
+        row.setFacilityId(null);
+        assertThrows(AccessDeniedException.class, () -> service.acknowledgeCriticalResult(facility, requested, "synthetic", null));
+        assertNull(row.getCriticalAckAt());
+        verify(resultRepo, never()).save(any());
+    }
+
+    @Test
+    void foreignOrMismatchedOrderCannotBeCancelled() {
+        UUID facility = UUID.randomUUID();
+        UUID requested = UUID.randomUUID();
+        UnifiedClinicalOrderEntity row = new UnifiedClinicalOrderEntity();
+        row.setFacilityId(UUID.randomUUID());
+        when(orderRepo.findByIdAndFacilityId(requested, facility)).thenReturn(Optional.of(row));
+        assertThrows(AccessDeniedException.class, () -> service.cancelOrder(facility, requested, "synthetic"));
+        row.setFacilityId(facility);
+        assertThrows(AccessDeniedException.class, () -> service.cancelOrder(facility, requested, "synthetic"));
+        assertEquals(OrderStatus.ORDERED, row.getStatus());
+        verify(orderRepo, never()).save(any());
+    }
+
+    @Test
+    void resultWithMismatchedPatientCannotBeVerified() {
+        UUID facility = UUID.randomUUID();
+        UnifiedClinicalOrderEntity order = new UnifiedClinicalOrderEntity();
+        order.setFacilityId(facility);
+        order.setPatientId(UUID.randomUUID());
+        ClinicalResultEntity result = new ClinicalResultEntity();
+        result.setFacilityId(facility);
+        result.setOrderId(order.getId());
+        result.setPatientId(UUID.randomUUID());
+        when(resultRepo.findByIdAndFacilityId(result.getId(), facility)).thenReturn(Optional.of(result));
+        when(orderRepo.findByIdAndFacilityId(order.getId(), facility)).thenReturn(Optional.of(order));
+        assertThrows(AccessDeniedException.class, () -> service.verifyResult(facility, result.getId(), "synthetic"));
+        assertEquals(ResultStatus.PRELIMINARY, result.getStatus());
+        assertEquals(OrderStatus.ORDERED, order.getStatus());
+        verify(resultRepo, never()).save(any());
+        verify(orderRepo, never()).save(any());
+        verifyNoInteractions(reflexRuleRepo);
     }
 }

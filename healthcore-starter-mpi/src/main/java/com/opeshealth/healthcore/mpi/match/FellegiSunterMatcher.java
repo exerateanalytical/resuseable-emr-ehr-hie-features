@@ -13,7 +13,6 @@ import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientAggregateEntity;
 
 import java.text.Normalizer;
 import java.util.Locale;
-import java.util.Objects;
 
 /**
  * Pure-Java phonetic encoder and probabilistic Fellegi-Sunter patient deduplication scorer.
@@ -69,20 +68,22 @@ public final class FellegiSunterMatcher {
             String gender, String phone, PatientAggregateEntity candidate) {
         double weight = 0.0;
 
-        if (Objects.equals(birthDate, candidate.getBirthDate())) {
+        if (birthDate != null && birthDate.equals(candidate.getBirthDate())) {
             weight += 0.30;
         } else if (birthDate != null && candidate.getBirthDate() != null
                 && birthDate.getYear() == candidate.getBirthDate().getYear()) {
             weight += 0.10;
         }
 
-        if (phoneticKey(familyName).equals(phoneticKey(candidate.getFamilyName()))) {
+        String familyKey = phoneticKey(familyName);
+        if (!familyKey.isEmpty() && familyKey.equals(phoneticKey(candidate.getFamilyName()))) {
             weight += familyName.equalsIgnoreCase(candidate.getFamilyName()) ? 0.28 : 0.20;
         }
-        if (phoneticKey(givenName).equals(phoneticKey(candidate.getGivenName()))) {
+        String givenKey = phoneticKey(givenName);
+        if (!givenKey.isEmpty() && givenKey.equals(phoneticKey(candidate.getGivenName()))) {
             weight += givenName.equalsIgnoreCase(candidate.getGivenName()) ? 0.22 : 0.15;
         }
-        if (gender != null && gender.equalsIgnoreCase(candidate.getGender())) {
+        if (gender != null && !gender.isBlank() && gender.equalsIgnoreCase(candidate.getGender())) {
             weight += 0.08;
         }
         if (phone != null && !phone.isBlank() && phone.equals(candidate.getPrimaryPhone())) {

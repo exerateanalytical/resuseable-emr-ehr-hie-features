@@ -290,12 +290,15 @@ public class UnifiedOrdersResultsService {
         if (result.getStatus() != ResultStatus.PRELIMINARY) {
             throw new IllegalStateException("Only PRELIMINARY results can be verified; current status=" + result.getStatus());
         }
+        UnifiedClinicalOrderEntity order = requireOrder(facilityId, result.getOrderId());
+        if (result.getPatientId() == null || !Objects.equals(result.getPatientId(), order.getPatientId())) {
+            throw new AccessDeniedException("Result patient does not match order.");
+        }
         result.setStatus(ResultStatus.FINAL);
         result.setVerifiedBy(verifierId != null ? verifierId : "SYSTEM");
         result.setVerifiedAt(Instant.now());
         ClinicalResultEntity saved = resultRepo.save(result);
 
-        UnifiedClinicalOrderEntity order = requireOrder(facilityId, result.getOrderId());
         order.setStatus(OrderStatus.VERIFIED);
         order.setUpdatedAt(Instant.now());
         orderRepo.save(order);
@@ -376,6 +379,9 @@ public class UnifiedOrdersResultsService {
         ClinicalResultEntity result = requireResult(facilityId, resultId);
         if (!result.isCriticalAckRequired()) {
             throw new IllegalStateException("Result does not require critical-value acknowledgment.");
+        }
+        if (result.getCriticalAckAt() != null || result.getCriticalAckBy() != null) {
+            throw new IllegalStateException("Critical acknowledgment already recorded or requires integrity review.");
         }
         result.setCriticalAckBy(clinicianId.trim());
         result.setCriticalAckAt(Instant.now());
@@ -474,12 +480,20 @@ public class UnifiedOrdersResultsService {
     }
 
     private UnifiedClinicalOrderEntity requireOrder(UUID facilityId, UUID orderId) {
+        if (facilityId == null || orderId == null) {
+            throw new AccessDeniedException("Order and facility scope required.");
+        }
         return orderRepo.findByIdAndFacilityId(orderId, facilityId)
+                .filter(row -> facilityId.equals(row.getFacilityId()) && orderId.equals(row.getId()))
                 .orElseThrow(() -> new AccessDeniedException("Order not found in active facility."));
     }
 
     private ClinicalResultEntity requireResult(UUID facilityId, UUID resultId) {
+        if (facilityId == null || resultId == null) {
+            throw new AccessDeniedException("Result and facility scope required.");
+        }
         return resultRepo.findByIdAndFacilityId(resultId, facilityId)
+                .filter(row -> facilityId.equals(row.getFacilityId()) && resultId.equals(row.getId()))
                 .orElseThrow(() -> new AccessDeniedException("Result not found in active facility."));
     }
 

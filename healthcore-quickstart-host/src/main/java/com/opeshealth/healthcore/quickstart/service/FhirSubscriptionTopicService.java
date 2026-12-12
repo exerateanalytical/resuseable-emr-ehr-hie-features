@@ -10,7 +10,8 @@
 package com.opeshealth.healthcore.quickstart.service;
 
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -51,6 +52,8 @@ public class FhirSubscriptionTopicService {
             "https://opeshealthsystems.com/fhir/SubscriptionTopic/encounter-admit";
     public static final String TOPIC_CRITICAL_OBSERVATION_ALERT =
             "https://opeshealthsystems.com/fhir/SubscriptionTopic/critical-observation-alert";
+    public static final String TOPIC_CRITICAL_RADIOLOGY_FINDING =
+            "https://opeshealthsystems.com/fhir/SubscriptionTopic/critical-radiology-finding";
     public static final String TOPIC_BREAK_THE_GLASS_INVOKED =
             "https://opeshealthsystems.com/fhir/SubscriptionTopic/break-the-glass-invoked";
     public static final String TOPIC_MDRO_OUTBREAK_DETECTED =
@@ -186,6 +189,15 @@ public class FhirSubscriptionTopicService {
                 List.of("facilityId", "patientId", "escalationTier")
         ));
         registerTopic(new SubscriptionTopicDefinition(
+                TOPIC_CRITICAL_RADIOLOGY_FINDING,
+                "critical-radiology-finding",
+                "Critical Radiology Finding",
+                "active",
+                "DiagnosticReport",
+                "Fires when a radiology report is signed with an explicit critical finding.",
+                List.of("facilityId", "patientId", "severity")
+        ));
+        registerTopic(new SubscriptionTopicDefinition(
                 TOPIC_BREAK_THE_GLASS_INVOKED,
                 "break-the-glass-invoked",
                 "DS4P Break-the-Glass Emergency Privacy Override Alert",
@@ -250,7 +262,7 @@ public class FhirSubscriptionTopicService {
         }
 
         UUID subscriptionId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         String secret = (request.hmacSecret() != null && !request.hmacSecret().isBlank())
                 ? request.hmacSecret().trim()
                 : "opes-hmac-" + subscriptionId;
@@ -282,19 +294,21 @@ public class FhirSubscriptionTopicService {
     }
 
     public List<FhirSubscriptionRegistration> listSubscriptions(UUID facilityId, String topicUrl) {
+        UUID active = requireFacility(facilityId);
         String normalizedTopic = (topicUrl != null && !topicUrl.isBlank())
                 ? resolveCanonicalTopicUrl(topicUrl.trim())
                 : null;
         return subscriptionsById.values().stream()
-                .filter(s -> facilityId == null || Objects.equals(facilityId, s.facilityId()))
+                .filter(s -> active.equals(s.facilityId()))
                 .filter(s -> normalizedTopic == null || normalizedTopic.equalsIgnoreCase(s.topicUrl()))
                 .sorted(Comparator.comparing(FhirSubscriptionRegistration::createdAt).reversed())
                 .toList();
     }
 
     public FhirSubscriptionRegistration getSubscription(UUID subscriptionId) {
+        UUID active = requireFacility(null);
         FhirSubscriptionRegistration found = subscriptionsById.get(subscriptionId);
-        if (found == null) {
+        if (found == null || !active.equals(found.facilityId())) {
             throw new NoSuchElementException("FHIR Subscription not found: " + subscriptionId);
         }
         return found;
@@ -330,6 +344,7 @@ public class FhirSubscriptionTopicService {
         if (event == null || event.topicUrl() == null || event.topicUrl().isBlank()) {
             throw new IllegalArgumentException("SubscriptionEventDispatchRequest with topicUrl is required");
         }
+        UUID active = requireFacility(event.facilityId());
         String canonicalTopic = resolveCanonicalTopicUrl(event.topicUrl().trim());
         Instant now = Instant.now();
         String focusRef = (event.focusResourceType() != null ? event.focusResourceType() : "Basic")
@@ -338,7 +353,7 @@ public class FhirSubscriptionTopicService {
         List<SubscriptionNotificationDelivery> matchedDeliveries = new ArrayList<>();
 
         for (FhirSubscriptionRegistration sub : subscriptionsById.values()) {
-            if (sub.status() != SubscriptionStatus.ACTIVE) {
+            if (!active.equals(sub.facilityId()) || sub.status() != SubscriptionStatus.ACTIVE) {
                 continue;
             }
             if (!sub.topicUrl().equalsIgnoreCase(canonicalTopic)) {
@@ -353,13 +368,16 @@ public class FhirSubscriptionTopicService {
                     .incrementAndGet();
 
             String bundleJson = buildR5BackportNotificationBundleJson(sub, eventSeq, focusRef, event, now);
-            String secret = hmacSecretsBySubscriptionId.getOrDefault(sub.subscriptionId(), "opes-default-secret");
+            String secret = hmacSecretsBySubscriptionId.get(sub.subscriptionId());
+            if (secret == null) {
+                throw new IllegalStateException("Subscription signing key unavailable");
+            }
             String signature = "sha256=" + computeHmacSha256(secret, bundleJson);
 
             SubscriptionNotificationDelivery delivery = new SubscriptionNotificationDelivery(
                     UUID.randomUUID(),
                     sub.subscriptionId(),
-                    event.facilityId() != null ? event.facilityId() : sub.facilityId(),
+                    active,
                     canonicalTopic,
                     eventSeq,
                     sub.channelType().fhirCode(),
@@ -370,8 +388,8 @@ public class FhirSubscriptionTopicService {
                     event.summary(),
                     signature,
                     bundleJson,
-                    "DELIVERED_200_OK",
-                    now
+                    "PREPARED_NOT_DELIVERED",
+                    null
             );
 
             synchronized (deliveries) {
@@ -379,28 +397,14 @@ public class FhirSubscriptionTopicService {
             }
             matchedDeliveries.add(delivery);
 
-            subscriptionsById.put(sub.subscriptionId(), new FhirSubscriptionRegistration(
-                    sub.subscriptionId(),
-                    sub.facilityId(),
-                    sub.topicUrl(),
-                    sub.channelType(),
-                    sub.endpointUrl(),
-                    sub.payloadContentType(),
-                    sub.filterCriteria(),
-                    sub.subscriberName(),
-                    sub.status(),
-                    eventSeq,
-                    sub.createdAt(),
-                    now
-            ));
         }
 
         if (fhirAuditLoggingService != null && !matchedDeliveries.isEmpty()) {
             fhirAuditLoggingService.recordFhirAccess(new FhirAuditLoggingService.FhirAccessAuditCommand(
-                    (event.facilityId() != null ? event.facilityId() : PatientService.DEFAULT_FACILITY_ID).toString(),
+                    active.toString(),
                     "SUBSCRIPTION_DISPATCH_ENGINE",
                     "SYSTEM",
-                    "FHIR_SUBSCRIPTION_EVENT_PUSH",
+                    "FHIR_SUBSCRIPTION_NOTIFICATION_PREPARE",
                     "Subscription",
                     canonicalTopic,
                     event.patientId(),
@@ -410,23 +414,34 @@ public class FhirSubscriptionTopicService {
                     null,
                     "SUCCESS",
                     0L,
-                    "Delivered " + matchedDeliveries.size() + " notifications for topic " + canonicalTopic
+                    "Prepared " + matchedDeliveries.size() + " notifications; delivery not verified for topic " + canonicalTopic
             ));
         }
 
-        log.info("Dispatched {} FHIR R5-Backport Subscription notifications for topic={}",
+        log.info("Prepared {} FHIR R5-Backport Subscription notifications (not delivered) for topic={}",
                 matchedDeliveries.size(), canonicalTopic);
         return List.copyOf(matchedDeliveries);
     }
 
     public List<SubscriptionNotificationDelivery> listDeliveries(UUID subscriptionId, UUID patientId) {
+        UUID active = requireFacility(null);
         synchronized (deliveries) {
             return deliveries.stream()
+                    .filter(d -> active.equals(d.facilityId()))
                     .filter(d -> subscriptionId == null || Objects.equals(subscriptionId, d.subscriptionId()))
                     .filter(d -> patientId == null || Objects.equals(patientId, d.patientId()))
-                    .sorted(Comparator.comparing(SubscriptionNotificationDelivery::deliveredAt).reversed())
+                    .sorted(Comparator.comparing(SubscriptionNotificationDelivery::deliveredAt, Comparator.nullsLast(Comparator.reverseOrder())))
                     .toList();
         }
+    }
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
+        return active;
     }
 
     private String resolveCanonicalTopicUrl(String rawTopic) {
@@ -451,14 +466,15 @@ public class FhirSubscriptionTopicService {
             String key = entry.getKey();
             String expected = entry.getValue();
             if (expected == null || expected.isBlank()) {
-                continue;
-            }
-            if ("patientId".equalsIgnoreCase(key) && event.patientId() != null
-                    && !expected.equalsIgnoreCase(event.patientId().toString())) {
                 return false;
             }
-            if ("severity".equalsIgnoreCase(key) && event.severity() != null
-                    && !expected.equalsIgnoreCase(event.severity())) {
+            String actual = switch (key.toLowerCase(Locale.ROOT)) {
+                case "facilityid" -> sub.facilityId().toString();
+                case "patientid" -> event.patientId() == null ? null : event.patientId().toString();
+                case "severity" -> event.severity();
+                default -> null;
+            };
+            if (actual == null || !expected.equalsIgnoreCase(actual)) {
                 return false;
             }
         }
