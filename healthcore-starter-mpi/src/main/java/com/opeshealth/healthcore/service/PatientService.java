@@ -455,6 +455,10 @@ public class PatientService {
     @Transactional(readOnly = true)
     @ClinicalAudit(action = "PATIENT_READ", resourceType = "Patient")
     public PatientAggregateEntity getPatientById(UUID id) {
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility != null) {
+            return resolvePatientInFacility(id, activeFacility);
+        }
         PatientAggregateEntity found = patientRepo.findById(id)
                 .orElseThrow(() -> new NoSuchElementException("Patient not found: " + id));
         return resolveSurviving(found);
@@ -487,6 +491,14 @@ public class PatientService {
 
     @Transactional(readOnly = true)
     public Optional<PatientAggregateEntity> findPatientById(UUID id) {
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility != null) {
+            try {
+                return Optional.of(resolvePatientInFacility(id, activeFacility));
+            } catch (NoSuchElementException notFound) {
+                return Optional.empty();
+            }
+        }
         return patientRepo.findById(id).map(this::resolveSurviving);
     }
 
