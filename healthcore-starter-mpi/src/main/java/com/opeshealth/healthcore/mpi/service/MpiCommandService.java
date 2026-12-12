@@ -272,24 +272,9 @@ public class MpiCommandService {
     @Transactional(readOnly = true)
     public List<MatchCandidate> findProbabilisticMatches(
             String familyName, String givenName, LocalDate birthDate, String gender, String phone) {
-        String blockKey = FellegiSunterMatcher.phoneticKey(familyName);
-        int year = birthDate.getYear();
-        List<UUID> blockIds = phoneticRepo
-                .findByFamilyMetaphoneAndBirthYearBetween(blockKey, year - 2, year + 2)
-                .stream()
-                .map(PatientPhoneticIndexEntity::getPatientId)
-                .toList();
-        if (blockIds.isEmpty()) return List.of();
-
-        return patientRepo.findByIdIn(blockIds).stream()
-                .filter(PatientAggregateEntity::isGoldenRecord)
-                .map(c -> {
-                    double score = FellegiSunterMatcher.score(familyName, givenName, birthDate, gender, phone, c);
-                    return new MatchCandidate(c, score, FellegiSunterMatcher.classify(score));
-                })
-                .filter(mc -> mc.score() >= 0.50)
-                .sorted(Comparator.comparingDouble(MatchCandidate::score).reversed())
-                .toList();
+        UUID facilityId = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new SecurityException("Facility scope required"));
+        return findProbabilisticMatchesInFacility(facilityId, familyName, givenName, birthDate, gender, phone);
     }
 
     /** Facility-authorized duplicate matching for the REST boundary. */

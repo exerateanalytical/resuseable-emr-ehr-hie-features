@@ -13,6 +13,7 @@ import com.opeshealth.healthcore.mpi.service.MpiCommandService.*;
 import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
 import com.opeshealth.healthcore.security.crypto.PiiVaultCrypto;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.ApplicationEventPublisher;
@@ -24,6 +25,7 @@ import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.*;
@@ -132,15 +134,52 @@ class MpiCommandServiceTest {
         block.setGivenMetaphone(FellegiSunterMatcher.phoneticKey("Jean"));
         block.setBirthYear(1990);
 
-        when(phoneticRepo.findByFamilyMetaphoneAndBirthYearBetween(anyString(), anyInt(), anyInt()))
+        existing.setActive(true);
+        when(phoneticRepo.findByFacilityAndFamilyMetaphoneAndBirthYearBetween(
+                facilityId, FellegiSunterMatcher.phoneticKey("Mbappe"), 1988, 1992))
                 .thenReturn(List.of(block));
-        when(patientRepo.findByIdIn(List.of(existing.getId()))).thenReturn(List.of(existing));
+        var foreign = new PatientAggregateEntity();
+        foreign.setFacilityId(UUID.randomUUID());
+        foreign.setActive(true);
+        foreign.setGoldenRecord(true);
+        foreign.setFamilyName(existing.getFamilyName());
+        foreign.setGivenName(existing.getGivenName());
+        foreign.setBirthDate(existing.getBirthDate());
+        foreign.setGender(existing.getGender());
+        foreign.setPrimaryPhone(existing.getPrimaryPhone());
+        assertTrue(FellegiSunterMatcher.score(existing.getFamilyName(), existing.getGivenName(),
+                existing.getBirthDate(), existing.getGender(), existing.getPrimaryPhone(), foreign) >= 0.88);
+        when(patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(
+                facilityId, List.of(existing.getId()))).thenReturn(List.of(existing, foreign));
 
-        List<FellegiSunterMatcher.MatchCandidate> matches = service.findProbabilisticMatches(
-                "Mbappe", "Jean", LocalDate.of(1990, 4, 15), "male", "+237670112233");
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            List<FellegiSunterMatcher.MatchCandidate> matches = service.findProbabilisticMatches(
+                    "Mbappe", "Jean", LocalDate.of(1990, 4, 15), "male", "+237670112233");
+            assertEquals(1, matches.size());
+            assertEquals(existing.getId(), matches.getFirst().candidate().getId());
+            assertTrue(matches.getFirst().score() >= 0.85);
+            verify(phoneticRepo, never()).findByFamilyMetaphoneAndBirthYearBetween(anyString(), anyInt(), anyInt());
+            verify(patientRepo, never()).findByIdIn(anyCollection());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
 
-        assertEquals(1, matches.size());
-        assertTrue(matches.getFirst().score() >= 0.85);
+    @Test
+    void legacyProbabilisticMatchWithoutFacilityFailsBeforeRepositoryAccess() {
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.clear();
+            assertThrows(SecurityException.class, () -> service.findProbabilisticMatches(
+                    "Synthetic", "Example", LocalDate.of(1990, 1, 1), "female", null));
+            verifyNoInteractions(phoneticRepo, patientRepo);
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
     }
 
     @Test

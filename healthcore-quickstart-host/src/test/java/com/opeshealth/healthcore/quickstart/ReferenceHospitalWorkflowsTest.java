@@ -457,8 +457,12 @@ class ReferenceHospitalWorkflowsTest {
         block.setGivenMetaphone(FellegiSunterMatcher.phoneticKey("Jean"));
         block.setBirthYear(1975);
 
-        when(phoneticRepo.findByFamilyMetaphoneAndBirthYearBetween(anyString(), anyInt(), anyInt())).thenReturn(List.of(block));
-        when(patientRepo.findByIdIn(List.of(p1.getId()))).thenReturn(List.of(p1));
+        p1.setActive(true);
+        p1.setGoldenRecord(true);
+        when(phoneticRepo.findByFacilityAndFamilyMetaphoneAndBirthYearBetween(
+                facilityId, FellegiSunterMatcher.phoneticKey("Fotso"), 1973, 1977)).thenReturn(List.of(block));
+        when(patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(
+                facilityId, List.of(p1.getId()))).thenReturn(List.of(p1));
         when(patientRepo.findById(p1.getId())).thenReturn(Optional.of(p1));
         when(patientRepo.findById(p2.getId())).thenReturn(Optional.of(p2));
         when(patientRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
