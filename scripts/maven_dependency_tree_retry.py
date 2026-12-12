@@ -4,7 +4,10 @@ import re
 import subprocess
 import time
 
-COMMAND = ["mvn", "-B", "-ntp", "dependency:tree", "-DoutputFile=target/dependency-tree.txt"]
+# Keep the previously resolved plugin version; avoid remote prefix/version discovery.
+COMMAND = ["mvn", "-B", "-ntp",
+           "org.apache.maven.plugins:maven-dependency-plugin:3.7.0:tree",
+           "-DoutputFile=target/dependency-tree.txt"]
 DELAYS = (30, 60)
 
 

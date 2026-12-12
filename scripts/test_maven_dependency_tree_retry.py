@@ -25,6 +25,15 @@ class DependencyTreeRetryTest(unittest.TestCase):
             self.assertEqual(COMMAND, invocation.args[0])
         return code, runner, sleeper, log.getvalue()
 
+    def test_preflight_uses_exact_plugin_coordinates_on_every_attempt(self):
+        _, runner, _, _ = self.exercise([result(1, RATE_LIMIT), result(0, "BUILD SUCCESS\n")])
+        expected = ["mvn", "-B", "-ntp",
+                    "org.apache.maven.plugins:maven-dependency-plugin:3.7.0:tree",
+                    "-DoutputFile=target/dependency-tree.txt"]
+        self.assertEqual(2, runner.call_count)
+        for invocation in runner.call_args_list:
+            self.assertEqual(expected, invocation.args[0])
+
     def test_success_does_not_retry(self):
         code, runner, sleeper, _ = self.exercise([result(0, "BUILD SUCCESS\n")])
         self.assertEqual(0, code)
