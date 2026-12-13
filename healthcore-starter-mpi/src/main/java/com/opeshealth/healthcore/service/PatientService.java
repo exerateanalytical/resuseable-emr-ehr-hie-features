@@ -577,6 +577,8 @@ public class PatientService {
     @Transactional
     @ClinicalAudit(action = "PATIENT_UPDATE", resourceType = "Patient")
     public PatientAggregateEntity updatePatient(UUID id, PatientAggregateEntity updates, Long expectedVersion) {
+        Objects.requireNonNull(updates, "Patient updates are required");
+        resolveWriteFacility(updates.getFacilityId());
         PatientAggregateEntity existing = getPatientById(id);
         if (expectedVersion != null && existing.getVersion() != expectedVersion) {
             throw new OptimisticLockingFailureException(
