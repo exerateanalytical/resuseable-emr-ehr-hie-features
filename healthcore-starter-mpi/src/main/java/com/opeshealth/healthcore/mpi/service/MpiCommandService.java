@@ -326,7 +326,8 @@ public class MpiCommandService {
         return patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(facilityId, blockIds)
                 .stream()
                 .filter(c -> c != null && facilityId.equals(c.getFacilityId())
-                        && authorizedIds.contains(c.getId()) && c.isActive() && c.isGoldenRecord())
+                        && authorizedIds.contains(c.getId()) && c.isActive() && c.isGoldenRecord()
+                        && c.getSurvivingPatientId() == null)
                 .map(c -> {
                     double score = FellegiSunterMatcher.score(familyName, givenName, birthDate, gender, phone, c);
                     return new MatchCandidate(c, score, FellegiSunterMatcher.classify(score));
