@@ -250,6 +250,61 @@ class PatientServiceScopedSurvivorTest {
         verify(repo).deleteById(other.getId());
     }
 
+    @Test void aggregateChronologyRejectsDeathBeforeBirthBeforeRegistrationPersistence() {
+        var outbox = mock(com.opeshealth.healthcore.persistence.outbox.OutboxRelayService.OutboxRepository.class);
+        var scoped = new PatientService(repo, identifiers, demographics, null, outbox);
+        var entity = new PatientAggregateEntity();
+        entity.setFacilityId(FACILITY);
+        entity.setMrn("SYNTHETIC-CHRONOLOGY");
+        entity.setFamilyName("Synthetic");
+        entity.setGivenName("Fixture");
+        var birth = java.time.LocalDate.of(2000, 1, 2);
+        var zone = java.time.ZoneId.systemDefault();
+        entity.setBirthDate(birth);
+        entity.setGender("male");
+        entity.setDeceased(true);
+        entity.setDeceasedAt(birth.minusDays(1).atTime(12, 0).atZone(zone).toInstant());
+
+        var rejected = assertThrows(IllegalArgumentException.class, () -> scoped.createPatient(entity));
+        assertEquals("Patient deceasedDateTime cannot precede birthDate", rejected.getMessage());
+        verifyNoInteractions(repo, identifiers, demographics, outbox);
+
+        entity.setDeceasedAt(birth.atTime(12, 0).atZone(zone).toInstant());
+        assertDoesNotThrow(() -> scoped.validateEntity(entity));
+        entity.setDeceasedAt(birth.plusDays(1).atTime(12, 0).atZone(zone).toInstant());
+        assertDoesNotThrow(() -> scoped.validateEntity(entity));
+        entity.setDeceasedAt(null);
+        assertDoesNotThrow(() -> scoped.validateEntity(entity));
+    }
+
+    @Test void partialFhirUpdateCannotMoveBirthAfterRecordedDeath() {
+        var outbox = mock(com.opeshealth.healthcore.persistence.outbox.OutboxRelayService.OutboxRepository.class);
+        var scoped = new PatientService(repo, identifiers, demographics, null, outbox);
+        var existing = new PatientAggregateEntity();
+        existing.setFacilityId(FACILITY);
+        existing.setMrn("SYNTHETIC-CHRONOLOGY");
+        existing.setFamilyName("Synthetic");
+        existing.setGivenName("Fixture");
+        existing.setGender("MALE");
+        existing.setBirthDate(java.time.LocalDate.of(2000, 1, 1));
+        existing.setActive(true);
+        existing.setGoldenRecord(true);
+        existing.setDeceased(true);
+        existing.setDeceasedAt(java.time.LocalDate.of(2001, 1, 1)
+                .atTime(12, 0).atZone(java.time.ZoneId.systemDefault()).toInstant());
+        when(repo.findByIdAndFacilityId(existing.getId(), FACILITY)).thenReturn(Optional.of(existing));
+
+        String incoming = """
+                {"resourceType":"Patient","name":[{"family":"Synthetic","given":["Fixture"]}],
+                 "gender":"male","birthDate":"2002-01-01"}
+                """;
+        var rejected = assertThrows(IllegalArgumentException.class,
+                () -> scoped.updateFromFhirJson(existing.getId(), incoming, null));
+        assertEquals("Patient deceasedDateTime cannot precede birthDate", rejected.getMessage());
+        verify(repo, never()).save(any());
+        verifyNoInteractions(identifiers, demographics, outbox);
+    }
+
     @Test void registrationRejectsConflictingFacilityBeforeRepositoryAccess() {
         UUID foreign = new UUID(0, 999);
         var entity = new PatientAggregateEntity();
