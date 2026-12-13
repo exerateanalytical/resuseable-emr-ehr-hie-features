@@ -16,6 +16,7 @@ import ca.uhn.fhir.validation.FhirValidator;
 import ca.uhn.fhir.validation.ResultSeverityEnum;
 import ca.uhn.fhir.validation.SingleValidationMessage;
 import ca.uhn.fhir.validation.ValidationResult;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientAggregateEntity;
 import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientDemographicsEntity;
 import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientIdentifierEntity;
@@ -422,7 +423,9 @@ public class PatientService {
         PatientAggregateEntity saved = patientRepo.save(entity);
         syncPhonetics(saved);
         emitOutboxEvent("Patient", saved.getId(), "PatientCreatedEvent",
-                "{\"patientId\":\"" + saved.getId() + "\",\"mrn\":\"" + saved.getMrn() + "\"}");
+                JsonNodeFactory.instance.objectNode()
+                        .put("patientId", saved.getId().toString())
+                        .put("mrn", saved.getMrn()).toString());
         return saved;
     }
 
@@ -445,7 +448,9 @@ public class PatientService {
         upsertIdentifiers(saved.getId(), incoming);
         PatientDemographicsEntity demo = upsertDemographics(saved.getId(), incoming);
         emitOutboxEvent("Patient", saved.getId(), "PatientCreatedEvent",
-                "{\"patientId\":\"" + saved.getId() + "\",\"mrn\":\"" + saved.getMrn() + "\"}");
+                JsonNodeFactory.instance.objectNode()
+                        .put("patientId", saved.getId().toString())
+                        .put("mrn", saved.getMrn()).toString());
 
         return hydrateFhirPatient(saved, demo);
     }
@@ -594,7 +599,9 @@ public class PatientService {
         PatientAggregateEntity saved = patientRepo.save(existing);
         syncPhonetics(saved);
         emitOutboxEvent("Patient", saved.getId(), "PatientUpdatedEvent",
-                "{\"patientId\":\"" + saved.getId() + "\",\"mrn\":\"" + saved.getMrn() + "\"}");
+                JsonNodeFactory.instance.objectNode()
+                        .put("patientId", saved.getId().toString())
+                        .put("mrn", saved.getMrn()).toString());
         return saved;
     }
 
@@ -630,7 +637,9 @@ public class PatientService {
         upsertIdentifiers(saved.getId(), incoming);
         PatientDemographicsEntity demo = upsertDemographics(saved.getId(), incoming);
         emitOutboxEvent("Patient", saved.getId(), "PatientUpdatedEvent",
-                "{\"patientId\":\"" + saved.getId() + "\",\"mrn\":\"" + saved.getMrn() + "\"}");
+                JsonNodeFactory.instance.objectNode()
+                        .put("patientId", saved.getId().toString())
+                        .put("mrn", saved.getMrn()).toString());
 
         return hydrateFhirPatient(saved, demo);
     }
