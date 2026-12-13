@@ -1282,6 +1282,11 @@ class HealthCoreDomainSafetyTest {
                     case "findByFacilityIdAndPrimaryPhone" -> patients.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && Objects.equals(e.getPrimaryPhone(), a[1]))
                             .toList();
+                    case "findByFacilityAndEitherPhone" -> patients.values().stream()
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[0])
+                                    && (Objects.equals(e.getPrimaryPhone(), a[1])
+                                    || Objects.equals(e.getSecondaryPhone(), a[1])))
+                            .toList();
                     case "findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc" -> patients.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && e.isActive())
                             .toList();
