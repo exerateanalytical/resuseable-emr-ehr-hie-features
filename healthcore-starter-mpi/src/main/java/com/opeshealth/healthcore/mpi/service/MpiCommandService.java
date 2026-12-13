@@ -49,6 +49,7 @@ public class MpiCommandService {
         List<PatientAggregateEntity> findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(UUID facilityId, Collection<UUID> ids);
         List<PatientAggregateEntity> findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(UUID facilityId);
         Optional<PatientAggregateEntity> findByFacilityIdAndEmailIgnoreCase(UUID facilityId, String email);
+        List<PatientAggregateEntity> findAllByFacilityIdAndEmailIgnoreCase(UUID facilityId, String email);
         List<PatientAggregateEntity> findByFacilityIdAndPrimaryPhone(UUID facilityId, String primaryPhone);
 
         @Query("""
