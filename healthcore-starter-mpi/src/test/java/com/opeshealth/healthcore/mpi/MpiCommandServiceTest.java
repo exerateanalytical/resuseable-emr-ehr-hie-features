@@ -284,6 +284,47 @@ class MpiCommandServiceTest {
     }
 
     @Test
+    void probabilisticMatchesRejectGoldenRecordsWithSurvivorPointers() {
+        var candidate = new PatientAggregateEntity();
+        candidate.setFacilityId(facilityId);
+        candidate.setActive(true);
+        candidate.setGoldenRecord(true);
+        candidate.setFamilyName("Synthetic");
+        candidate.setGivenName("Example");
+        candidate.setBirthDate(LocalDate.of(1990, 1, 1));
+        candidate.setGender("female");
+        candidate.setPrimaryPhone("000000000");
+        var block = new PatientPhoneticIndexEntity();
+        block.setPatientId(candidate.getId());
+        when(phoneticRepo.findByFacilityAndFamilyMetaphoneAndBirthYearBetween(
+                facilityId, FellegiSunterMatcher.phoneticKey("Synthetic"), 1988, 1992))
+                .thenReturn(List.of(block));
+        when(patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(
+                facilityId, List.of(candidate.getId()))).thenReturn(List.of(candidate));
+
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            var matches = service.findProbabilisticMatches("Synthetic", "Example",
+                    candidate.getBirthDate(), "female", "000000000");
+            assertEquals(1, matches.size());
+            assertEquals(candidate.getId(), matches.getFirst().candidate().getId());
+            assertTrue(matches.getFirst().score() >= 0.88);
+            candidate.setSurvivingPatientId(UUID.randomUUID());
+            assertTrue(service.findProbabilisticMatches("Synthetic", "Example",
+                    candidate.getBirthDate(), "female", "000000000").isEmpty());
+            candidate.setSurvivingPatientId(candidate.getId());
+            assertTrue(service.findProbabilisticMatches("Synthetic", "Example",
+                    candidate.getBirthDate(), "female", "000000000").isEmpty());
+            verify(patientRepo, never()).findByIdIn(anyCollection());
+            verify(patientRepo, never()).findById(any());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
     void legacyProbabilisticMatchWithoutFacilityFailsBeforeRepositoryAccess() {
         var previous = FacilityContext.getFacilityId();
         try {
