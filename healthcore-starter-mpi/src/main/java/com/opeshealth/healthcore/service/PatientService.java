@@ -411,7 +411,7 @@ public class PatientService {
         Objects.requireNonNull(entity, "Patient entity is required");
         entity.setFacilityId(resolveWriteFacility(entity.getFacilityId()));
         if (isBlank(entity.getMrn())) {
-            entity.setMrn("OPES-" + System.currentTimeMillis());
+            entity.setMrn("OPES-" + UUID.randomUUID());
         }
         validateEntity(entity);
         patientRepo.findByFacilityIdAndMrn(entity.getFacilityId(), entity.getMrn()).ifPresent(existing -> {
@@ -439,7 +439,7 @@ public class PatientService {
         PatientAggregateEntity entity = new PatientAggregateEntity();
         entity.setFacilityId(resolvedFacility);
         String mrn = extractMrn(incoming);
-        entity.setMrn(!isBlank(mrn) ? mrn : "OPES-" + System.currentTimeMillis());
+        entity.setMrn(!isBlank(mrn) ? mrn : "OPES-" + UUID.randomUUID());
         applyFhirFieldsToEntity(entity, incoming);
         validateEntity(entity);
 
