@@ -1539,6 +1539,13 @@ class HealthCoreDomainSafetyTest {
 
         PatientService patientService = new PatientService(patRepo);
         UUID facId = UUID.randomUUID();
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+        com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> patientService.createFromFhirJson(facId, "{}"));
+        assertTrue(patients.isEmpty());
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facId);
 
         // Unknown FHIR R4 property rejected strictly by StrictErrorHandler before persistence
         assertThrows(IllegalArgumentException.class, () -> patientService.createFromFhirJson(facId, """
@@ -1561,6 +1568,7 @@ class HealthCoreDomainSafetyTest {
                 """));
         assertTrue(patients.isEmpty());
 
+        com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
         // Direct HAPI FHIR R4 schema validator check on valid Patient
         assertNotNull(PatientService.class.getResource("/org/hl7/fhir/r4/model/schema/fhir-single.xsd"),
                 "FHIR R4 validation schema must be present on the runtime classpath");
@@ -1575,6 +1583,10 @@ class HealthCoreDomainSafetyTest {
                 """);
         ValidationResult schemaResult = patientService.validatePatientSchema(validFhirPatient);
         assertTrue(schemaResult.isSuccessful());
+        } finally {
+            com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
+            priorFacility.ifPresent(com.opeshealth.healthcore.security.tenant.FacilityContext::setFacilityId);
+        }
     }
 
     @Test
@@ -4172,6 +4184,9 @@ class HealthCoreDomainSafetyTest {
                 new com.opeshealth.healthcore.quickstart.web.IdentityMatchingController(matchingService, patientService);
 
         UUID facilityId = UUID.randomUUID();
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
 
         // 1. Seed three patients: two near-duplicate records for the same patient ("Tavero Luma" vs "Taveró Lum")
         //    and one distinct patient ("Zelqua Fiona")
@@ -4217,9 +4232,7 @@ class HealthCoreDomainSafetyTest {
                 """);
         UUID p3Id = UUID.fromString(p3.getIdElement().getIdPart());
 
-        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
         var foreignFacility = UUID.randomUUID();
-        try {
             com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
             assertEquals(403, assertThrows(org.springframework.web.server.ResponseStatusException.class,
                     () -> controller.scanDatabaseForDuplicates(facilityId, facilityId, false, 0.65, null))
@@ -4913,6 +4926,9 @@ class HealthCoreDomainSafetyTest {
         var ipsController = new com.opeshealth.healthcore.quickstart.web.InternationalPatientSummaryController(ipsService);
 
         UUID facilityId = UUID.randomUUID();
+        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
+        try {
+        com.opeshealth.healthcore.security.tenant.FacilityContext.setFacilityId(facilityId);
         Patient createdPatient = patientService.createFromFhirJson(facilityId, """
                 {
                   "resourceType": "Patient",
@@ -4934,8 +4950,6 @@ class HealthCoreDomainSafetyTest {
                         List.of("Yellow Fever Vaccine — WHO ICVP"),
                         List.of("Laparoscopic appendectomy")
                 );
-        var priorFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId();
-        try {
         com.opeshealth.healthcore.security.tenant.FacilityContext.clear();
         assertThrows(org.springframework.security.access.AccessDeniedException.class,
                 () -> ipsController.seedPatientIpsData(seed));
