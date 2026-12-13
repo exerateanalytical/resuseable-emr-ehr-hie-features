@@ -305,6 +305,53 @@ class PatientServiceScopedSurvivorTest {
         verifyNoInteractions(identifiers, demographics, outbox);
     }
 
+    @Test void malformedFhirVersionTokensCannotReachMutationOrPatchCallback() {
+        var outbox = mock(com.opeshealth.healthcore.persistence.outbox.OutboxRelayService.OutboxRepository.class);
+        var scoped = new PatientService(repo, identifiers, demographics, null, outbox);
+        var existing = new PatientAggregateEntity();
+        existing.setFacilityId(FACILITY);
+        existing.setMrn("SYNTHETIC-VERSION");
+        existing.setFamilyName("Synthetic");
+        existing.setGivenName("Fixture");
+        existing.setBirthDate(java.time.LocalDate.of(2000, 1, 1));
+        existing.setGender("MALE");
+        existing.setActive(true);
+        existing.setGoldenRecord(true);
+        when(repo.findByIdAndFacilityId(existing.getId(), FACILITY)).thenReturn(Optional.of(existing));
+        String version = Long.toString(existing.getVersion());
+        var stale = org.springframework.dao.OptimisticLockingFailureException.class;
+        for (String invalid : List.of("W/W/\"" + version + "\"", "\"" + version,
+                version + "\"", "W/" + version, "\"\"" + version + "\"\"",
+                "W/\" " + version + " \"", Long.toString(existing.getVersion() + 1))) {
+            assertThrows(stale, () -> scoped.updateFromFhirJson(existing.getId(), "{}", invalid));
+            assertThrows(stale, () -> scoped.patchFhirPatientInFacility(existing.getId(), FACILITY,
+                    invalid, patient -> { fail("Rejected version must not invoke patch callback"); return "{}"; }));
+        }
+        verify(repo, never()).save(any());
+        verifyNoInteractions(identifiers, demographics, outbox);
+    }
+
+    @Test void validFhirVersionTokensStillReachPatchCallback() {
+        var existing = new PatientAggregateEntity();
+        existing.setFacilityId(FACILITY);
+        existing.setMrn("SYNTHETIC-VERSION");
+        existing.setFamilyName("Synthetic");
+        existing.setGivenName("Fixture");
+        existing.setBirthDate(java.time.LocalDate.of(2000, 1, 1));
+        existing.setGender("MALE");
+        existing.setActive(true);
+        existing.setGoldenRecord(true);
+        when(repo.findByIdAndFacilityId(existing.getId(), FACILITY)).thenReturn(Optional.of(existing));
+        String version = Long.toString(existing.getVersion());
+        var reached = new IllegalStateException("Synthetic patch callback reached");
+        for (String valid : Arrays.asList(null, "", version, "\"" + version + "\"", "W/\"" + version + "\"")) {
+            assertSame(reached, assertThrows(IllegalStateException.class,
+                    () -> service.patchFhirPatientInFacility(existing.getId(), FACILITY,
+                            valid, patient -> { throw reached; })));
+        }
+        verify(repo, never()).save(any());
+    }
+
     @Test void directUpdateRejectsConflictingFacilityBeforeLookupOrMutation() {
         var outbox = mock(com.opeshealth.healthcore.persistence.outbox.OutboxRelayService.OutboxRepository.class);
         var scoped = new PatientService(repo, identifiers, demographics, null, outbox);
