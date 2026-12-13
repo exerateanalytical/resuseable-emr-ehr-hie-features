@@ -180,6 +180,21 @@ class PatientServiceScopedSurvivorTest {
         verifyNoInteractions(repo, identifiers, demographics);
     }
 
+    @Test void registrationAndBusinessValidationRequireTrustedFacilityBeforeRepositoryAccess() {
+        FacilityContext.clear();
+        var denied = org.springframework.security.access.AccessDeniedException.class;
+        for (UUID requested : Arrays.asList(FACILITY, null)) {
+            var entity = new PatientAggregateEntity();
+            entity.setFacilityId(requested);
+            assertThrows(denied, () -> service.createPatient(entity));
+            assertEquals(requested, entity.getFacilityId());
+            assertThrows(denied, () -> service.createFromFhirJson(requested, "{}"));
+            assertThrows(denied, () -> service.validateFhirPatient(null, requested, true, null));
+            assertThrows(denied, () -> service.validateFhirPatient(null, requested, false, ALIAS));
+        }
+        verifyNoInteractions(repo, identifiers, demographics);
+    }
+
     @Test void registrationDefaultsToActiveFacilityBeforeDuplicateMrnCheck() {
         var entity = new PatientAggregateEntity();
         entity.setMrn("SYNTHETIC-MRN");
