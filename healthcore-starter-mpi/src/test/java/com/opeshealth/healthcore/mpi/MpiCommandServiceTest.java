@@ -103,6 +103,31 @@ class MpiCommandServiceTest {
     }
 
     @Test
+    void registrationOutboxSerializesExternalMrnAsOneJsonString() throws Exception {
+        String mrn = "SYN-\"quoted\"\\path";
+        when(patientRepo.save(any(PatientAggregateEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+        RegisterPatientCommand cmd = new RegisterPatientCommand(
+                facilityId, mrn, "Synthetic", "Fixture", LocalDate.of(2000, 1, 1),
+                "unknown", null, null, "en", null, null, null, null, null);
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            var saved = service.registerPatient(cmd);
+            var event = org.mockito.ArgumentCaptor.forClass(TransactionalOutboxEntity.class);
+            verify(outboxRepo).save(event.capture());
+            var payload = new com.fasterxml.jackson.databind.ObjectMapper()
+                    .readTree(event.getValue().getPayloadJson());
+            assertEquals(2, payload.size());
+            assertEquals(saved.getId().toString(), payload.get("patientId").asText());
+            assertEquals(mrn, payload.get("mrn").asText());
+            assertEquals(facilityId, event.getValue().getFacilityId());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
     void registrationRequiresMatchingFacilityBeforeAnyPersistenceOrEvent() {
         RegisterPatientCommand local = new RegisterPatientCommand(
                 facilityId, "SYN-REG-001", "Synthetic", "Patient",
