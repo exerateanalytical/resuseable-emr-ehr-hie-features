@@ -545,10 +545,14 @@ public class PatientService {
         }
 
         List<PatientAggregateEntity> candidates = resolveCandidatePool(criteria, scopedFacility);
-        List<PatientAggregateEntity> matched = candidates.stream()
+        // A patient may be represented by multiple entity instances after survivor resolution.
+        // Deduplicate by persistent identity only after scope and search-filter validation.
+        Map<UUID, PatientAggregateEntity> uniquePatients = new LinkedHashMap<>();
+        candidates.stream()
                 .flatMap(candidate -> resolveScopedSearchCandidate(candidate, scopedFacility).stream())
-                .distinct()
                 .filter(p -> matchesCriteria(p, criteria))
+                .forEach(p -> uniquePatients.putIfAbsent(p.getId(), p));
+        List<PatientAggregateEntity> matched = uniquePatients.values().stream()
                 .sorted(Comparator.comparing(PatientAggregateEntity::getFamilyName, Comparator.nullsLast(String::compareToIgnoreCase))
                         .thenComparing(PatientAggregateEntity::getGivenName, Comparator.nullsLast(String::compareToIgnoreCase))
                         .thenComparing(PatientAggregateEntity::getId))
