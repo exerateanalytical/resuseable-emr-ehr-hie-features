@@ -78,7 +78,15 @@ class MpiCommandServiceTest {
                 "+237677001122", "fr", "urn:cm:cni", "CM-CNI-998877",
                 "Douala", "Paul Kamga", "+237699001122");
 
-        PatientAggregateEntity saved = service.registerPatient(cmd);
+        PatientAggregateEntity saved;
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            saved = service.registerPatient(cmd);
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
 
         assertEquals(facilityId, saved.getFacilityId());
         assertEquals("MRN-MPI-100", saved.getMrn());
@@ -88,6 +96,36 @@ class MpiCommandServiceTest {
         verify(demographicsRepo).save(any(PatientDemographicsEntity.class));
         verify(phoneticRepo).save(any(PatientPhoneticIndexEntity.class));
         verify(outboxRepo).save(any(TransactionalOutboxEntity.class));
+    }
+
+    @Test
+    void registrationRequiresMatchingFacilityBeforeAnyPersistenceOrEvent() {
+        RegisterPatientCommand local = new RegisterPatientCommand(
+                facilityId, "SYN-REG-001", "Synthetic", "Patient",
+                LocalDate.of(2000, 1, 1), "unknown", null,
+                null, "en", null, null, null, null, null);
+        RegisterPatientCommand foreign = new RegisterPatientCommand(
+                UUID.randomUUID(), "SYN-REG-002", "Synthetic", "Patient",
+                LocalDate.of(2000, 1, 1), "unknown", null,
+                null, "en", null, null, null, null, null);
+        RegisterPatientCommand unscoped = new RegisterPatientCommand(
+                null, "SYN-REG-003", "Synthetic", "Patient",
+                LocalDate.of(2000, 1, 1), "unknown", null,
+                null, "en", null, null, null, null, null);
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.clear();
+            assertThrows(AccessDeniedException.class, () -> service.registerPatient(local));
+            FacilityContext.setFacilityId(facilityId);
+            assertThrows(AccessDeniedException.class, () -> service.registerPatient(foreign));
+            assertThrows(AccessDeniedException.class, () -> service.registerPatient(unscoped));
+            assertThrows(AccessDeniedException.class, () -> service.registerPatient(null));
+            verifyNoInteractions(patientRepo, identifierRepo, demographicsRepo, phoneticRepo,
+                    mergeRepo, outboxRepo, eventPublisher);
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
     }
 
     @Test
