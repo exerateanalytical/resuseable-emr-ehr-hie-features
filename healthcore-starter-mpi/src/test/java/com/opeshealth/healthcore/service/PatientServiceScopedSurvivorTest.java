@@ -509,4 +509,49 @@ class PatientServiceScopedSurvivorTest {
         assertThrows(denied, () -> service.deletePatient(ALIAS));
         verifyNoInteractions(repo, identifiers, demographics);
     }
+
+    @Test void idSearchHonorsOffsetWhileRetainingTotalAndSurvivorScope() {
+        var alias = patient(ALIAS, false, false, SURVIVOR);
+        var survivor = patient(SURVIVOR, true, true, null);
+        when(repo.findByIdAndFacilityId(ALIAS, FACILITY)).thenReturn(Optional.of(alias));
+        when(repo.findByIdAndFacilityId(SURVIVOR, FACILITY)).thenReturn(Optional.of(survivor));
+        for (int offset : List.of(0, 1, Integer.MAX_VALUE)) {
+            var query = new PatientService.PatientSearchCriteria(ALIAS, FACILITY, null,
+                    null, null, null, null, null, null, null, null, offset, 1);
+            var result = service.searchPatients(query);
+            assertEquals(1, result.total());
+            assertEquals(offset, result.offset());
+            assertEquals(1, result.count());
+            assertEquals(offset == 0 ? List.of(survivor) : List.of(), result.patients());
+            if (offset > 0) {
+                var bundle = service.searchFhirBundle(query);
+                assertEquals(1, bundle.getTotal());
+                assertTrue(bundle.getEntry().isEmpty());
+            }
+        }
+        verify(repo, never()).findById(any());
+        verify(repo, never()).findAll();
+        verifyNoInteractions(identifiers, demographics);
+    }
+
+    @Test void equalNameSearchPagesUseStablePatientIdTieBreaker() {
+        var first = patient(ALIAS, true, true, null);
+        var second = patient(SURVIVOR, true, true, null);
+        for (var p : List.of(first, second)) {
+            when(p.getFamilyName()).thenReturn("Synthetic");
+            when(p.getGivenName()).thenReturn("Fixture");
+        }
+        when(repo.findByFacilityId(FACILITY))
+                .thenReturn(List.of(second, first), List.of(first, second));
+        for (int offset : List.of(0, 1)) {
+            var query = new PatientService.PatientSearchCriteria(null, FACILITY, null,
+                    null, null, null, null, null, null, null, null, offset, 1);
+            var result = service.searchPatients(query);
+            assertEquals(2, result.total());
+            assertEquals(List.of(offset == 0 ? first : second), result.patients());
+        }
+        verify(repo, never()).findAll();
+        verify(repo, never()).findById(any());
+        verifyNoInteractions(identifiers, demographics);
+    }
 }
