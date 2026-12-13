@@ -767,7 +767,7 @@ public class PatientService {
             }
         }
         if (!isBlank(c.phone()) && !Boolean.FALSE.equals(c.active())) {
-            List<PatientAggregateEntity> byPhone = patientRepo.findByFacilityIdAndPrimaryPhone(facilityId, c.phone().trim());
+            List<PatientAggregateEntity> byPhone = patientRepo.findByFacilityAndEitherPhone(facilityId, c.phone().trim());
             if (!byPhone.isEmpty()) {
                 return byPhone;
             }
