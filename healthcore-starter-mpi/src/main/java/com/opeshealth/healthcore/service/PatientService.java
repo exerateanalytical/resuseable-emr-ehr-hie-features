@@ -766,11 +766,10 @@ public class PatientService {
                 return byEmail;
             }
         }
-        if (!isBlank(c.phone()) && !Boolean.FALSE.equals(c.active())) {
-            List<PatientAggregateEntity> byPhone = patientRepo.findByFacilityAndEitherPhone(facilityId, c.phone().trim());
-            if (!byPhone.isEmpty()) {
-                return byPhone;
-            }
+        if (!isBlank(c.phone())) {
+            // Both phone fields are queried within the trusted facility; an empty
+            // exact-match result must not trigger a facility-wide patient scan.
+            return patientRepo.findByFacilityAndEitherPhone(facilityId, c.phone().trim());
         }
         if (Boolean.TRUE.equals(c.active())) {
             return patientRepo.findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(facilityId);
