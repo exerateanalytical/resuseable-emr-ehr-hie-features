@@ -391,6 +391,45 @@ class MpiCommandServiceTest {
     }
 
     @Test
+    void fuzzyPostgresQueryAndHydrationFailuresDoNotTriggerPortableScan() throws Exception {
+        var jdbc = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+        var ds = mock(javax.sql.DataSource.class);
+        var conn = mock(java.sql.Connection.class);
+        var meta = mock(java.sql.DatabaseMetaData.class);
+        when(jdbc.getDataSource()).thenReturn(ds);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(meta);
+        when(meta.getDatabaseProductName()).thenReturn("PostgreSQL");
+        UUID patientId = UUID.randomUUID();
+        var queryFailure = new org.springframework.dao.DataAccessResourceFailureException("synthetic database failure");
+        var hydrationFailure = new AccessDeniedException("synthetic authorization failure");
+        when(jdbc.queryForList(anyString(), eq(UUID.class), eq(facilityId),
+                eq("Synthetic"), eq("Synthetic"), eq("%Synthetic%"), eq("%Synthetic%"),
+                eq("%Synthetic%"), eq("Synthetic"), eq("Synthetic"), eq(10)))
+                .thenThrow(queryFailure).thenReturn(List.of(patientId));
+        when(patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(
+                facilityId, List.of(patientId))).thenThrow(hydrationFailure);
+        var scoped = new MpiCommandService(patientRepo, identifierRepo, demographicsRepo,
+                phoneticRepo, mergeRepo, outboxRepo, eventPublisher, jdbc);
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            assertSame(queryFailure, assertThrows(org.springframework.dao.DataAccessResourceFailureException.class,
+                    () -> scoped.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10)));
+            verifyNoInteractions(patientRepo);
+            assertSame(hydrationFailure, assertThrows(AccessDeniedException.class,
+                    () -> scoped.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10)));
+            verify(patientRepo).findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(
+                    facilityId, List.of(patientId));
+            verifyNoMoreInteractions(patientRepo);
+            verifyNoInteractions(identifierRepo, demographicsRepo, phoneticRepo, mergeRepo, outboxRepo, eventPublisher);
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
     void legacyProbabilisticMatchWithoutFacilityFailsBeforeRepositoryAccess() {
         var previous = FacilityContext.getFacilityId();
         try {
