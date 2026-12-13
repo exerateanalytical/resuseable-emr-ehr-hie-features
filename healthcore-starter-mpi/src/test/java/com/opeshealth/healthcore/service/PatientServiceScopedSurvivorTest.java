@@ -534,6 +534,32 @@ class PatientServiceScopedSurvivorTest {
         verifyNoInteractions(identifiers, demographics);
     }
 
+    @Test void sharedEmailSearchReturnsAllAuthorizedActiveMatches() {
+        String email = "shared@example.invalid";
+        var first = patient(ALIAS, true, true, null);
+        var second = patient(SURVIVOR, true, true, null);
+        var foreign = patient(new UUID(0, 901), true, true, null);
+        var inactive = patient(new UUID(0, 902), false, true, null);
+        when(first.getEmail()).thenReturn(email);
+        when(second.getEmail()).thenReturn("SHARED@example.invalid");
+        when(foreign.getEmail()).thenReturn(email);
+        when(foreign.getFacilityId()).thenReturn(new UUID(0, 999));
+        when(inactive.getEmail()).thenReturn(email);
+        when(repo.findAllByFacilityIdAndEmailIgnoreCase(FACILITY, email))
+                .thenReturn(List.of(second, foreign, inactive, first));
+        var query = new PatientService.PatientSearchCriteria(null, null, null,
+                null, null, null, null, null, null, email, true, 0, 20);
+        var result = service.searchPatients(query);
+        assertEquals(2, result.total());
+        assertEquals(List.of(first, second), result.patients());
+        verify(repo).findAllByFacilityIdAndEmailIgnoreCase(FACILITY, email);
+        verify(repo, never()).findByFacilityIdAndEmailIgnoreCase(any(), anyString());
+        verify(repo, never()).findByFacilityId(any());
+        verify(repo, never()).findAll();
+        verify(repo, never()).findById(any());
+        verifyNoInteractions(identifiers, demographics);
+    }
+
     @Test void phoneSearchIncludesPrimaryAndSecondaryMatchesWithinTrustedFacility() {
         String phone = "000000001";
         var primary = patient(ALIAS, true, true, null);
