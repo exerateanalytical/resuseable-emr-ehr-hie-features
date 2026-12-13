@@ -103,6 +103,30 @@ class MpiCommandServiceTest {
     }
 
     @Test
+    void generatedRegistrationMrnsUseRandomUuidRatherThanClockMilliseconds() {
+        when(patientRepo.save(any(PatientAggregateEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+        var previous = FacilityContext.getFacilityId();
+        var generated = new java.util.HashSet<String>();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            for (String supplied : java.util.Arrays.asList(null, "", "   ", null)) {
+                var cmd = new RegisterPatientCommand(
+                        facilityId, supplied, "Synthetic", "Fixture", LocalDate.of(2000, 1, 1),
+                        "unknown", null, null, "en", null, null, null, null, null);
+                var saved = service.registerPatient(cmd);
+                assertEquals(facilityId, saved.getFacilityId());
+                assertTrue(saved.getMrn().startsWith("OPES-"));
+                assertEquals(41, saved.getMrn().length());
+                assertEquals(4, UUID.fromString(saved.getMrn().substring(5)).version());
+                assertTrue(generated.add(saved.getMrn()));
+            }
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
     void registrationOutboxSerializesExternalMrnAsOneJsonString() throws Exception {
         String mrn = "SYN-\"quoted\"\\path";
         when(patientRepo.save(any(PatientAggregateEntity.class))).thenAnswer(inv -> inv.getArgument(0));
