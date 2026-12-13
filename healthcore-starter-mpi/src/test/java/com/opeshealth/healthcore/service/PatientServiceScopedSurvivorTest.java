@@ -166,6 +166,38 @@ class PatientServiceScopedSurvivorTest {
         verifyNoInteractions(identifiers, demographics);
     }
 
+    @Test void patientMutationOutboxEventsRetainAuthorizedFacilityAcrossScopeChanges() {
+        var outbox = mock(com.opeshealth.healthcore.persistence.outbox.OutboxRelayService.OutboxRepository.class);
+        var scoped = new PatientService(repo, identifiers, demographics, null, outbox);
+        var local = new PatientAggregateEntity();
+        local.setFacilityId(FACILITY);
+        var other = new PatientAggregateEntity();
+        UUID otherFacility = new UUID(0, 303);
+        other.setFacilityId(otherFacility);
+        when(repo.findByIdAndFacilityId(local.getId(), FACILITY)).thenReturn(Optional.of(local));
+        when(repo.findByIdAndFacilityId(other.getId(), otherFacility)).thenReturn(Optional.of(other));
+        when(repo.save(any(PatientAggregateEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        scoped.deactivatePatient(local.getId());
+        FacilityContext.setFacilityId(otherFacility);
+        assertThrows(NoSuchElementException.class, () -> scoped.deletePatient(local.getId()));
+        scoped.deactivatePatientInFacility(other.getId(), otherFacility);
+        scoped.deletePatient(other.getId());
+
+        var events = org.mockito.ArgumentCaptor.forClass(
+                com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity.class);
+        verify(outbox, times(3)).save(events.capture());
+        assertEquals(List.of(FACILITY, otherFacility, otherFacility), events.getAllValues().stream()
+                .map(com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity::getFacilityId).toList());
+        assertEquals(List.of(local.getId(), other.getId(), other.getId()), events.getAllValues().stream()
+                .map(com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity::getAggregateId).toList());
+        assertEquals(List.of("PatientDeactivatedEvent", "PatientDeactivatedEvent", "PatientDeletedEvent"),
+                events.getAllValues().stream()
+                        .map(com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity::getEventType).toList());
+        verify(repo, never()).deleteById(local.getId());
+        verify(repo).deleteById(other.getId());
+    }
+
     @Test void registrationRejectsConflictingFacilityBeforeRepositoryAccess() {
         UUID foreign = new UUID(0, 999);
         var entity = new PatientAggregateEntity();
