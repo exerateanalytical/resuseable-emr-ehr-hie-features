@@ -325,6 +325,72 @@ class MpiCommandServiceTest {
     }
 
     @Test
+    void fuzzyFallbackRejectsGoldenRecordsWithSurvivorPointers() {
+        var patient = new PatientAggregateEntity();
+        patient.setFacilityId(facilityId);
+        patient.setFamilyName("Synthetic");
+        patient.setGivenName("Example");
+        patient.setMrn("SYN-001");
+        patient.setActive(true);
+        patient.setGoldenRecord(true);
+        when(patientRepo.findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(facilityId))
+                .thenReturn(List.of(patient));
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            assertEquals(List.of(patient), service.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10));
+            patient.setSurvivingPatientId(UUID.randomUUID());
+            assertTrue(service.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10).isEmpty());
+            patient.setSurvivingPatientId(patient.getId());
+            assertTrue(service.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10).isEmpty());
+            verify(patientRepo, never()).findAll();
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void fuzzyPostgresHydrationRechecksSurvivorPointers() throws Exception {
+        var jdbc = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+        var ds = mock(javax.sql.DataSource.class);
+        var conn = mock(java.sql.Connection.class);
+        var meta = mock(java.sql.DatabaseMetaData.class);
+        when(jdbc.getDataSource()).thenReturn(ds);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(meta);
+        when(meta.getDatabaseProductName()).thenReturn("PostgreSQL");
+        var patient = new PatientAggregateEntity();
+        patient.setFacilityId(facilityId);
+        patient.setActive(true);
+        patient.setGoldenRecord(true);
+        when(jdbc.queryForList(anyString(), eq(UUID.class), eq(facilityId),
+                eq("Synthetic"), eq("Synthetic"), eq("%Synthetic%"), eq("%Synthetic%"),
+                eq("%Synthetic%"), eq("Synthetic"), eq("Synthetic"), eq(10)))
+                .thenReturn(List.of(patient.getId()));
+        when(patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(
+                facilityId, List.of(patient.getId()))).thenReturn(List.of(patient));
+        var scoped = new MpiCommandService(patientRepo, identifierRepo, demographicsRepo,
+                phoneticRepo, mergeRepo, outboxRepo, eventPublisher, jdbc);
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            assertEquals(List.of(patient), scoped.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10));
+            patient.setSurvivingPatientId(UUID.randomUUID());
+            assertTrue(scoped.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10).isEmpty());
+            patient.setSurvivingPatientId(patient.getId());
+            assertTrue(scoped.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10).isEmpty());
+            verify(jdbc, times(3)).queryForList(contains("surviving_patient_id IS NULL"), eq(UUID.class),
+                    eq(facilityId), eq("Synthetic"), eq("Synthetic"), eq("%Synthetic%"),
+                    eq("%Synthetic%"), eq("%Synthetic%"), eq("Synthetic"), eq("Synthetic"), eq(10));
+            verify(patientRepo, never()).findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(any());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
     void legacyProbabilisticMatchWithoutFacilityFailsBeforeRepositoryAccess() {
         var previous = FacilityContext.getFacilityId();
         try {
