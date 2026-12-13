@@ -761,9 +761,9 @@ public class PatientService {
             }
         }
         if (!isBlank(c.email()) && !Boolean.FALSE.equals(c.active())) {
-            Optional<PatientAggregateEntity> byEmail = patientRepo.findByFacilityIdAndEmailIgnoreCase(facilityId, c.email().trim());
-            if (byEmail.isPresent()) {
-                return List.of(byEmail.get());
+            List<PatientAggregateEntity> byEmail = patientRepo.findAllByFacilityIdAndEmailIgnoreCase(facilityId, c.email().trim());
+            if (!byEmail.isEmpty()) {
+                return byEmail;
             }
         }
         if (!isBlank(c.phone()) && !Boolean.FALSE.equals(c.active())) {
