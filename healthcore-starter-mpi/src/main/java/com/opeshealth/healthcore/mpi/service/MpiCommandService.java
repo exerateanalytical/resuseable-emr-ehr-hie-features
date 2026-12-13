@@ -222,7 +222,7 @@ public class MpiCommandService {
         patient.setFacilityId(cmd.facilityId());
         patient.setMrn(cmd.mrn() != null && !cmd.mrn().isBlank()
                 ? cmd.mrn()
-                : "OPES-" + System.currentTimeMillis());
+                : "OPES-" + UUID.randomUUID());
         patient.setNamePrefix(cmd.namePrefix());
         patient.setFamilyName(cmd.familyName());
         patient.setGivenName(cmd.givenName());
