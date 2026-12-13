@@ -1279,6 +1279,10 @@ class HealthCoreDomainSafetyTest {
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0])
                                     && e.getEmail() != null && e.getEmail().equalsIgnoreCase((String) a[1]))
                             .findFirst();
+                    case "findAllByFacilityIdAndEmailIgnoreCase" -> patients.values().stream()
+                            .filter(e -> Objects.equals(e.getFacilityId(), a[0])
+                                    && e.getEmail() != null && e.getEmail().equalsIgnoreCase((String) a[1]))
+                            .toList();
                     case "findByFacilityIdAndPrimaryPhone" -> patients.values().stream()
                             .filter(e -> Objects.equals(e.getFacilityId(), a[0]) && Objects.equals(e.getPrimaryPhone(), a[1]))
                             .toList();
