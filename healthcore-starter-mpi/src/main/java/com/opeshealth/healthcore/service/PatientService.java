@@ -1066,6 +1066,7 @@ public class PatientService {
         if (outboxRepo == null) return;
         TransactionalOutboxEntity evt = new TransactionalOutboxEntity();
         evt.setIdempotencyKey(aggType + ":" + eventType + ":" + aggId + ":" + evt.getId());
+        evt.setFacilityId(requireDirectPatientFacility());
         evt.setAggregateType(aggType);
         evt.setAggregateId(aggId);
         evt.setEventType(eventType);
