@@ -354,40 +354,38 @@ public class MpiCommandService {
         String trimmed = query.trim();
 
         if (isPostgreSql()) {
-            try {
-                String likePattern = "%" + trimmed + "%";
-                List<UUID> orderedIds = jdbcTemplate.queryForList(
-                        """
-                        SELECT id FROM hc_patients
-                        WHERE facility_id = ?
-                          AND golden_record = true
-                          AND active = true
-                          AND surviving_patient_id IS NULL
-                          AND (
-                            family_name % ? OR given_name % ? OR mrn ILIKE ?
-                            OR lower(family_name) LIKE lower(?) OR lower(given_name) LIKE lower(?)
-                          )
-                        ORDER BY GREATEST(similarity(family_name, ?), similarity(given_name, ?)) DESC, updated_at DESC
-                        LIMIT ?
-                        """,
-                        UUID.class,
-                        facilityId, trimmed, trimmed, likePattern, likePattern, likePattern, trimmed, trimmed, safeLimit
-                );
-                if (orderedIds.isEmpty()) {
-                    return List.of();
-                }
-                Map<UUID, PatientAggregateEntity> byId = new HashMap<>();
-                // Recheck scope and eligibility during hydration: state may change after SQL selection.
-                for (PatientAggregateEntity p : patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(facilityId, orderedIds)) {
-                    if (p != null && Objects.equals(p.getFacilityId(), facilityId) && p.isActive()
-                            && p.isGoldenRecord() && p.getSurvivingPatientId() == null) {
-                        byId.put(p.getId(), p);
-                    }
-                }
-                return orderedIds.stream().map(byId::get).filter(Objects::nonNull).distinct().limit(safeLimit).toList();
-            } catch (Exception ignored) {
-                // Fall back cleanly if pg_trgm extension is not enabled in the current database
+            // A configured PostgreSQL search must not silently switch to an unbounded
+            // portable scan after a query or hydration failure (including authorization failures).
+            String likePattern = "%" + trimmed + "%";
+            List<UUID> orderedIds = jdbcTemplate.queryForList(
+                    """
+                    SELECT id FROM hc_patients
+                    WHERE facility_id = ?
+                      AND golden_record = true
+                      AND active = true
+                      AND surviving_patient_id IS NULL
+                      AND (
+                        family_name % ? OR given_name % ? OR mrn ILIKE ?
+                        OR lower(family_name) LIKE lower(?) OR lower(given_name) LIKE lower(?)
+                      )
+                    ORDER BY GREATEST(similarity(family_name, ?), similarity(given_name, ?)) DESC, updated_at DESC
+                    LIMIT ?
+                    """,
+                    UUID.class,
+                    facilityId, trimmed, trimmed, likePattern, likePattern, likePattern, trimmed, trimmed, safeLimit
+            );
+            if (orderedIds.isEmpty()) {
+                return List.of();
             }
+            Map<UUID, PatientAggregateEntity> byId = new HashMap<>();
+            // Recheck scope and eligibility during hydration: state may change after SQL selection.
+            for (PatientAggregateEntity p : patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(facilityId, orderedIds)) {
+                if (p != null && Objects.equals(p.getFacilityId(), facilityId) && p.isActive()
+                        && p.isGoldenRecord() && p.getSurvivingPatientId() == null) {
+                    byId.put(p.getId(), p);
+                }
+            }
+            return orderedIds.stream().map(byId::get).filter(Objects::nonNull).distinct().limit(safeLimit).toList();
         }
 
         String needle = trimmed.toLowerCase(Locale.ROOT);
