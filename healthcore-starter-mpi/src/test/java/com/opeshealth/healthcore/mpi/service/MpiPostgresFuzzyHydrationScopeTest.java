@@ -85,6 +85,28 @@ class MpiPostgresFuzzyHydrationScopeTest {
     }
 
     @Test
+    void postgresSubstringPredicatesTreatUserWildcardsLiterally() throws Exception {
+        FacilityContext.setFacilityId(facility);
+        postgres();
+        String query = "Synthetic%_!\\";
+        String escapedPattern = "%Synthetic!%!_!!\\%";
+        when(jdbc.queryForList(anyString(), eq(UUID.class), eq(facility),
+                eq(query), eq(query), eq(escapedPattern), eq(escapedPattern),
+                eq(escapedPattern), eq(query), eq(query), eq(6)))
+                .thenReturn(List.of());
+
+        assertTrue(service.findByFacilityAndFuzzyName(facility, query, 6).isEmpty());
+        verify(jdbc).queryForList(argThat(sql -> sql.contains("mrn ILIKE ? ESCAPE '!'")
+                        && sql.contains("lower(family_name) LIKE lower(?) ESCAPE '!'")
+                        && sql.contains("lower(given_name) LIKE lower(?) ESCAPE '!'")
+                        && sql.contains("WHERE facility_id = ?")
+                        && sql.contains("LIMIT ?")),
+                eq(UUID.class), eq(facility), eq(query), eq(query), eq(escapedPattern),
+                eq(escapedPattern), eq(escapedPattern), eq(query), eq(query), eq(6));
+        verifyNoInteractions(repo);
+    }
+
+    @Test
     void emptySqlSelectionDoesNotHydrateOrFallBack() throws Exception {
         FacilityContext.setFacilityId(facility);
         postgres();
