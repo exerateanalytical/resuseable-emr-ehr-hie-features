@@ -622,6 +622,45 @@ class PatientServiceScopedSurvivorTest {
         verifyNoInteractions(identifiers, demographics);
     }
 
+    @Test void exactEmailNoMatchDoesNotEnumerateFacilityForAnyActiveFilter() {
+        String email = "missing@example.invalid";
+        when(repo.findAllByFacilityIdAndEmailIgnoreCase(FACILITY, email)).thenReturn(List.of());
+        for (Boolean active : Arrays.asList(null, true, false)) {
+            var query = new PatientService.PatientSearchCriteria(null, null, null,
+                    null, null, null, null, null, null, " " + email + " ", active, 0, 20);
+            var result = service.searchPatients(query);
+            assertEquals(0, result.total());
+            assertTrue(result.patients().isEmpty());
+        }
+        var combined = new PatientService.PatientSearchCriteria(null, null, null,
+                null, null, null, null, null, "000000005", email, true, 0, 20);
+        assertTrue(service.searchPatients(combined).patients().isEmpty());
+        verify(repo, times(4)).findAllByFacilityIdAndEmailIgnoreCase(FACILITY, email);
+        verifyNoMoreInteractions(repo);
+        verifyNoInteractions(identifiers, demographics);
+    }
+
+    @Test void exactEmailInactiveFilterUsesScopedQueryAndRechecksOwnership() {
+        String email = "inactive@example.invalid";
+        var active = patient(ALIAS, true, true, null);
+        var inactive = patient(SURVIVOR, false, true, null);
+        var foreign = patient(new UUID(0, 904), false, true, null);
+        when(active.getEmail()).thenReturn(email);
+        when(inactive.getEmail()).thenReturn("INACTIVE@example.invalid");
+        when(foreign.getEmail()).thenReturn(email);
+        when(foreign.getFacilityId()).thenReturn(new UUID(0, 999));
+        when(repo.findAllByFacilityIdAndEmailIgnoreCase(FACILITY, email))
+                .thenReturn(List.of(active, foreign, inactive));
+        var query = new PatientService.PatientSearchCriteria(null, null, null,
+                null, null, null, null, null, null, email, false, 0, 20);
+        var result = service.searchPatients(query);
+        assertEquals(1, result.total());
+        assertEquals(List.of(inactive), result.patients());
+        verify(repo).findAllByFacilityIdAndEmailIgnoreCase(FACILITY, email);
+        verifyNoMoreInteractions(repo);
+        verifyNoInteractions(identifiers, demographics);
+    }
+
     @Test void equalNameSearchPagesUseStablePatientIdTieBreaker() {
         var first = patient(ALIAS, true, true, null);
         var second = patient(SURVIVOR, true, true, null);
