@@ -586,6 +586,42 @@ class PatientServiceScopedSurvivorTest {
         verifyNoInteractions(identifiers, demographics);
     }
 
+    @Test void exactPhoneNoMatchDoesNotEnumerateFacilityForAnyActiveFilter() {
+        String phone = "000000003";
+        when(repo.findByFacilityAndEitherPhone(FACILITY, phone)).thenReturn(List.of());
+        for (Boolean active : Arrays.asList(null, true, false)) {
+            var query = new PatientService.PatientSearchCriteria(null, null, null,
+                    null, null, null, null, null, " " + phone + " ", null, active, 0, 20);
+            var result = service.searchPatients(query);
+            assertEquals(0, result.total());
+            assertTrue(result.patients().isEmpty());
+        }
+        verify(repo, times(3)).findByFacilityAndEitherPhone(FACILITY, phone);
+        verifyNoMoreInteractions(repo);
+        verifyNoInteractions(identifiers, demographics);
+    }
+
+    @Test void exactPhoneInactiveFilterUsesScopedQueryAndRechecksOwnership() {
+        String phone = "000000004";
+        var active = patient(ALIAS, true, true, null);
+        var inactive = patient(SURVIVOR, false, true, null);
+        var foreign = patient(new UUID(0, 903), false, true, null);
+        when(active.getPrimaryPhone()).thenReturn(phone);
+        when(inactive.getSecondaryPhone()).thenReturn(phone);
+        when(foreign.getPrimaryPhone()).thenReturn(phone);
+        when(foreign.getFacilityId()).thenReturn(new UUID(0, 999));
+        when(repo.findByFacilityAndEitherPhone(FACILITY, phone))
+                .thenReturn(List.of(active, foreign, inactive));
+        var query = new PatientService.PatientSearchCriteria(null, null, null,
+                null, null, null, null, null, phone, null, false, 0, 20);
+        var result = service.searchPatients(query);
+        assertEquals(1, result.total());
+        assertEquals(List.of(inactive), result.patients());
+        verify(repo).findByFacilityAndEitherPhone(FACILITY, phone);
+        verifyNoMoreInteractions(repo);
+        verifyNoInteractions(identifiers, demographics);
+    }
+
     @Test void equalNameSearchPagesUseStablePatientIdTieBreaker() {
         var first = patient(ALIAS, true, true, null);
         var second = patient(SURVIVOR, true, true, null);
