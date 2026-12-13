@@ -540,7 +540,8 @@ public class PatientService {
             }
             one = one.filter(p -> matchesCriteria(p, criteria));
             List<PatientAggregateEntity> list = one.map(List::of).orElseGet(List::of);
-            return new PatientSearchResult(list, list.size(), criteria.offset(), criteria.count());
+            return new PatientSearchResult(criteria.offset() == 0 ? list : List.of(),
+                    list.size(), criteria.offset(), criteria.count());
         }
 
         List<PatientAggregateEntity> candidates = resolveCandidatePool(criteria, scopedFacility);
@@ -549,7 +550,8 @@ public class PatientService {
                 .distinct()
                 .filter(p -> matchesCriteria(p, criteria))
                 .sorted(Comparator.comparing(PatientAggregateEntity::getFamilyName, Comparator.nullsLast(String::compareToIgnoreCase))
-                        .thenComparing(PatientAggregateEntity::getGivenName, Comparator.nullsLast(String::compareToIgnoreCase)))
+                        .thenComparing(PatientAggregateEntity::getGivenName, Comparator.nullsLast(String::compareToIgnoreCase))
+                        .thenComparing(PatientAggregateEntity::getId))
                 .toList();
 
         int total = matched.size();
