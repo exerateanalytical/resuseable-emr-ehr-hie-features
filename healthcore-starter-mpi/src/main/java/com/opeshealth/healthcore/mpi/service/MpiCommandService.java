@@ -9,6 +9,7 @@
  */
 package com.opeshealth.healthcore.mpi.service;
 
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.opeshealth.healthcore.mpi.domain.MpiEntities.*;
 import com.opeshealth.healthcore.mpi.match.FellegiSunterMatcher;
 import com.opeshealth.healthcore.mpi.match.FellegiSunterMatcher.MatchCandidate;
@@ -273,7 +274,9 @@ public class MpiCommandService {
 
         if (outboxRepo != null) {
             emitOutboxEvent("Patient", patient.getId(), "PatientRegisteredEvent",
-                    "{\"patientId\":\"" + patient.getId() + "\",\"mrn\":\"" + patient.getMrn() + "\"}");
+                    JsonNodeFactory.instance.objectNode()
+                        .put("patientId", patient.getId().toString())
+                        .put("mrn", patient.getMrn()).toString());
         }
         return patient;
     }
