@@ -247,4 +247,17 @@ class PatientServiceScopedSurvivorTest {
         verify(repo, never()).findById(any());
         verifyNoInteractions(identifiers, demographics);
     }
+
+    @Test void directPatientOperationsRequireTrustedContextBeforeRepositoryAccess() {
+        FacilityContext.clear();
+        var denied = org.springframework.security.access.AccessDeniedException.class;
+        assertThrows(denied, () -> service.getPatientById(ALIAS));
+        assertThrows(denied, () -> service.findPatientById(ALIAS));
+        assertThrows(denied, () -> service.getFhirPatientById(ALIAS));
+        assertThrows(denied, () -> service.updatePatient(ALIAS, new PatientAggregateEntity(), null));
+        assertThrows(denied, () -> service.updateFromFhirJson(ALIAS, "{}", null));
+        assertThrows(denied, () -> service.deactivatePatient(ALIAS));
+        assertThrows(denied, () -> service.deletePatient(ALIAS));
+        verifyNoInteractions(repo, identifiers, demographics);
+    }
 }
