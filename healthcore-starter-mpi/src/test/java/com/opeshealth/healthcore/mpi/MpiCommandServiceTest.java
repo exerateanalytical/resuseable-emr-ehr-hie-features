@@ -95,7 +95,11 @@ class MpiCommandServiceTest {
         verify(identifierRepo).save(any(PatientIdentifierEntity.class));
         verify(demographicsRepo).save(any(PatientDemographicsEntity.class));
         verify(phoneticRepo).save(any(PatientPhoneticIndexEntity.class));
-        verify(outboxRepo).save(any(TransactionalOutboxEntity.class));
+        var event = org.mockito.ArgumentCaptor.forClass(TransactionalOutboxEntity.class);
+        verify(outboxRepo).save(event.capture());
+        assertEquals(facilityId, event.getValue().getFacilityId());
+        assertEquals(saved.getId(), event.getValue().getAggregateId());
+        assertEquals("PatientRegisteredEvent", event.getValue().getEventType());
     }
 
     @Test
@@ -735,6 +739,14 @@ class MpiCommandServiceTest {
             assertTrue(source.isActive());
             assertNull(source.getSurvivingPatientId());
             verify(eventPublisher).publishEvent(any(PatientUnmergedApplicationEvent.class));
+            var events = org.mockito.ArgumentCaptor.forClass(TransactionalOutboxEntity.class);
+            verify(outboxRepo, times(2)).save(events.capture());
+            assertEquals(List.of("PatientMergedEvent", "PatientUnmergedEvent"),
+                    events.getAllValues().stream().map(TransactionalOutboxEntity::getEventType).toList());
+            assertEquals(List.of(survivor.getId(), source.getId()),
+                    events.getAllValues().stream().map(TransactionalOutboxEntity::getAggregateId).toList());
+            assertTrue(events.getAllValues().stream()
+                    .allMatch(event -> facilityId.equals(event.getFacilityId())));
 
             assertThrows(IllegalStateException.class, () ->
                     service.unmergePatients(history.getId(), "him-supervisor-1", "Duplicate reversal"));
