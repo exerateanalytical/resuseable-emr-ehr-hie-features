@@ -534,6 +534,32 @@ class PatientServiceScopedSurvivorTest {
         verifyNoInteractions(identifiers, demographics);
     }
 
+    @Test void phoneSearchIncludesPrimaryAndSecondaryMatchesWithinTrustedFacility() {
+        String phone = "000000001";
+        var primary = patient(ALIAS, true, true, null);
+        var secondary = patient(SURVIVOR, true, true, null);
+        var foreign = patient(new UUID(0, 901), true, true, null);
+        var inactive = patient(new UUID(0, 902), false, true, null);
+        when(primary.getPrimaryPhone()).thenReturn(phone);
+        when(secondary.getSecondaryPhone()).thenReturn(phone);
+        when(foreign.getSecondaryPhone()).thenReturn(phone);
+        when(foreign.getFacilityId()).thenReturn(new UUID(0, 999));
+        when(inactive.getSecondaryPhone()).thenReturn(phone);
+        when(repo.findByFacilityAndEitherPhone(FACILITY, phone))
+                .thenReturn(List.of(secondary, foreign, inactive, primary));
+        var query = new PatientService.PatientSearchCriteria(null, null, null,
+                null, null, null, null, null, phone, null, true, 0, 20);
+        var result = service.searchPatients(query);
+        assertEquals(2, result.total());
+        assertEquals(List.of(primary, secondary), result.patients());
+        verify(repo).findByFacilityAndEitherPhone(FACILITY, phone);
+        verify(repo, never()).findByFacilityIdAndPrimaryPhone(any(), anyString());
+        verify(repo, never()).findByFacilityId(any());
+        verify(repo, never()).findAll();
+        verify(repo, never()).findById(any());
+        verifyNoInteractions(identifiers, demographics);
+    }
+
     @Test void equalNameSearchPagesUseStablePatientIdTieBreaker() {
         var first = patient(ALIAS, true, true, null);
         var second = patient(SURVIVOR, true, true, null);
