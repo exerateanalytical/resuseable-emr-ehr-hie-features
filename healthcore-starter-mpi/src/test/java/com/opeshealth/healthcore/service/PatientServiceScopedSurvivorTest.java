@@ -166,6 +166,34 @@ class PatientServiceScopedSurvivorTest {
         verifyNoInteractions(identifiers, demographics);
     }
 
+    @Test void directAndFhirCreationGenerateDistinctRandomUuidMrns() {
+        when(repo.save(any(PatientAggregateEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(demographics.save(any())).thenAnswer(inv -> inv.getArgument(0));
+        var generated = new HashSet<String>();
+        for (int i = 0; i < 2; i++) {
+            var entity = new PatientAggregateEntity();
+            entity.setFamilyName("Synthetic");
+            entity.setGivenName("Fixture");
+            entity.setBirthDate(java.time.LocalDate.of(2000, 1, 1));
+            entity.setGender("male");
+            if (i == 1) entity.setMrn("   ");
+            service.createPatient(entity);
+            service.createFromFhirJson(FACILITY, """
+                    {"resourceType":"Patient","name":[{"family":"Synthetic","given":["Fixture"]}],
+                    "birthDate":"2000-01-01","gender":"male"}
+                    """);
+        }
+        var patients = org.mockito.ArgumentCaptor.forClass(PatientAggregateEntity.class);
+        verify(repo, times(4)).save(patients.capture());
+        for (var patient : patients.getAllValues()) {
+            assertEquals(FACILITY, patient.getFacilityId());
+            assertTrue(patient.getMrn().startsWith("OPES-"));
+            assertEquals(41, patient.getMrn().length());
+            assertEquals(4, UUID.fromString(patient.getMrn().substring(5)).version());
+            assertTrue(generated.add(patient.getMrn()));
+        }
+    }
+
     @Test void creationOutboxSerializesExternalMrnAsOneJsonString() throws Exception {
         String mrn = "SYN-\"quoted\"\\path";
         var outbox = mock(com.opeshealth.healthcore.persistence.outbox.OutboxRelayService.OutboxRepository.class);
