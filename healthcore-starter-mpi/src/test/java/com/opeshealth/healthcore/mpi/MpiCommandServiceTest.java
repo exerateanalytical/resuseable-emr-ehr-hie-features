@@ -430,6 +430,71 @@ class MpiCommandServiceTest {
     }
 
     @Test
+    void fuzzyDatabaseMetadataFailuresDoNotTriggerPortableScan() throws Exception {
+        var jdbc = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+        var ds = mock(javax.sql.DataSource.class);
+        var conn = mock(java.sql.Connection.class);
+        var meta = mock(java.sql.DatabaseMetaData.class);
+        var failure = new java.sql.SQLException("synthetic metadata failure");
+        var scoped = new MpiCommandService(patientRepo, identifierRepo, demographicsRepo,
+                phoneticRepo, mergeRepo, outboxRepo, eventPublisher, jdbc);
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            assertThrows(org.springframework.dao.DataAccessResourceFailureException.class,
+                    () -> scoped.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10));
+            when(jdbc.getDataSource()).thenReturn(ds);
+            when(ds.getConnection()).thenThrow(failure).thenReturn(conn);
+            assertSame(failure, assertThrows(org.springframework.dao.DataAccessResourceFailureException.class,
+                    () -> scoped.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10)).getCause());
+            when(conn.getMetaData()).thenReturn(meta);
+            when(meta.getDatabaseProductName()).thenThrow(failure).thenReturn(null, " ");
+            assertSame(failure, assertThrows(org.springframework.dao.DataAccessResourceFailureException.class,
+                    () -> scoped.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10)).getCause());
+            assertThrows(org.springframework.dao.DataAccessResourceFailureException.class,
+                    () -> scoped.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10));
+            assertThrows(org.springframework.dao.DataAccessResourceFailureException.class,
+                    () -> scoped.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10));
+            verify(conn, times(3)).close();
+            verifyNoInteractions(patientRepo, identifierRepo, demographicsRepo, phoneticRepo,
+                    mergeRepo, outboxRepo, eventPublisher);
+            verify(jdbc, times(5)).getDataSource();
+            verifyNoMoreInteractions(jdbc);
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void fuzzyKnownNonPostgresDatabaseRetainsScopedPortableSearch() throws Exception {
+        var jdbc = mock(org.springframework.jdbc.core.JdbcTemplate.class);
+        var ds = mock(javax.sql.DataSource.class);
+        var conn = mock(java.sql.Connection.class);
+        var meta = mock(java.sql.DatabaseMetaData.class);
+        when(jdbc.getDataSource()).thenReturn(ds);
+        when(ds.getConnection()).thenReturn(conn);
+        when(conn.getMetaData()).thenReturn(meta);
+        when(meta.getDatabaseProductName()).thenReturn("H2");
+        when(patientRepo.findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(facilityId)).thenReturn(List.of());
+        var scoped = new MpiCommandService(patientRepo, identifierRepo, demographicsRepo,
+                phoneticRepo, mergeRepo, outboxRepo, eventPublisher, jdbc);
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            assertTrue(scoped.findByFacilityAndFuzzyName(facilityId, "Synthetic", 10).isEmpty());
+            verify(patientRepo).findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(facilityId);
+            verifyNoMoreInteractions(patientRepo);
+            verify(jdbc).getDataSource();
+            verifyNoMoreInteractions(jdbc);
+            verify(conn).close();
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
     void legacyProbabilisticMatchWithoutFacilityFailsBeforeRepositoryAccess() {
         var previous = FacilityContext.getFacilityId();
         try {
