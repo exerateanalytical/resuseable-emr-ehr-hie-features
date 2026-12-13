@@ -363,7 +363,8 @@ public class MpiCommandService {
         if (isPostgreSql()) {
             // A configured PostgreSQL search must not silently switch to an unbounded
             // portable scan after a query or hydration failure (including authorization failures).
-            String likePattern = "%" + trimmed + "%";
+            // Match literal substrings, as in the portable path; user wildcards must not widen the search.
+            String likePattern = "%" + trimmed.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
             List<UUID> orderedIds = jdbcTemplate.queryForList(
                     """
                     SELECT id FROM hc_patients
@@ -372,8 +373,8 @@ public class MpiCommandService {
                       AND active = true
                       AND surviving_patient_id IS NULL
                       AND (
-                        family_name % ? OR given_name % ? OR mrn ILIKE ?
-                        OR lower(family_name) LIKE lower(?) OR lower(given_name) LIKE lower(?)
+                        family_name % ? OR given_name % ? OR mrn ILIKE ? ESCAPE '!'
+                        OR lower(family_name) LIKE lower(?) ESCAPE '!' OR lower(given_name) LIKE lower(?) ESCAPE '!'
                       )
                     ORDER BY GREATEST(similarity(family_name, ?), similarity(given_name, ?)) DESC, updated_at DESC
                     LIMIT ?
