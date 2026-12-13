@@ -520,30 +520,23 @@ public class PatientService {
     @Transactional(readOnly = true)
     @ClinicalAudit(action = "PATIENT_SEARCH", resourceType = "Patient")
     public PatientSearchResult searchPatients(PatientSearchCriteria criteria) {
-        // Validate birthdate expressions upfront even if candidate pool is empty
+        UUID scopedFacility = FacilityContext.getFacilityId().orElseThrow(() ->
+                new AccessDeniedException("Active facility scope required for patient search"));
+        UUID requestedFacility = criteria.facilityId();
+        if (requestedFacility != null && !scopedFacility.equals(requestedFacility)) {
+            throw new AccessDeniedException("Patient search facility does not match active facility context");
+        }
+        // Validate birthdate expressions upfront even if candidate pool is empty.
         for (String expr : criteria.birthdateExpressions()) {
             parseBirthDatePredicate(expr);
         }
-        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
-        UUID requestedFacility = criteria.facilityId();
-        if (activeFacility != null && requestedFacility != null
-                && !activeFacility.equals(requestedFacility)) {
-            throw new AccessDeniedException("Patient search facility does not match active facility context");
-        }
-        UUID scopedFacility = activeFacility != null ? activeFacility : requestedFacility;
         if (criteria.id() != null) {
             Optional<PatientAggregateEntity> one;
-            if (scopedFacility != null) {
-                // Resolve both the requested ID and any surviving-record pointer
-                // within the same scope, before evaluating other search filters.
-                try {
-                    one = Optional.of(resolvePatientInFacility(criteria.id(), scopedFacility));
-                } catch (NoSuchElementException notFound) {
-                    one = Optional.empty();
-                }
-            } else {
-                // Preserve the existing unscoped internal SDK contract.
-                one = findPatientById(criteria.id());
+            // Resolve the requested ID and any survivor within the trusted scope.
+            try {
+                one = Optional.of(resolvePatientInFacility(criteria.id(), scopedFacility));
+            } catch (NoSuchElementException notFound) {
+                one = Optional.empty();
             }
             one = one.filter(p -> matchesCriteria(p, criteria));
             List<PatientAggregateEntity> list = one.map(List::of).orElseGet(List::of);
@@ -552,9 +545,7 @@ public class PatientService {
 
         List<PatientAggregateEntity> candidates = resolveCandidatePool(criteria, scopedFacility);
         List<PatientAggregateEntity> matched = candidates.stream()
-                .flatMap(candidate -> scopedFacility == null
-                        ? java.util.stream.Stream.of(resolveSurviving(candidate))
-                        : resolveScopedSearchCandidate(candidate, scopedFacility).stream())
+                .flatMap(candidate -> resolveScopedSearchCandidate(candidate, scopedFacility).stream())
                 .distinct()
                 .filter(p -> matchesCriteria(p, criteria))
                 .sorted(Comparator.comparing(PatientAggregateEntity::getFamilyName, Comparator.nullsLast(String::compareToIgnoreCase))
@@ -735,7 +726,7 @@ public class PatientService {
             String sys = pipe >= 0 ? raw.substring(0, pipe) : null;
             String val = pipe >= 0 ? raw.substring(pipe + 1) : raw;
 
-            if (facilityId != null && (sys == null || MRN_SYSTEM.equals(sys))) {
+            if (sys == null || MRN_SYSTEM.equals(sys)) {
                 Optional<PatientAggregateEntity> byMrn = patientRepo.findByFacilityIdAndMrn(facilityId, val);
                 if (byMrn.isPresent()) {
                     return List.of(byMrn.get());
@@ -744,50 +735,39 @@ public class PatientService {
             if (identifierRepo != null) {
                 String lookupSystem = !isBlank(sys) ? sys : NATIONAL_ID_SYSTEM;
                 String blind = PiiVaultCrypto.blindIndex(val);
-                if (facilityId != null) {
-                    // Scope the index projection itself, before hydrating any patient.
-                    List<UUID> candidateIds = identifierRepo
-                            .findPatientIdsByFacilityAndIdentifier(facilityId, lookupSystem, blind);
-                    if (!candidateIds.isEmpty()) {
-                        List<PatientAggregateEntity> scoped = new ArrayList<>();
-                        for (UUID candidateId : new LinkedHashSet<>(candidateIds)) {
-                            if (candidateId == null) continue;
-                            try {
-                                scoped.add(requireScopedPatient(candidateId, facilityId));
-                            } catch (NoSuchElementException notFound) {
-                                // A stale or foreign projection cannot authorize hydration.
-                            }
+                // Scope the index projection itself, before hydrating any patient.
+                List<UUID> candidateIds = identifierRepo
+                        .findPatientIdsByFacilityAndIdentifier(facilityId, lookupSystem, blind);
+                if (!candidateIds.isEmpty()) {
+                    List<PatientAggregateEntity> scoped = new ArrayList<>();
+                    for (UUID candidateId : new LinkedHashSet<>(candidateIds)) {
+                        if (candidateId == null) continue;
+                        try {
+                            scoped.add(requireScopedPatient(candidateId, facilityId));
+                        } catch (NoSuchElementException notFound) {
+                            // A stale or foreign projection cannot authorize hydration.
                         }
-                        return scoped;
                     }
-                } else {
-                    // Preserve the legacy unscoped SDK contract for this increment.
-                    Optional<PatientIdentifierEntity> byBlind = identifierRepo
-                            .findByIdentifierSystemAndBlindIndex(lookupSystem, blind);
-                    if (byBlind.isPresent()) {
-                        UUID candidateId = byBlind.get().getPatientId();
-                        if (candidateId == null) return List.of();
-                        return patientRepo.findById(candidateId).map(List::of).orElseGet(List::of);
-                    }
+                    return scoped;
                 }
             }
         }
-        if (facilityId != null && !isBlank(c.email()) && !Boolean.FALSE.equals(c.active())) {
+        if (!isBlank(c.email()) && !Boolean.FALSE.equals(c.active())) {
             Optional<PatientAggregateEntity> byEmail = patientRepo.findByFacilityIdAndEmailIgnoreCase(facilityId, c.email().trim());
             if (byEmail.isPresent()) {
                 return List.of(byEmail.get());
             }
         }
-        if (facilityId != null && !isBlank(c.phone()) && !Boolean.FALSE.equals(c.active())) {
+        if (!isBlank(c.phone()) && !Boolean.FALSE.equals(c.active())) {
             List<PatientAggregateEntity> byPhone = patientRepo.findByFacilityIdAndPrimaryPhone(facilityId, c.phone().trim());
             if (!byPhone.isEmpty()) {
                 return byPhone;
             }
         }
-        if (facilityId != null && Boolean.TRUE.equals(c.active())) {
+        if (Boolean.TRUE.equals(c.active())) {
             return patientRepo.findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(facilityId);
         }
-        return facilityId != null ? patientRepo.findByFacilityId(facilityId) : patientRepo.findAll();
+        return patientRepo.findByFacilityId(facilityId);
     }
 
     private boolean matchesCriteria(PatientAggregateEntity p, PatientSearchCriteria c) {

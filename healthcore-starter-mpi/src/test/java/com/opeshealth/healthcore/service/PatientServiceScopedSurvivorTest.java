@@ -213,4 +213,38 @@ class PatientServiceScopedSurvivorTest {
         verifyNoMoreInteractions(repo);
         verifyNoInteractions(identifiers, demographics);
     }
+
+    @Test void searchesRequireTrustedFacilityBeforeAnyRepositoryAccess() {
+        FacilityContext.clear();
+        for (UUID requested : Arrays.asList(FACILITY, null)) {
+            for (UUID id : Arrays.asList(ALIAS, null)) {
+                var query = new PatientService.PatientSearchCriteria(id, requested, null,
+                        null, null, null, null, null, null, null, null, 0, 20);
+                assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                        () -> service.searchPatients(query));
+                assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                        () -> service.searchFhirBundle(query));
+            }
+        }
+        FacilityContext.setFacilityId(FACILITY);
+        var foreign = new PatientService.PatientSearchCriteria(null, new UUID(0, 999), null,
+                null, null, null, null, null, null, null, null, 0, 20);
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> service.searchPatients(foreign));
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> service.searchFhirBundle(foreign));
+        verifyNoInteractions(repo, identifiers, demographics);
+    }
+
+    @Test void omittedSearchFacilityUsesTrustedContextWithoutGlobalEnumeration() {
+        var good = patient(SURVIVOR, true, true, null);
+        when(repo.findByFacilityId(FACILITY)).thenReturn(List.of(good));
+        var query = new PatientService.PatientSearchCriteria(null, null, null,
+                null, null, null, null, null, null, null, null, 0, 20);
+        assertEquals(List.of(good), service.searchPatients(query).patients());
+        verify(repo).findByFacilityId(FACILITY);
+        verify(repo, never()).findAll();
+        verify(repo, never()).findById(any());
+        verifyNoInteractions(identifiers, demographics);
+    }
 }
