@@ -609,6 +609,8 @@ public class MpiCommandService {
     private void emitOutboxEvent(String aggType, UUID aggId, String eventType, String json) {
         TransactionalOutboxEntity evt = new TransactionalOutboxEntity();
         evt.setIdempotencyKey(aggType + ":" + eventType + ":" + aggId + ":" + evt.getId());
+        evt.setFacilityId(FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Active facility scope required for patient event")));
         evt.setAggregateType(aggType);
         evt.setAggregateId(aggId);
         evt.setEventType(eventType);
