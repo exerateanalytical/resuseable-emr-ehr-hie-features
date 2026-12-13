@@ -454,13 +454,8 @@ public class PatientService {
     @Transactional(readOnly = true)
     @ClinicalAudit(action = "PATIENT_READ", resourceType = "Patient")
     public PatientAggregateEntity getPatientById(UUID id) {
-        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
-        if (activeFacility != null) {
-            return resolvePatientInFacility(id, activeFacility);
-        }
-        PatientAggregateEntity found = patientRepo.findById(id)
-                .orElseThrow(() -> new NoSuchElementException("Patient not found: " + id));
-        return resolveSurviving(found);
+        UUID activeFacility = requireDirectPatientFacility();
+        return resolvePatientInFacility(id, activeFacility);
     }
 
     /**
@@ -490,15 +485,12 @@ public class PatientService {
 
     @Transactional(readOnly = true)
     public Optional<PatientAggregateEntity> findPatientById(UUID id) {
-        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
-        if (activeFacility != null) {
-            try {
-                return Optional.of(resolvePatientInFacility(id, activeFacility));
-            } catch (NoSuchElementException notFound) {
-                return Optional.empty();
-            }
+        UUID activeFacility = requireDirectPatientFacility();
+        try {
+            return Optional.of(resolvePatientInFacility(id, activeFacility));
+        } catch (NoSuchElementException notFound) {
+            return Optional.empty();
         }
-        return patientRepo.findById(id).map(this::resolveSurviving);
     }
 
     @Transactional(readOnly = true)
@@ -938,12 +930,9 @@ public class PatientService {
         }
     }
 
-    private PatientAggregateEntity resolveSurviving(PatientAggregateEntity entity) {
-        UUID pointer = entity.getSurvivingPatientId();
-        if (!entity.isGoldenRecord() && pointer != null) {
-            return patientRepo.findById(pointer).orElse(entity);
-        }
-        return entity;
+    private static UUID requireDirectPatientFacility() {
+        return FacilityContext.getFacilityId().orElseThrow(() ->
+                new AccessDeniedException("Active facility scope required for patient access"));
     }
 
     private void syncPhonetics(PatientAggregateEntity p) {
