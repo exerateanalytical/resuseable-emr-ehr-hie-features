@@ -362,6 +362,7 @@ public class MpiCommandService {
                         WHERE facility_id = ?
                           AND golden_record = true
                           AND active = true
+                          AND surviving_patient_id IS NULL
                           AND (
                             family_name % ? OR given_name % ? OR mrn ILIKE ?
                             OR lower(family_name) LIKE lower(?) OR lower(given_name) LIKE lower(?)
@@ -378,7 +379,8 @@ public class MpiCommandService {
                 Map<UUID, PatientAggregateEntity> byId = new HashMap<>();
                 // Recheck scope and eligibility during hydration: state may change after SQL selection.
                 for (PatientAggregateEntity p : patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(facilityId, orderedIds)) {
-                    if (p != null && Objects.equals(p.getFacilityId(), facilityId) && p.isActive() && p.isGoldenRecord()) {
+                    if (p != null && Objects.equals(p.getFacilityId(), facilityId) && p.isActive()
+                            && p.isGoldenRecord() && p.getSurvivingPatientId() == null) {
                         byId.put(p.getId(), p);
                     }
                 }
@@ -390,7 +392,8 @@ public class MpiCommandService {
 
         String needle = trimmed.toLowerCase(Locale.ROOT);
         return patientRepo.findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(facilityId).stream()
-                .filter(p -> Objects.equals(p.getFacilityId(), facilityId) && p.isGoldenRecord() && p.isActive())
+                .filter(p -> p != null && Objects.equals(p.getFacilityId(), facilityId)
+                        && p.isGoldenRecord() && p.isActive() && p.getSurvivingPatientId() == null)
                 .filter(p -> p.getFamilyName().toLowerCase(Locale.ROOT).contains(needle)
                         || p.getGivenName().toLowerCase(Locale.ROOT).contains(needle)
                         || p.getMrn().toLowerCase(Locale.ROOT).contains(needle))
