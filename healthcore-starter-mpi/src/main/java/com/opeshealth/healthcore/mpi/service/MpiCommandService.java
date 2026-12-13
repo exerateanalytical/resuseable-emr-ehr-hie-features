@@ -50,6 +50,14 @@ public class MpiCommandService {
         List<PatientAggregateEntity> findByFacilityIdAndActiveTrueOrderByUpdatedAtDesc(UUID facilityId);
         Optional<PatientAggregateEntity> findByFacilityIdAndEmailIgnoreCase(UUID facilityId, String email);
         List<PatientAggregateEntity> findByFacilityIdAndPrimaryPhone(UUID facilityId, String primaryPhone);
+
+        @Query("""
+                SELECT p FROM PatientAggregateEntity p
+                WHERE p.facilityId = :facilityId
+                  AND (p.primaryPhone = :phone OR p.secondaryPhone = :phone)
+                """)
+        List<PatientAggregateEntity> findByFacilityAndEitherPhone(
+                @Param("facilityId") UUID facilityId, @Param("phone") String phone);
         List<PatientAggregateEntity> findByFacilityIdAndFamilyNameIgnoreCaseAndBirthDate(
                 UUID facilityId, String familyName, LocalDate birthDate);
 
