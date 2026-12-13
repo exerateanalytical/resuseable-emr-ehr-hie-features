@@ -937,8 +937,10 @@ public class PatientService {
         String currentEtag = "W/\"" + existing.getVersion() + "\"";
         String rawVersion = Long.toString(existing.getVersion());
         String trimmed = ifMatch.trim();
-        String stripped = trimmed.replace("\"", "").replace("W/", "").trim();
-        if (!Objects.equals(trimmed, currentEtag) && !Objects.equals(stripped, rawVersion)) {
+        String quotedVersion = "\"" + rawVersion + "\"";
+        if (!Objects.equals(trimmed, currentEtag)
+                && !Objects.equals(trimmed, quotedVersion)
+                && !Objects.equals(trimmed, rawVersion)) {
             throw new OptimisticLockingFailureException(
                     "Stale If-Match ETag '" + ifMatch + "'; current version is " + currentEtag);
         }
