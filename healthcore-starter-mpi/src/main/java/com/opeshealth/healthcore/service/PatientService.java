@@ -324,6 +324,10 @@ public class PatientService {
         if (entity.getDeceasedAt() != null && entity.getDeceasedAt().isAfter(Instant.now())) {
             throw new IllegalArgumentException("Patient deceasedDateTime cannot be in the future");
         }
+        if (entity.getDeceasedAt() != null
+                && entity.getDeceasedAt().atZone(ZoneId.systemDefault()).toLocalDate().isBefore(entity.getBirthDate())) {
+            throw new IllegalArgumentException("Patient deceasedDateTime cannot precede birthDate");
+        }
     }
 
     /**
