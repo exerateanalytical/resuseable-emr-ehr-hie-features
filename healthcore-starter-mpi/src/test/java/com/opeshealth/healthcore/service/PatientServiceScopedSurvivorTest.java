@@ -166,6 +166,30 @@ class PatientServiceScopedSurvivorTest {
         verifyNoInteractions(identifiers, demographics);
     }
 
+    @Test void creationOutboxSerializesExternalMrnAsOneJsonString() throws Exception {
+        String mrn = "SYN-\"quoted\"\\path";
+        var outbox = mock(com.opeshealth.healthcore.persistence.outbox.OutboxRelayService.OutboxRepository.class);
+        var scoped = new PatientService(repo, identifiers, demographics, null, outbox);
+        var entity = new PatientAggregateEntity();
+        entity.setMrn(mrn);
+        entity.setFamilyName("Synthetic");
+        entity.setGivenName("Fixture");
+        entity.setBirthDate(java.time.LocalDate.of(2000, 1, 1));
+        entity.setGender("male");
+        when(repo.save(any(PatientAggregateEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        var saved = scoped.createPatient(entity);
+        var event = org.mockito.ArgumentCaptor.forClass(
+                com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity.class);
+        verify(outbox).save(event.capture());
+        var payload = new com.fasterxml.jackson.databind.ObjectMapper()
+                .readTree(event.getValue().getPayloadJson());
+        assertEquals(2, payload.size());
+        assertEquals(saved.getId().toString(), payload.get("patientId").asText());
+        assertEquals(mrn, payload.get("mrn").asText());
+        assertEquals(FACILITY, event.getValue().getFacilityId());
+    }
+
     @Test void patientMutationOutboxEventsRetainAuthorizedFacilityAcrossScopeChanges() {
         var outbox = mock(com.opeshealth.healthcore.persistence.outbox.OutboxRelayService.OutboxRepository.class);
         var scoped = new PatientService(repo, identifiers, demographics, null, outbox);
