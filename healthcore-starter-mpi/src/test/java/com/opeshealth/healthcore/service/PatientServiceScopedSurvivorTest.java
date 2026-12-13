@@ -305,6 +305,54 @@ class PatientServiceScopedSurvivorTest {
         verifyNoInteractions(identifiers, demographics, outbox);
     }
 
+    @Test void directUpdateRejectsConflictingFacilityBeforeLookupOrMutation() {
+        var outbox = mock(com.opeshealth.healthcore.persistence.outbox.OutboxRelayService.OutboxRepository.class);
+        var scoped = new PatientService(repo, identifiers, demographics, null, outbox);
+        var updates = new PatientAggregateEntity();
+        updates.setFacilityId(new UUID(0, 303));
+        updates.setFamilyName("Synthetic");
+        assertThrows(org.springframework.security.access.AccessDeniedException.class,
+                () -> scoped.updatePatient(SURVIVOR, updates, null));
+        verifyNoInteractions(repo, identifiers, demographics, outbox);
+    }
+
+    @Test void directUpdateAllowsMatchingOrOmittedFacilityWithoutChangingOwnership() {
+        var outbox = mock(com.opeshealth.healthcore.persistence.outbox.OutboxRelayService.OutboxRepository.class);
+        var scoped = new PatientService(repo, identifiers, demographics, null, outbox);
+        var existing = new PatientAggregateEntity();
+        existing.setFacilityId(FACILITY);
+        existing.setMrn("SYNTHETIC-UPDATE");
+        existing.setFamilyName("Synthetic");
+        existing.setGivenName("Fixture");
+        existing.setBirthDate(java.time.LocalDate.of(2000, 1, 1));
+        existing.setGender("MALE");
+        existing.setActive(true);
+        existing.setGoldenRecord(true);
+        when(repo.findByIdAndFacilityId(existing.getId(), FACILITY)).thenReturn(Optional.of(existing));
+        when(repo.save(any(PatientAggregateEntity.class))).thenAnswer(inv -> inv.getArgument(0));
+
+        var updates = new PatientAggregateEntity();
+        updates.setFacilityId(FACILITY);
+        updates.setActive(true);
+        updates.setFamilyName("Updated");
+        assertEquals("Updated", scoped.updatePatient(existing.getId(), updates, null).getFamilyName());
+        updates.setFacilityId(null);
+        updates.setFamilyName("Corrected");
+        assertEquals("Corrected", scoped.updatePatient(existing.getId(), updates, null).getFamilyName());
+        assertEquals(FACILITY, existing.getFacilityId());
+
+        var events = org.mockito.ArgumentCaptor.forClass(
+                com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity.class);
+        verify(outbox, times(2)).save(events.capture());
+        for (var event : events.getAllValues()) {
+            assertEquals(FACILITY, event.getFacilityId());
+            assertEquals(existing.getId(), event.getAggregateId());
+            assertEquals("PatientUpdatedEvent", event.getEventType());
+        }
+        verify(repo, times(2)).save(existing);
+        verify(repo, never()).findById(any());
+    }
+
     @Test void registrationRejectsConflictingFacilityBeforeRepositoryAccess() {
         UUID foreign = new UUID(0, 999);
         var entity = new PatientAggregateEntity();
