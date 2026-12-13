@@ -405,13 +405,16 @@ public class MpiCommandService {
         }
         DataSource ds = jdbcTemplate.getDataSource();
         if (ds == null) {
-            return false;
+            throw new org.springframework.dao.DataAccessResourceFailureException("Patient search data source unavailable");
         }
         try (Connection conn = ds.getConnection()) {
             String product = conn.getMetaData().getDatabaseProductName();
-            return product != null && product.toLowerCase(Locale.ROOT).contains("postgresql");
-        } catch (Exception ex) {
-            return false;
+            if (product == null || product.isBlank()) {
+                throw new org.springframework.dao.DataAccessResourceFailureException("Patient search database product unavailable");
+            }
+            return product.toLowerCase(Locale.ROOT).contains("postgresql");
+        } catch (java.sql.SQLException ex) {
+            throw new org.springframework.dao.DataAccessResourceFailureException("Cannot identify patient search database", ex);
         }
     }
 
