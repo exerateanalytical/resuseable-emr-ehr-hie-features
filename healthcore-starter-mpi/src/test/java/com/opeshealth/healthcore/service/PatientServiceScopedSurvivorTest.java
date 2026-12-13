@@ -661,6 +661,32 @@ class PatientServiceScopedSurvivorTest {
         verifyNoInteractions(identifiers, demographics);
     }
 
+    @Test void searchDeduplicatesByPatientIdentityAfterScopeAndFilterChecks() {
+        String email = "shared@example.invalid";
+        var first = patient(ALIAS, true, true, null);
+        var duplicate = patient(ALIAS, true, true, null);
+        var second = patient(SURVIVOR, true, true, null);
+        var foreign = patient(ALIAS, true, true, null);
+        var inactive = patient(ALIAS, false, true, null);
+        for (var p : List.of(first, duplicate, second, foreign, inactive)) {
+            when(p.getEmail()).thenReturn(email);
+        }
+        when(foreign.getFacilityId()).thenReturn(new UUID(0, 999));
+        when(repo.findAllByFacilityIdAndEmailIgnoreCase(FACILITY, email))
+                .thenReturn(List.of(foreign, inactive, first, duplicate, second));
+        for (int offset : List.of(0, 1, 2)) {
+            var query = new PatientService.PatientSearchCriteria(null, null, null,
+                    null, null, null, null, null, null, email, true, offset, 1);
+            var result = service.searchPatients(query);
+            assertEquals(2, result.total());
+            assertEquals(offset == 0 ? List.of(first) : offset == 1 ? List.of(second) : List.of(),
+                    result.patients());
+        }
+        verify(repo, times(3)).findAllByFacilityIdAndEmailIgnoreCase(FACILITY, email);
+        verifyNoMoreInteractions(repo);
+        verifyNoInteractions(identifiers, demographics);
+    }
+
     @Test void equalNameSearchPagesUseStablePatientIdTieBreaker() {
         var first = patient(ALIAS, true, true, null);
         var second = patient(SURVIVOR, true, true, null);
