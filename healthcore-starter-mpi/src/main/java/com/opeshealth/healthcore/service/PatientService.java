@@ -1086,7 +1086,7 @@ public class PatientService {
         return !isBlank(hn.getFamily()) || !hn.getGiven().isEmpty() || !isBlank(hn.getText());
     }
 
-    // Legacy no-context SDK callers retain their explicit/default facility contract.
+    // Registration and business validation require an established facility context.
     // An established facility context must never be overridden by a write request.
     private static UUID resolveWriteFacility(UUID requestedFacility) {
         UUID activeFacility = requireDirectPatientFacility();
