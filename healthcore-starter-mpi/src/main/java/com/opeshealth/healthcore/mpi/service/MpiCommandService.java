@@ -213,6 +213,10 @@ public class MpiCommandService {
     @Transactional
     @ClinicalAudit(action = "MPI_REGISTER_PATIENT", resourceType = "Patient")
     public PatientAggregateEntity registerPatient(RegisterPatientCommand cmd) {
+        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
+        if (activeFacility == null || cmd == null || !activeFacility.equals(cmd.facilityId())) {
+            throw new AccessDeniedException("Active facility scope required for patient registration");
+        }
         PatientAggregateEntity patient = new PatientAggregateEntity();
         patient.setFacilityId(cmd.facilityId());
         patient.setMrn(cmd.mrn() != null && !cmd.mrn().isBlank()
