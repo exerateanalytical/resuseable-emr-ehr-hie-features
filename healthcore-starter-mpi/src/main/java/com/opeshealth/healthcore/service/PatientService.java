@@ -64,7 +64,6 @@ public class PatientService {
     private static final FhirContext FHIR_R4 = FhirContext.forR4();
     private static final String MRN_SYSTEM = "urn:opes:mrn";
     private static final String NATIONAL_ID_SYSTEM = "urn:opes:national-id";
-    private static final UUID DEFAULT_FACILITY_ID = new UUID(0L, 1L);
     private static final LocalDate MIN_BIRTH_DATE = LocalDate.of(1880, 1, 1);
     private static final Pattern EMAIL_PATTERN = Pattern.compile("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$");
     private static final Set<String> VALID_FHIR_GENDERS = Set.of("male", "female", "other", "unknown");
@@ -1090,14 +1089,11 @@ public class PatientService {
     // Legacy no-context SDK callers retain their explicit/default facility contract.
     // An established facility context must never be overridden by a write request.
     private static UUID resolveWriteFacility(UUID requestedFacility) {
-        UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
-        if (activeFacility != null) {
-            if (requestedFacility != null && !activeFacility.equals(requestedFacility)) {
-                throw new AccessDeniedException("Patient write facility does not match active facility context");
-            }
-            return activeFacility;
+        UUID activeFacility = requireDirectPatientFacility();
+        if (requestedFacility != null && !activeFacility.equals(requestedFacility)) {
+            throw new AccessDeniedException("Patient write facility does not match active facility context");
         }
-        return requestedFacility != null ? requestedFacility : DEFAULT_FACILITY_ID;
+        return activeFacility;
     }
 
     private static boolean isBlank(String s) {
