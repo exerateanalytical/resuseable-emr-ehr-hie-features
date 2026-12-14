@@ -147,6 +147,7 @@ class FhirGraphQlFacilityScopeRegressionTest {
         UUID survivorId = new UUID(0, 104);
         var alias = syntheticPatient(PATIENT, ACTIVE);
         alias.setGoldenRecord(false);
+        alias.setActive(false); // Persisted merge sources are inactive.
         alias.setSurvivingPatientId(survivorId);
         var survivor = syntheticPatient(survivorId, ACTIVE);
         when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.of(alias));
@@ -175,6 +176,7 @@ class FhirGraphQlFacilityScopeRegressionTest {
         assertThrows(NoSuchElementException.class, () -> realController.patient(foreignId));
         var alias = syntheticPatient(PATIENT, ACTIVE);
         alias.setGoldenRecord(false);
+        alias.setActive(false); // Persisted merge sources are inactive.
         alias.setSurvivingPatientId(foreignId);
         when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.of(alias));
         assertThrows(NoSuchElementException.class, () -> realController.patient(PATIENT));
@@ -265,6 +267,7 @@ class FhirGraphQlFacilityScopeRegressionTest {
         UUID survivorId = new UUID(0, 108);
         var alias = syntheticPatient(PATIENT, ACTIVE);
         alias.setGoldenRecord(false);
+        alias.setActive(false); // Persisted merge sources are inactive.
         alias.setSurvivingPatientId(survivorId);
         when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.of(alias));
         when(repo.findByIdAndFacilityId(survivorId, ACTIVE)).thenReturn(Optional.empty());
@@ -314,6 +317,7 @@ class FhirGraphQlFacilityScopeRegressionTest {
         UUID survivorId = new UUID(0, 111);
         var alias = syntheticPatient(PATIENT, ACTIVE);
         alias.setGoldenRecord(false);
+        alias.setActive(false); // Persisted merge sources are inactive.
         alias.setSurvivingPatientId(survivorId);
         when(repo.findByFacilityId(ACTIVE)).thenReturn(List.of(alias));
         when(repo.findByIdAndFacilityId(survivorId, ACTIVE)).thenReturn(Optional.empty());
@@ -387,12 +391,15 @@ class FhirGraphQlFacilityScopeRegressionTest {
         UUID survivorId = new UUID(0, 301);
         var alias = syntheticPatient(PATIENT, ACTIVE);
         alias.setGoldenRecord(false);
+        alias.setActive(false); // Persisted merge sources are inactive.
         alias.setSurvivingPatientId(survivorId);
         var foreign = syntheticPatient(survivorId, FOREIGN);
         when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.of(alias));
         when(repo.findByIdAndFacilityId(survivorId, ACTIVE)).thenReturn(Optional.of(foreign));
         assertThrows(NoSuchElementException.class, () -> realController.deactivatePatient(PATIENT));
-        assertTrue(alias.isActive());
+        assertFalse(alias.isActive());
+        assertFalse(alias.isGoldenRecord());
+        assertEquals(survivorId, alias.getSurvivingPatientId());
         assertTrue(foreign.isActive());
         verify(repo).findByIdAndFacilityId(PATIENT, ACTIVE);
         verify(repo).findByIdAndFacilityId(survivorId, ACTIVE);
@@ -407,6 +414,7 @@ class FhirGraphQlFacilityScopeRegressionTest {
         UUID survivorId = new UUID(0, 302);
         var alias = syntheticPatient(PATIENT, ACTIVE);
         alias.setGoldenRecord(false);
+        alias.setActive(false); // Persisted merge sources are inactive.
         alias.setSurvivingPatientId(survivorId);
         var survivor = syntheticPatient(survivorId, ACTIVE);
         when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.of(alias));
@@ -415,7 +423,9 @@ class FhirGraphQlFacilityScopeRegressionTest {
         var result = realController.deactivatePatient(PATIENT);
         assertEquals(survivorId.toString(), result.id());
         assertEquals("inactive", result.status());
-        assertTrue(alias.isActive());
+        assertFalse(alias.isActive());
+        assertFalse(alias.isGoldenRecord());
+        assertEquals(survivorId, alias.getSurvivingPatientId());
         assertFalse(survivor.isActive());
         verify(repo).findByIdAndFacilityId(PATIENT, ACTIVE);
         verify(repo).findByIdAndFacilityId(survivorId, ACTIVE);
@@ -459,6 +469,7 @@ class FhirGraphQlFacilityScopeRegressionTest {
         UUID survivorId = new UUID(0, 303);
         var alias = syntheticPatient(PATIENT, ACTIVE);
         alias.setGoldenRecord(false);
+        alias.setActive(false); // Persisted merge sources are inactive.
         alias.setSurvivingPatientId(survivorId);
         var foreign = syntheticPatient(survivorId, FOREIGN);
         var local = syntheticPatient(survivorId, ACTIVE);
@@ -497,6 +508,27 @@ class FhirGraphQlFacilityScopeRegressionTest {
         assertEquals(ACTIVE.toString(), result.facilityId());
         verify(patients).patchFhirPatientInFacility(eq(PATIENT), eq(ACTIVE), eq("0"), any());
         verifyNoMoreInteractions(patients);
+    }
+
+    @Test void malformedActiveAliasCannotRedirectGraphQlReadOrDeactivation() {
+        FacilityContext.setFacilityId(ACTIVE);
+        var repo = mock(PatientRepository.class);
+        var realController = new FhirGraphQlController(
+                new PatientService(repo), practitioners, encounters, observations, cds);
+        UUID survivorId = new UUID(0, 304);
+        var alias = syntheticPatient(PATIENT, ACTIVE);
+        alias.setGoldenRecord(false);
+        alias.setSurvivingPatientId(survivorId);
+        assertTrue(alias.isActive());
+        when(repo.findByIdAndFacilityId(PATIENT, ACTIVE)).thenReturn(Optional.of(alias));
+
+        assertThrows(NoSuchElementException.class, () -> realController.patient(PATIENT));
+        assertThrows(NoSuchElementException.class, () -> realController.deactivatePatient(PATIENT));
+        assertTrue(alias.isActive());
+        assertFalse(alias.isGoldenRecord());
+        assertEquals(survivorId, alias.getSurvivingPatientId());
+        verify(repo, times(2)).findByIdAndFacilityId(PATIENT, ACTIVE);
+        verifyNoMoreInteractions(repo);
     }
 
     private static PatientAggregateEntity syntheticPatient(UUID id, UUID facility) {
