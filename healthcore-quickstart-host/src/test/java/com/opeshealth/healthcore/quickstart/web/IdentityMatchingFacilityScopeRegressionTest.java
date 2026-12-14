@@ -158,6 +158,7 @@ class IdentityMatchingFacilityScopeRegressionTest {
         var alias = syntheticPatient(UUID.randomUUID(), A);
         var foreign = syntheticPatient(UUID.randomUUID(), B);
         alias.setGoldenRecord(false);
+        alias.setActive(false); // Persisted merge sources are inactive.
         alias.setSurvivingPatientId(foreign.getId());
         when(repo.findByIdAndFacilityId(alias.getId(), A)).thenReturn(Optional.of(alias));
         when(repo.findByIdAndFacilityId(foreign.getId(), A)).thenReturn(Optional.empty());
@@ -166,6 +167,29 @@ class IdentityMatchingFacilityScopeRegressionTest {
                 () -> controller.compareTwoPatients(alias.getId(), UUID.randomUUID()));
         verify(repo).findByIdAndFacilityId(alias.getId(), A);
         verify(repo).findByIdAndFacilityId(foreign.getId(), A);
+        verifyNoMoreInteractions(repo);
+        verifyNoInteractions(matcher);
+    }
+
+    @Test
+    void pairwiseComparisonRejectsMalformedActiveAliasBeforeScoringOrSurvivorLookup() {
+        FacilityContext.setFacilityId(A);
+        var repo = mock(PatientRepository.class);
+        var patients = new PatientService(repo);
+        var matcher = mock(IdentityMatchingService.class);
+        var controller = new IdentityMatchingController(matcher, patients);
+        var alias = syntheticPatient(UUID.randomUUID(), A);
+        var survivor = syntheticPatient(UUID.randomUUID(), A);
+        alias.setGoldenRecord(false);
+        alias.setSurvivingPatientId(survivor.getId());
+        assertTrue(alias.isActive());
+        when(repo.findByIdAndFacilityId(alias.getId(), A)).thenReturn(Optional.of(alias));
+
+        assertThrows(NoSuchElementException.class,
+                () -> controller.compareTwoPatients(alias.getId(), UUID.randomUUID()));
+        assertTrue(alias.isActive());
+        assertEquals(survivor.getId(), alias.getSurvivingPatientId());
+        verify(repo).findByIdAndFacilityId(alias.getId(), A);
         verifyNoMoreInteractions(repo);
         verifyNoInteractions(matcher);
     }
