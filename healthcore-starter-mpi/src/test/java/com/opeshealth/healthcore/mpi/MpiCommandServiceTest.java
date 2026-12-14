@@ -187,6 +187,7 @@ class MpiCommandServiceTest {
         mergedSource.setFacilityId(facilityId);
         mergedSource.setMrn("MRN-OLD");
         mergedSource.setGoldenRecord(false);
+        mergedSource.setActive(false);
 
         PatientAggregateEntity survivor = new PatientAggregateEntity();
         survivor.setFacilityId(facilityId);
@@ -259,6 +260,7 @@ class MpiCommandServiceTest {
         var source = new PatientAggregateEntity();
         source.setFacilityId(facilityId);
         source.setGoldenRecord(false);
+        source.setActive(false);
         var foreign = new PatientAggregateEntity();
         foreign.setFacilityId(UUID.randomUUID());
         source.setSurvivingPatientId(foreign.getId());
@@ -273,6 +275,36 @@ class MpiCommandServiceTest {
             assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "TEST-ID").isEmpty());
             assertTrue(service.findByEncryptedIdentifier("urn:synthetic", "TEST-ID").isEmpty());
             verify(patientRepo, never()).findById(any());
+        } finally {
+            FacilityContext.clear();
+            previous.ifPresent(FacilityContext::setFacilityId);
+        }
+    }
+
+    @Test
+    void activeAliasCannotRedirectEncryptedIdentifierOrPersistedResolution() {
+        String system = "urn:synthetic";
+        String value = "SYNTHETIC-ACTIVE-ALIAS";
+        var source = new PatientAggregateEntity();
+        source.setFacilityId(facilityId);
+        source.setGoldenRecord(false);
+        source.setActive(true);
+        var survivor = new PatientAggregateEntity();
+        survivor.setFacilityId(facilityId);
+        source.setSurvivingPatientId(survivor.getId());
+        when(identifierRepo.findPatientIdsByFacilityAndIdentifier(
+                facilityId, system, PiiVaultCrypto.blindIndex(value)))
+                .thenReturn(List.of(source.getId()));
+        when(patientRepo.findByIdAndFacilityId(source.getId(), facilityId))
+                .thenReturn(Optional.of(source));
+        var previous = FacilityContext.getFacilityId();
+        try {
+            FacilityContext.setFacilityId(facilityId);
+            assertTrue(service.findByEncryptedIdentifier(system, value).isEmpty());
+            assertThrows(IllegalStateException.class, () -> service.resolveSurviving(source));
+            verify(patientRepo, never()).findByIdAndFacilityId(survivor.getId(), facilityId);
+            verify(patientRepo, never()).findById(any());
+            verifyNoInteractions(mergeRepo, outboxRepo, eventPublisher);
         } finally {
             FacilityContext.clear();
             previous.ifPresent(FacilityContext::setFacilityId);
