@@ -307,7 +307,7 @@ public class MpiCommandService {
                     if (p.isGoldenRecord()) {
                         return pointer == null ? Optional.of(p) : Optional.empty();
                     }
-                    if (pointer == null || id.equals(pointer)) return Optional.empty();
+                    if (p.isActive() || pointer == null || id.equals(pointer)) return Optional.empty();
                     return patientRepo.findByIdAndFacilityId(pointer, facilityId)
                             .filter(s -> pointer.equals(s.getId()) && facilityId.equals(s.getFacilityId())
                                     && s.isActive() && s.isGoldenRecord()
@@ -611,7 +611,7 @@ public class MpiCommandService {
         if (source.isGoldenRecord() && pointer == null) {
             return source;
         }
-        if (source.isGoldenRecord() || pointer == null || pointer.equals(source.getId())) {
+        if (source.isActive() || source.isGoldenRecord() || pointer == null || pointer.equals(source.getId())) {
             throw new IllegalStateException("Invalid surviving patient reference");
         }
         PatientAggregateEntity survivor = requireMergePatient(facilityId, pointer);
