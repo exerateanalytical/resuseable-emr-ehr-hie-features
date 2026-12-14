@@ -45,6 +45,22 @@ class PatientServiceScopedSurvivorTest {
                 null, null, null, null, null, null, null, 0, 20);
     }
 
+    @Test void activeAliasCannotRedirectPatientReadOrSearch() {
+        var alias = patient(ALIAS, true, false, SURVIVOR);
+        when(repo.findByIdAndFacilityId(ALIAS, FACILITY)).thenReturn(Optional.of(alias));
+        when(repo.findByFacilityId(FACILITY)).thenReturn(List.of(alias));
+
+        assertThrows(NoSuchElementException.class,
+                () -> service.getFhirPatientByIdInFacility(ALIAS, FACILITY));
+        assertTrue(service.findPatientById(ALIAS).isEmpty());
+        assertTrue(service.searchPatients(criteria(ALIAS)).patients().isEmpty());
+        assertTrue(service.searchPatients(criteria(null)).patients().isEmpty());
+        assertTrue(service.searchFhirBundle(criteria(null)).getEntry().isEmpty());
+        verify(repo, never()).findByIdAndFacilityId(SURVIVOR, FACILITY);
+        verify(repo, never()).findById(any());
+        verifyNoInteractions(identifiers, demographics);
+    }
+
     @Test void malformedSourceRejectedByReadAndSearchBeforeHydration() {
         for (var bad : List.of(patient(ALIAS, false, false, null),
                 patient(ALIAS, false, false, ALIAS),
