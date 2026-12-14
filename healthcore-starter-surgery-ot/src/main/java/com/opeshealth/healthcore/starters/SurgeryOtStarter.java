@@ -16,6 +16,8 @@ import com.opeshealth.healthcore.ops.service.HospitalOpsService;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.AnesthesiaPacuRepository;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.SurgicalScheduleRepository;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -101,15 +103,15 @@ public class SurgeryOtStarter {
         }
 
         /**
-         * Verifies all 3 phases of the WHO Surgical Safety Checklist before marking
-         * the surgical schedule checklist complete and authorizing incision.
+         * Verifies the five recorded safety gates, including the final sign-out count,
+         * before marking the checklist complete. This combined endpoint is not a
+         * pre-incision authorization or a full 19-item checklist implementation.
          */
         @Transactional
         @ClinicalAudit(action = "SURGERY_WHO_CHECKLIST_VERIFY", resourceType = "SurgicalSchedule")
         public SurgicalScheduleEntity completeWhoSurgicalSafetyChecklist(WhoSurgicalChecklistSubmission submission) {
             Objects.requireNonNull(submission, "WhoSurgicalChecklistSubmission must not be null");
-            SurgicalScheduleEntity schedule = surgicalScheduleRepository.findById(submission.surgicalScheduleId())
-                    .orElseThrow(() -> new NoSuchElementException("Surgical schedule not found: " + submission.surgicalScheduleId()));
+            SurgicalScheduleEntity schedule = requireScopedSchedule(submission.surgicalScheduleId());
 
             List<String> failedGates = new ArrayList<>();
             if (!submission.patientIdentityAndSiteConfirmed()) {
@@ -124,8 +126,11 @@ public class SurgeryOtStarter {
             if (!submission.teamTimeOutCompleted()) {
                 failedGates.add("TIME_OUT: Surgical team verbal Time-Out not completed");
             }
+            if (!submission.spongeNeedleInstrumentCountCorrect()) {
+                failedGates.add("SIGN_OUT: Sponge, needle and instrument counts not confirmed correct");
+            }
             if (!failedGates.isEmpty()) {
-                throw new IllegalStateException("WHO Surgical Safety Checklist gate blocked incision: "
+                throw new IllegalStateException("Surgical safety checklist completion blocked: "
                         + String.join("; ", failedGates));
             }
 
@@ -133,7 +138,7 @@ public class SurgeryOtStarter {
             if (submission.implantUdiBarcode() != null && !submission.implantUdiBarcode().isBlank()) {
                 schedule.setImplantUdi(submission.implantUdiBarcode().trim());
             }
-            schedule.setStatus(submission.spongeNeedleInstrumentCountCorrect() ? "COMPLETED_COUNT_VERIFIED" : "IN_SURGERY");
+            schedule.setStatus("COMPLETED_COUNT_VERIFIED");
             return surgicalScheduleRepository.save(schedule);
         }
 
@@ -151,6 +156,8 @@ public class SurgeryOtStarter {
             validateDomainScore("consciousnessScore", req.consciousnessScore());
             validateDomainScore("oxygenSaturationScore", req.oxygenSaturationScore());
 
+            SurgicalScheduleEntity schedule = requireScopedSchedule(req.surgicalScheduleId());
+
             int totalScore = req.activityScore()
                     + req.respirationScore()
                     + req.circulationScore()
@@ -158,7 +165,8 @@ public class SurgeryOtStarter {
                     + req.oxygenSaturationScore();
 
             AnesthesiaPacuLogEntity logEntity = new AnesthesiaPacuLogEntity();
-            logEntity.setSurgicalScheduleId(req.surgicalScheduleId());
+            logEntity.setFacilityId(schedule.getFacilityId());
+            logEntity.setSurgeryId(req.surgicalScheduleId());
             logEntity.setAsaClass(req.asaClass() != null && !req.asaClass().isBlank() ? req.asaClass().trim() : "ASA_II");
             logEntity.setEstimatedBloodLossMl(Math.max(0, req.estimatedBloodLossMl()));
             logEntity.setPacuAldreteScore(totalScore);
@@ -178,6 +186,18 @@ public class SurgeryOtStarter {
                     disposition,
                     recommendation
             );
+        }
+
+        private SurgicalScheduleEntity requireScopedSchedule(UUID scheduleId) {
+            UUID facilityId = FacilityContext.getFacilityId().orElseThrow(
+                    () -> new AccessDeniedException("Active facility scope required"));
+            Objects.requireNonNull(scheduleId, "surgicalScheduleId must not be null");
+            SurgicalScheduleEntity schedule = surgicalScheduleRepository.findByIdAndFacilityId(scheduleId, facilityId)
+                    .orElseThrow(() -> new NoSuchElementException("Surgical schedule not found"));
+            if (!facilityId.equals(schedule.getFacilityId())) {
+                throw new AccessDeniedException("Surgical schedule is outside active facility scope");
+            }
+            return schedule;
         }
 
         private static void validateDomainScore(String domain, int score) {
@@ -200,7 +220,7 @@ public class SurgeryOtStarter {
 
         @PostMapping("/checklist-verify")
         @PreAuthorize("hasAuthority('PERM_surgery:manage')")
-        @Operation(summary = "Verify WHO 3-Phase Surgical Safety Checklist and authorize incision / completion")
+        @Operation(summary = "Verify recorded surgical safety gates and final count before checklist completion")
         public SurgicalScheduleEntity verifyWhoChecklist(@RequestBody WhoSurgicalChecklistSubmission submission) {
             return perioperativeService.completeWhoSurgicalSafetyChecklist(submission);
         }

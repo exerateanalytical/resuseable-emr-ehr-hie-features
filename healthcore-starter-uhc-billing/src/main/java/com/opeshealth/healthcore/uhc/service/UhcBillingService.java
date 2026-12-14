@@ -482,13 +482,22 @@ public class UhcBillingService {
             throw new SecurityException("Invalid Mobile Money webhook signature for provider " + providerCode);
         }
 
-        // Idempotency guard: duplicate webhook callbacks return existing settled transaction without double-crediting
-        Optional<PaymentTransactionEntity> existingTx = txRepo.findByProviderCodeAndExternalTxRef(normProvider, externalRef.trim());
-        if (existingTx.isPresent()) {
-            return existingTx.get();
-        }
-
         String normCurrency = currency != null ? currency.trim().toUpperCase(Locale.ROOT) : "";
+        String normalizedRef = externalRef.trim();
+        // A duplicate provider reference is a retry only when its settlement identity matches.
+        // Reject a conflict before returning another account's transaction or changing the ledger.
+        Optional<PaymentTransactionEntity> existingTx = txRepo.findByProviderCodeAndExternalTxRef(normProvider, normalizedRef);
+        if (existingTx.isPresent()) {
+            PaymentTransactionEntity previous = existingTx.get();
+            if (!Objects.equals(previous.getAccountId(), accountId)
+                    || !normProvider.equals(previous.getProviderCode())
+                    || !normalizedRef.equals(previous.getExternalTxRef())
+                    || previous.getAmountMinor() != amountMinor
+                    || !normCurrency.equalsIgnoreCase(previous.getCurrency())) {
+                throw new IllegalStateException("Conflicting Mobile Money settlement reference");
+            }
+            return previous;
+        }
         PatientAccountEntity acct = accountRepo.findById(accountId)
                 .orElseThrow(() -> new NoSuchElementException("PatientAccount not found: " + accountId));
         if (!normCurrency.equalsIgnoreCase(acct.getCurrency())) {
@@ -685,10 +694,16 @@ public class UhcBillingService {
         @PreAuthorize("hasAuthority('PERM_uhc:verify') or hasAuthority('PERM_patient:read')")
         @Operation(summary = "OpenIMIS-compatible tenant-scoped FHIR R4 Coverage eligibility lookup")
         public Map<String, Object> fhirCoverage(@RequestParam UUID beneficiary) {
-            UUID activeFacility = FacilityContext.getFacilityId().orElse(null);
-            List<CbhiPolicyEntity> policies = activeFacility != null
-                    ? cbhiRepo.findByFacilityIdAndPatientIdAndActiveTrue(activeFacility, beneficiary)
-                    : cbhiRepo.findByPatientIdAndActiveTrue(beneficiary);
+            UUID activeFacility = FacilityContext.getFacilityId()
+                    .orElseThrow(() -> new AccessDeniedException("Active facility context required"));
+            Objects.requireNonNull(beneficiary, "beneficiary");
+            List<CbhiPolicyEntity> policies =
+                    cbhiRepo.findByFacilityIdAndPatientIdAndActiveTrue(activeFacility, beneficiary);
+            // Fail closed if the repository violates its scope or active-policy contract.
+            if (policies.stream().anyMatch(p -> !activeFacility.equals(p.getFacilityId())
+                    || !beneficiary.equals(p.getPatientId()) || !p.isActive())) {
+                throw new AccessDeniedException("Coverage evidence outside authorized scope");
+            }
             List<Map<String, Object>> entries = policies.stream()
                     .map(p -> Map.<String, Object>of("resource", Map.of(
                             "resourceType", "Coverage",

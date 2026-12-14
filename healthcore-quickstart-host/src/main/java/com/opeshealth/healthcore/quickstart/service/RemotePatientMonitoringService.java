@@ -12,7 +12,8 @@ package com.opeshealth.healthcore.quickstart.service;
 import com.opeshealth.healthcore.quickstart.domain.ObservationEntity;
 import com.opeshealth.healthcore.quickstart.service.FhirSubscriptionTopicService.SubscriptionEventDispatchRequest;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -132,7 +133,9 @@ public class RemotePatientMonitoringService {
     private final FhirAuditLoggingService fhirAuditLoggingService;
 
     private final Map<UUID, RegisteredWearableDevice> devicesById = new ConcurrentHashMap<>();
-    private final Map<UUID, List<EarlyWarningAssessment>> assessmentsByPatient = new ConcurrentHashMap<>();
+    private record FacilityPatient(UUID facilityId, UUID patientId) {}
+
+    private final Map<FacilityPatient, List<EarlyWarningAssessment>> assessmentsByPatient = new ConcurrentHashMap<>();
 
     @Autowired
     public RemotePatientMonitoringService(
@@ -158,7 +161,7 @@ public class RemotePatientMonitoringService {
         }
 
         UUID deviceId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         RegisteredWearableDevice device = new RegisteredWearableDevice(
                 deviceId,
                 facilityId,
@@ -175,7 +178,9 @@ public class RemotePatientMonitoringService {
     }
 
     public List<RegisteredWearableDevice> listPatientDevices(UUID patientId) {
+        UUID facility = requireFacility(null);
         return devicesById.values().stream()
+                .filter(d -> facility.equals(d.facilityId()))
                 .filter(d -> patientId == null || Objects.equals(patientId, d.patientId()))
                 .toList();
     }
@@ -191,8 +196,19 @@ public class RemotePatientMonitoringService {
         }
         validatePhysiologicalBounds(packet);
 
-        UUID facilityId = packet.facilityId() != null ? packet.facilityId() : PatientService.DEFAULT_FACILITY_ID;
-        ConsciousnessAcvpu acvpu = packet.consciousness() != null ? packet.consciousness() : ConsciousnessAcvpu.ALERT;
+        UUID facilityId = requireFacility(packet.facilityId());
+        RegisteredWearableDevice device = packet.deviceId() == null ? null : devicesById.get(packet.deviceId());
+        if (device == null || !facilityId.equals(device.facilityId())
+                || !packet.patientId().equals(device.patientId()) || !"active".equals(device.status())) {
+            throw new AccessDeniedException("Active device binding required for telemetry");
+        }
+        if (packet.hypercapnicScale2() != device.hypercapnicRespiratoryFailureScale2()) {
+            throw new IllegalArgumentException("Telemetry scale does not match registered device configuration");
+        }
+        if (packet.consciousness() == null) {
+            throw new IllegalArgumentException("Explicit consciousness assessment required");
+        }
+        ConsciousnessAcvpu acvpu = packet.consciousness();
 
         // Calculate Royal College of Physicians NEWS2 sub-scores
         int respScore = scoreNews2Respiration(packet.respirationRatePerMin());
@@ -279,9 +295,11 @@ public class RemotePatientMonitoringService {
                 Instant.now()
         );
 
-        assessmentsByPatient
-                .computeIfAbsent(packet.patientId(), k -> new ArrayList<>())
-                .add(assessment);
+        assessmentsByPatient.compute(new FacilityPatient(facilityId, packet.patientId()), (key, prior) -> {
+            List<EarlyWarningAssessment> updated = new ArrayList<>(prior == null ? List.of() : prior);
+            updated.add(assessment);
+            return List.copyOf(updated);
+        });
 
         if (tier != ClinicalEscalationTier.LOW && subscriptionTopicService != null) {
             subscriptionTopicService.publishClinicalEvent(new SubscriptionEventDispatchRequest(
@@ -330,13 +348,22 @@ public class RemotePatientMonitoringService {
 
     public List<EarlyWarningAssessment> getPatientAssessments(UUID patientId) {
         Objects.requireNonNull(patientId, "patientId is required");
-        List<EarlyWarningAssessment> list = assessmentsByPatient.get(patientId);
+        List<EarlyWarningAssessment> list = assessmentsByPatient.get(new FacilityPatient(requireFacility(null), patientId));
         if (list == null) {
             return List.of();
         }
         return list.stream()
                 .sorted(Comparator.comparing(EarlyWarningAssessment::assessedAt).reversed())
                 .toList();
+    }
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
+        return active;
     }
 
     private UUID persistVitalObservation(
@@ -384,7 +411,7 @@ public class RemotePatientMonitoringService {
         if (p.heartRateBpm() < 15 || p.heartRateBpm() > 280) {
             throw new IllegalArgumentException("Heart rate out of physiological bounds (15–280 bpm)");
         }
-        if (p.temperatureCelsius() < 25.0 || p.temperatureCelsius() > 44.5) {
+        if (!Double.isFinite(p.temperatureCelsius()) || p.temperatureCelsius() < 25.0 || p.temperatureCelsius() > 44.5) {
             throw new IllegalArgumentException("Core temperature out of physiological bounds (25.0–44.5 °C)");
         }
     }

@@ -20,6 +20,8 @@ import com.opeshealth.healthcore.quickstart.service.ObservationService.Observati
 import com.opeshealth.healthcore.quickstart.service.ObservationService.ObservationSearchResult;
 import com.opeshealth.healthcore.quickstart.service.PharmacogenomicsCdsService.PatientPgxGeneProfile;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import com.opeshealth.healthcore.service.PatientService;
 import org.hl7.fhir.r4.model.AllergyIntolerance;
 import org.hl7.fhir.r4.model.Bundle;
@@ -171,8 +173,19 @@ public class InternationalPatientSummaryService {
     private final String rsaPublicKeyFingerprint;
     private final String ed25519PublicKeyFingerprint;
 
-    private final Map<UUID, IpsSeedClinicalSummaryRequest> clinicalSummariesByPatient = new ConcurrentHashMap<>();
-    private final Map<UUID, SignedIpsBundleResponse> generatedBundlesById = new ConcurrentHashMap<>();
+    private record ScopedId(UUID facilityId, UUID id) {}
+    private final Map<ScopedId, IpsSeedClinicalSummaryRequest> clinicalSummariesByPatient = new ConcurrentHashMap<>();
+    private final Map<ScopedId, SignedIpsBundleResponse> generatedBundlesById = new ConcurrentHashMap<>();
+
+    private static UUID requireFacility() {
+        return FacilityContext.getFacilityId().orElseThrow(() -> new AccessDeniedException("Active facility context required"));
+    }
+
+    private void requirePatient(UUID facilityId, UUID patientId) {
+        if (!facilityId.equals(patientService.getPatientById(patientId).getFacilityId())) {
+            throw new NoSuchElementException("Patient not found in active facility");
+        }
+    }
 
     @Autowired
     public InternationalPatientSummaryService(
@@ -223,7 +236,9 @@ public class InternationalPatientSummaryService {
         if (request == null || request.patientId() == null) {
             throw new IllegalArgumentException("IpsSeedClinicalSummaryRequest with patientId is required");
         }
-        clinicalSummariesByPatient.put(request.patientId(), request);
+        UUID facilityId = requireFacility();
+        requirePatient(facilityId, request.patientId());
+        clinicalSummariesByPatient.put(new ScopedId(facilityId, request.patientId()), request);
     }
 
     /**
@@ -256,9 +271,17 @@ public class InternationalPatientSummaryService {
         if (options == null || options.patientId() == null) {
             throw new IllegalArgumentException("patientId is required to generate an International Patient Summary");
         }
+        UUID facilityId = requireFacility();
         UUID patientId = options.patientId();
+        requirePatient(facilityId, patientId);
+        if (consentService == null) {
+            throw new AccessDeniedException("IPS consent evaluation unavailable");
+        }
         if (options.inlineClinicalSections() != null) {
-            clinicalSummariesByPatient.put(patientId, options.inlineClinicalSections());
+            if (!patientId.equals(options.inlineClinicalSections().patientId())) {
+                throw new IllegalArgumentException("Inline clinical data patient does not match summary patient");
+            }
+            upsertPatientIpsClinicalData(options.inlineClinicalSections());
         }
 
         Patient fhirPatient = patientService.getFhirPatientById(patientId);
@@ -268,10 +291,10 @@ public class InternationalPatientSummaryService {
         String activeFingerprint = useEd25519 ? ed25519PublicKeyFingerprint : rsaPublicKeyFingerprint;
         boolean deflate = Boolean.TRUE.equals(options.compressPayloadDeflate());
 
-        IpsSeedClinicalSummaryRequest seeded = clinicalSummariesByPatient.get(patientId);
+        IpsSeedClinicalSummaryRequest seeded = clinicalSummariesByPatient.get(new ScopedId(facilityId, patientId));
         List<IpsClinicalProblemItem> rawProblems = seeded != null && seeded.problems() != null && !seeded.problems().isEmpty()
                 ? seeded.problems()
-                : List.of(new IpsClinicalProblemItem("38341003", "Essential hypertension", "active", null));
+                : List.of();
 
         // Apply DS4P Consent & Break-the-Glass segmentation to problem items
         List<ClinicalSegmentItem> segmentItems = new ArrayList<>();
@@ -289,13 +312,8 @@ public class InternationalPatientSummaryService {
             ));
         }
 
-        SegmentedAccessEvaluationResult ds4pResult = consentService != null
-                ? consentService.evaluateSegmentedAccess(
-                patientId, options.requestingActorId(), "TREAT", options.breakTheGlassToken(), segmentItems)
-                : new SegmentedAccessEvaluationResult(
-                patientId, options.requestingActorId() != null ? options.requestingActorId() : "CLINICIAN",
-                "TREAT", false, null, segmentItems.size(), segmentItems.size(), 0,
-                segmentItems, List.of(), List.of());
+        SegmentedAccessEvaluationResult ds4pResult = consentService.evaluateSegmentedAccess(
+                patientId, options.requestingActorId(), "TREAT", options.breakTheGlassToken(), segmentItems);
 
         UUID bundleId = UUID.randomUUID();
         Date nowDate = new Date();
@@ -348,7 +366,7 @@ public class InternationalPatientSummaryService {
                 new Coding("http://loinc.org", "48765-2", "Allergies and adverse reactions Document")));
         List<String> allergyNames = (seeded != null && seeded.allergies() != null && !seeded.allergies().isEmpty())
                 ? seeded.allergies()
-                : List.of("No known drug allergies (NKDA)");
+                : List.of();
         for (String allergyText : allergyNames) {
             AllergyIntolerance ai = new AllergyIntolerance();
             String aiId = UUID.randomUUID().toString();
@@ -366,7 +384,7 @@ public class InternationalPatientSummaryService {
                 new Coding("http://loinc.org", "10160-0", "History of Medication use Narrative")));
         List<String> medNames = (seeded != null && seeded.activeMedications() != null && !seeded.activeMedications().isEmpty())
                 ? seeded.activeMedications()
-                : List.of("Amlodipine 5 mg oral tablet once daily");
+                : List.of();
         for (String medText : medNames) {
             MedicationStatement ms = new MedicationStatement();
             String msId = UUID.randomUUID().toString();
@@ -385,7 +403,7 @@ public class InternationalPatientSummaryService {
                 new Coding("http://loinc.org", "11369-6", "History of Immunization Narrative")));
         List<String> immNames = (seeded != null && seeded.immunizations() != null && !seeded.immunizations().isEmpty())
                 ? seeded.immunizations()
-                : List.of("Yellow Fever Vaccine (Stamaril) — WHO ICVP Verified");
+                : List.of();
         for (String immText : immNames) {
             Immunization imm = new Immunization();
             String immId = UUID.randomUUID().toString();
@@ -395,6 +413,13 @@ public class InternationalPatientSummaryService {
             imm.setVaccineCode(new CodeableConcept().setText(immText));
             ipsBundle.addEntry().setFullUrl("Immunization/" + immId).setResource(imm);
             immSection.addEntry(new Reference("Immunization/" + immId));
+        }
+
+        // Empty sections represent unavailable evidence, not verified negative findings.
+        for (Composition.SectionComponent section : List.of(problemSection, allergySection, medSection, immSection)) {
+            if (!section.hasEntry()) {
+                section.setEmptyReason(new CodeableConcept().setText("No reportable evidence available"));
+            }
         }
 
         // Section 5: History of Procedures (LOINC 47519-4)
@@ -421,7 +446,7 @@ public class InternationalPatientSummaryService {
         // Section 6: Vital Signs & Observations (LOINC 8716-3)
         if (observationService != null) {
             ObservationSearchResult obsResult = observationService.searchObservations(new ObservationSearchCriteria(
-                    null, null, null, patientId, null, null, null, null, null, null, List.of(), null, null, 0, 10
+                    null, facilityId, null, patientId.toString(), null, null, null, null, null, null, List.of(), null, null, 0, 10
             ));
             if (!obsResult.observations().isEmpty()) {
                 Composition.SectionComponent vitalSection = comp.addSection();
@@ -465,22 +490,9 @@ public class InternationalPatientSummaryService {
         );
 
         if (fhirAuditLoggingService != null) {
-            fhirAuditLoggingService.recordFhirAccess(new FhirAuditLoggingService.FhirAccessAuditCommand(
-                    PatientService.DEFAULT_FACILITY_ID.toString(),
-                    options.requestingActorId() != null ? options.requestingActorId() : "IPS_EXPORTER",
-                    "CLINICIAN",
-                    "FHIR_IPS_SUMMARY_GENERATED",
-                    "Bundle",
-                    bundleId.toString(),
-                    patientId,
-                    "GET",
-                    "/api/v1/fhir/Patient/" + patientId + "/$summary",
-                    "127.0.0.1",
-                    null,
-                    "SUCCESS",
-                    0L,
-                    "Generated JWS (" + alg + ") signed IPS Bundle with " + ds4pResult.redactedItemsCount() + " DS4P redactions"
-            ));
+            fhirAuditLoggingService.recordFhirResourceAccess(
+                    "FHIR_IPS_SUMMARY_GENERATED", "Bundle", bundleId.toString(), patientId,
+                    "SUCCESS", "Locally generated signed IPS preview");
         }
 
         SignedIpsBundleResponse response = new SignedIpsBundleResponse(
@@ -499,7 +511,7 @@ public class InternationalPatientSummaryService {
                 qrCodeBundle,
                 bundleJson
         );
-        generatedBundlesById.put(bundleId, response);
+        generatedBundlesById.put(new ScopedId(facilityId, bundleId), response);
         return response;
     }
 
@@ -508,7 +520,7 @@ public class InternationalPatientSummaryService {
      */
     public SignedIpsBundleResponse getSignedIpsBundle(UUID bundleId) {
         Objects.requireNonNull(bundleId, "bundleId is required");
-        SignedIpsBundleResponse found = generatedBundlesById.get(bundleId);
+        SignedIpsBundleResponse found = generatedBundlesById.get(new ScopedId(requireFacility(), bundleId));
         if (found == null) {
             throw new NoSuchElementException("Signed IPS Document Bundle not found: " + bundleId);
         }
@@ -519,8 +531,13 @@ public class InternationalPatientSummaryService {
      * Lists all generated JWS-signed IPS Document Bundles for a patient in reverse chronological order.
      */
     public List<SignedIpsBundleResponse> listPatientIpsBundles(UUID patientId) {
-        return generatedBundlesById.values().stream()
-                .filter(b -> patientId == null || Objects.equals(patientId, b.patientId()))
+        UUID facilityId = requireFacility();
+        Objects.requireNonNull(patientId, "patientId is required");
+        requirePatient(facilityId, patientId);
+        return generatedBundlesById.entrySet().stream()
+                .filter(e -> facilityId.equals(e.getKey().facilityId()))
+                .map(Map.Entry::getValue)
+                .filter(b -> patientId.equals(b.patientId()))
                 .sorted(Comparator.comparing(SignedIpsBundleResponse::generatedAt).reversed())
                 .toList();
     }
@@ -530,6 +547,7 @@ public class InternationalPatientSummaryService {
      * scanned QR payload (`shc:/...` or `hcert:/ips/v1/...`) of an IPS Document Bundle.
      */
     public IpsSignatureVerificationResult verifySignedIpsBundle(String jwsOrQrToken) {
+        UUID facilityId = requireFacility();
         if (jwsOrQrToken == null || jwsOrQrToken.isBlank()) {
             throw new IllegalArgumentException("jwsOrQrToken is required for IPS verification");
         }
@@ -549,6 +567,13 @@ public class InternationalPatientSummaryService {
                     null, null, null, Instant.now(), "Malformed IPS QR payload: " + ex.getMessage());
         }
 
+        // Only locally issued, institution-scoped tokens are supported by this reference host.
+        boolean knownToken = generatedBundlesById.entrySet().stream()
+                .anyMatch(e -> facilityId.equals(e.getKey().facilityId()) && jwsCompact.equals(e.getValue().jwsCompactSignature()));
+        if (!knownToken) {
+            return new IpsSignatureVerificationResult(false, "UNKNOWN", null, null, "",
+                    null, null, null, Instant.now(), "IPS token not available in active facility");
+        }
         String[] parts = jwsCompact.split("\\.");
         if (parts.length != 3) {
             return new IpsSignatureVerificationResult(
@@ -561,9 +586,6 @@ public class InternationalPatientSummaryService {
             String headerJson = new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8);
             byte[] payloadBytes = Base64.getUrlDecoder().decode(parts[1]);
             boolean deflated = headerJson.contains("\"zip\":\"DEF\"");
-            String payloadText = deflated
-                    ? inflateRawBytes(payloadBytes)
-                    : new String(payloadBytes, StandardCharsets.UTF_8);
 
             byte[] signatureBytes = Base64.getUrlDecoder().decode(parts[2]);
             byte[] signingInput = (parts[0] + "." + parts[1]).getBytes(StandardCharsets.UTF_8);
@@ -578,6 +600,12 @@ public class InternationalPatientSummaryService {
             verifier.initVerify(edDsa ? ed25519KeyPair.getPublic() : rsaKeyPair.getPublic());
             verifier.update(signingInput);
             boolean valid = verifier.verify(signatureBytes);
+            if (!valid) {
+                return new IpsSignatureVerificationResult(false, "UNKNOWN", null, null, "",
+                        null, null, null, Instant.now(), "Cryptographic signature verification failed");
+            }
+            String payloadText = deflated ? inflateRawBytes(payloadBytes)
+                    : new String(payloadBytes, StandardCharsets.UTF_8);
 
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             String payloadHash = HexFormat.of().formatHex(md.digest(payloadText.getBytes(StandardCharsets.UTF_8)));

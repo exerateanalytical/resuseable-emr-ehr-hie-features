@@ -14,7 +14,7 @@ import com.opeshealth.healthcore.quickstart.service.FhirBulkDataExportService.Bu
 import com.opeshealth.healthcore.quickstart.service.FhirBulkDataExportService.BulkExportManifest;
 import com.opeshealth.healthcore.quickstart.service.FhirBulkDataExportService.BulkExportRequest;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.headers.Header;
@@ -30,6 +30,7 @@ import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Instant;
 import java.util.*;
@@ -355,11 +356,15 @@ public class FhirBulkDataExportController {
         return map;
     }
 
-    private static UUID resolveFacilityId(UUID facilityParam, UUID headerFacilityId) {
-        if (facilityParam != null) return facilityParam;
-        if (headerFacilityId != null) return headerFacilityId;
-        UUID ctxFacility = FacilityTenantInterceptor.currentFacility();
-        return ctxFacility != null ? ctxFacility : new UUID(0L, 1L);
+    // Request parameters and headers are assertions only, never facility grants.
+    static UUID resolveFacilityId(UUID facilityParam, UUID headerFacilityId) {
+        UUID scoped = FacilityContext.getFacilityId().orElseThrow(() ->
+                new ResponseStatusException(HttpStatus.FORBIDDEN, "Active facility scope required"));
+        if ((facilityParam != null && !scoped.equals(facilityParam))
+                || (headerFacilityId != null && !scoped.equals(headerFacilityId))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Facility scope mismatch");
+        }
+        return scoped;
     }
 
     private static List<UUID> parseUuidList(String csv) {

@@ -25,16 +25,16 @@ class PharmacyInventoryStarterTest {
         MedicationBatchEntity soon = new MedicationBatchEntity();
         soon.setFacilityId(facId);
         soon.setDrugCode("AMOX500");
-        soon.setBatchNumber("B-SOON");
+        soon.setLotNumber("B-SOON");
         soon.setExpiryDate(LocalDate.now().plusDays(15));
-        soon.setQuantityRemaining(40);
+        soon.setQuantityOnHand(40);
 
         MedicationBatchEntity expired = new MedicationBatchEntity();
         expired.setFacilityId(facId);
         expired.setDrugCode("INSULIN");
-        expired.setBatchNumber("B-EXP");
+        expired.setLotNumber("B-EXP");
         expired.setExpiryDate(LocalDate.now().minusDays(2));
-        expired.setQuantityRemaining(10);
+        expired.setQuantityOnHand(10);
 
         when(batchRepo.findAll()).thenReturn(List.of(soon, expired));
         PharmacyFefoAndColdStockGovernanceService service = new PharmacyFefoAndColdStockGovernanceService(
@@ -42,6 +42,13 @@ class PharmacyInventoryStarterTest {
 
         FacilityPharmacyStockHealth health = service.evaluateFacilityStockHealth(facId, 60);
         assertEquals(facId, health.facilityId());
-        assertFalse(health.nearExpiryAlerts().isEmpty());
+        assertEquals(1, health.totalActiveBatches());
+        assertEquals(1, health.totalQuarantinedBatches());
+        assertEquals(1, health.zeroStockOutDrugCount());
+        assertEquals(40, health.availableUnitsByDrugCode().get("AMOX500"));
+        assertEquals(0, health.availableUnitsByDrugCode().get("INSULIN"));
+        assertEquals(1, health.nearExpiryAlerts().size());
+        assertEquals("B-SOON", health.nearExpiryAlerts().getFirst().batchNumber());
+        assertEquals(40, health.nearExpiryAlerts().getFirst().quantityRemaining());
     }
 }

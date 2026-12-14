@@ -21,6 +21,10 @@ import com.opeshealth.healthcore.ops.service.HospitalOpsService.SurgicalSchedule
 import com.opeshealth.healthcore.orders.domain.OrdersResultsEntities.ClinicalResultEntity;
 import com.opeshealth.healthcore.orders.domain.OrdersResultsEntities.UnifiedClinicalOrderEntity;
 import com.opeshealth.healthcore.orders.service.UnifiedOrdersResultsService;
+import com.opeshealth.healthcore.orders.domain.OrdersResultsEntities.OrderDomain;
+import com.opeshealth.healthcore.orders.domain.OrdersResultsEntities.OrderPriority;
+import com.opeshealth.healthcore.orders.service.UnifiedOrdersResultsService.PlaceOrderRequest;
+import com.opeshealth.healthcore.pharmacylis.domain.PharmacyLisEntities.LabSpecimenEntity;
 import com.opeshealth.healthcore.persistence.fixture.DataDrivenWorkflowFixtureLoader;
 import com.opeshealth.healthcore.persistence.fixture.StandardWorkflowFixtureDataset;
 import com.opeshealth.healthcore.pharmacylis.service.PharmacyLisService;
@@ -36,6 +40,7 @@ import com.opeshealth.healthcore.scheduling.service.SchedulingService;
 import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import com.opeshealth.healthcore.uhc.service.UhcBillingService;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 import java.util.Optional;
 import java.util.UUID;
@@ -96,9 +101,17 @@ class CoreModulesDataDrivenTestFixtureTest {
 
         when(encounterRepo.save(any(EncounterEntity.class))).thenAnswer(inv -> inv.getArgument(0));
 
+        UUID panelOrderId = UUID.randomUUID();
         when(ordersResultsService.placeOrder(eq(facId), any(), anyString())).thenAnswer(inv -> {
-            UnifiedClinicalOrderEntity o = mock(UnifiedClinicalOrderEntity.class);
-            when(o.getId()).thenReturn(UUID.randomUUID());
+            PlaceOrderRequest request = inv.getArgument(1);
+            UnifiedClinicalOrderEntity o = new UnifiedClinicalOrderEntity();
+            o.setId("24323-8".equals(request.orderCode()) ? panelOrderId : UUID.randomUUID());
+            o.setFacilityId(inv.getArgument(0));
+            o.setPatientId(request.patientId());
+            o.setEncounterId(request.encounterId());
+            o.setOrderDomain(request.orderDomain());
+            o.setCodeSystem(request.codeSystem());
+            o.setOrderCode(request.orderCode());
             return o;
         });
         when(ordersResultsService.enterResult(eq(facId), any(), anyString())).thenAnswer(inv -> {
@@ -155,6 +168,41 @@ class CoreModulesDataDrivenTestFixtureTest {
         // Verify every order went through collectSpecimen -> enterResult -> verifyResult
         verify(ordersResultsService, times(2)).collectSpecimen(eq(facId), any(), any(), anyString());
         verify(ordersResultsService, times(2)).verifyResult(eq(facId), any(), anyString());
+        // The separate accession fixture must retain its panel code via a real order reference,
+        // not claim that the previously verified potassium analyte is the whole panel.
+        assertEquals(1, ctx.populatedCounts().get("labSpecimens"));
+        verify(ordersResultsService, times(3)).placeOrder(eq(facId), any(), anyString());
+        ArgumentCaptor<PlaceOrderRequest> panel = ArgumentCaptor.forClass(PlaceOrderRequest.class);
+        verify(ordersResultsService).placeOrder(eq(facId), panel.capture(), eq("workflow-test-fixture"));
+        assertEquals(ctx.patientIdsByMrn().get("SYN-MRN-1003"), panel.getValue().patientId());
+        assertEquals(OrderDomain.LABORATORY, panel.getValue().orderDomain());
+        assertEquals("http://loinc.org", panel.getValue().codeSystem());
+        assertEquals("24323-8", panel.getValue().orderCode());
+        assertEquals(OrderPriority.ROUTINE, panel.getValue().priority());
+        ArgumentCaptor<LabSpecimenEntity> specimen = ArgumentCaptor.forClass(LabSpecimenEntity.class);
+        verify(pharmacyLisService).accessionSpecimen(specimen.capture());
+        assertEquals(facId, specimen.getValue().getFacilityId());
+        assertEquals(panel.getValue().patientId(), specimen.getValue().getPatientId());
+        assertEquals(panelOrderId, specimen.getValue().getLabOrderId());
+        assertEquals("SERUM_CHEMISTRY", specimen.getValue().getSpecimenType());
+        assertEquals("SYN-SPEC-2026-01", specimen.getValue().getAccessionBarcode());
+        verify(ordersResultsService, never()).collectSpecimen(eq(facId), eq(panelOrderId), any(), anyString());
+
+        // Contrast is neither urgency nor a study UID. Preserve the original indication
+        // and let the RIS generate the UID and schedule timestamp.
+        ArgumentCaptor<RadiologyRisService.ScheduleExamRequest> imaging =
+                ArgumentCaptor.forClass(RadiologyRisService.ScheduleExamRequest.class);
+        verify(radiologyService).scheduleImagingExam(imaging.capture());
+        assertEquals(ctx.patientIdsByMrn().get("SYN-MRN-1003"), imaging.getValue().patientId());
+        assertEquals(ctx.encounterIdsByKey().get("ENC-IMP-002"), imaging.getValue().encounterId());
+        assertEquals("CT", imaging.getValue().modality());
+        assertEquals("71260", imaging.getValue().procedureCode());
+        assertEquals("CT Chest with Contrast", imaging.getValue().procedureDescription());
+        assertEquals("Rule out pulmonary embolism; Fixture contrast requirement: required",
+                imaging.getValue().clinicalIndication());
+        assertFalse(imaging.getValue().statUrgent());
+        assertNull(imaging.getValue().customStudyInstanceUid());
+
         // Verify coding -> physician approval -> eligibility auth -> claim submission pipeline
         verify(revenueClaimsService, times(1)).approveClinicalCoding(any(), eq("dr.syn.ngono"));
         verify(revenueClaimsService, times(1)).submitPayerClaim(any(), anyString());

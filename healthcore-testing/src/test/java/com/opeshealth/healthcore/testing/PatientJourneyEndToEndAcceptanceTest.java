@@ -21,7 +21,10 @@ import com.opeshealth.healthcore.workflow.journey.PatientJourneyOrchestratorServ
 import com.opeshealth.healthcore.workflow.journey.PatientJourneyOrchestratorService.*;
 import com.opeshealth.healthcore.workflow.service.WorkflowOrchestrationService;
 import com.opeshealth.healthcore.workflow.service.WorkflowOrchestrationService.*;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.springframework.security.access.AccessDeniedException;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -59,9 +62,12 @@ class PatientJourneyEndToEndAcceptanceTest {
     private PatientJourneyOrchestratorService journeyService;
     private QueueManagementService queueService;
     private AtomicInteger providerSubmissions;
+    private Optional<UUID> previousFacility;
 
     @BeforeEach
     void setUp() {
+        previousFacility = FacilityContext.getFacilityId();
+        FacilityContext.clear();
         definitionStore = new ConcurrentHashMap<>();
         instanceStore = new ConcurrentHashMap<>();
         stepLogStore = Collections.synchronizedList(new ArrayList<>());
@@ -77,6 +83,12 @@ class PatientJourneyEndToEndAcceptanceTest {
         providerSubmissions = new AtomicInteger(0);
 
         rebuildServicesOverBackingStores();
+    }
+
+    @AfterEach
+    void restoreFacilityContext() {
+        FacilityContext.clear();
+        previousFacility.ifPresent(FacilityContext::setFacilityId);
     }
 
     private void rebuildServicesOverBackingStores() {
@@ -289,9 +301,35 @@ class PatientJourneyEndToEndAcceptanceTest {
     }
 
     @Test
+    void parentJourneyRequiresTrustedFacilityBeforeWorkflowOrEventWrites() {
+        UUID facility = UUID.randomUUID();
+        UUID patient = UUID.randomUUID();
+        UUID encounter = UUID.randomUUID();
+
+        assertThrows(AccessDeniedException.class, () -> journeyService.startParentOutpatientJourney(
+                facility, patient, encounter, false, false, "synthetic.actor"));
+        FacilityContext.setFacilityId(UUID.randomUUID());
+        assertThrows(AccessDeniedException.class, () -> journeyService.startParentOutpatientJourney(
+                facility, patient, encounter, false, false, "synthetic.actor"));
+        assertTrue(instanceStore.isEmpty());
+        assertTrue(stepLogStore.isEmpty());
+        assertTrue(outboxStore.isEmpty());
+
+        FacilityContext.setFacilityId(facility);
+        var started = journeyService.startParentOutpatientJourney(
+                facility, patient, encounter, false, false, "synthetic.actor");
+        assertEquals(facility, started.getFacilityId());
+        assertEquals(patient, started.getSubjectPatientId());
+        assertEquals(1, instanceStore.size());
+        assertFalse(stepLogStore.isEmpty());
+        assertFalse(outboxStore.isEmpty());
+    }
+
+    @Test
     @DisplayName("Test A — Returning outpatient reuses authoritative MPI patientId and opens distinct encounters")
-    void testA_returningOutpatientPreservesSingleIdentityAcrossVisits() {
+    void testA_returningOutpatientPreservesSingleIdentityAcrossVisits() throws Exception {
         UUID facId = UUID.randomUUID();
+        FacilityContext.setFacilityId(facId);
         UUID authoritativePatientId = UUID.randomUUID();
         UUID visit1EncounterId = UUID.randomUUID();
         UUID visit2EncounterId = UUID.randomUUID();
@@ -307,12 +345,28 @@ class PatientJourneyEndToEndAcceptanceTest {
         assertNotEquals(visit1EncounterId, visit2EncounterId, "Each visit creates a distinct encounterId");
         assertTrue(outboxStore.stream().anyMatch(e -> e.getEventType().equals(CanonicalWorkflowEventType.PatientRegistered.name())));
         assertTrue(outboxStore.stream().anyMatch(e -> e.getEventType().equals(CanonicalWorkflowEventType.PatientMatched.name())));
+
+        // Inspect the actual persisted canonical envelope, not just its event-type column.
+        TransactionalOutboxEntity registration = outboxStore.stream()
+                .filter(e -> e.getEventType().equals(CanonicalWorkflowEventType.PatientRegistered.name()))
+                .findFirst().orElseThrow();
+        var envelope = new ObjectMapper().readTree(registration.getPayloadJson());
+        assertTrue(envelope.path("occurredAt").isTextual(), "Canonical timestamp must be an ISO-8601 string");
+        Instant occurredAt = Instant.parse(envelope.path("occurredAt").asText());
+        assertEquals(occurredAt.toString(), envelope.path("occurredAt").asText());
+        assertEquals(facId.toString(), envelope.path("facilityId").asText());
+        assertEquals(authoritativePatientId.toString(), envelope.path("patientId").asText());
+        assertEquals(visit1EncounterId.toString(), envelope.path("encounterId").asText());
+        assertEquals("PatientRegistered", envelope.path("eventType").asText());
+        assertTrue(envelope.path("payload").path("returningPatient").isBoolean());
+        assertFalse(envelope.path("payload").path("returningPatient").asBoolean());
     }
 
     @Test
     @DisplayName("Test B — Full outpatient journey: 1 encounter -> lab + imaging + pharmacy -> results -> ack -> re-entry -> finalization")
     void testB_fullOutpatientJourneyEndToEnd() {
         UUID facId = UUID.randomUUID();
+        FacilityContext.setFacilityId(facId);
         UUID patientId = UUID.randomUUID();
         UUID encounterId = UUID.randomUUID();
         FacilityBillingPolicyConfig policy = FacilityBillingPolicyConfig.defaultFacilityPolicy();
@@ -406,6 +460,7 @@ class PatientJourneyEndToEndAcceptanceTest {
     @DisplayName("Test C — Emergency unstable patient receives EMERGENCY_OVERRIDE bypassing prepayment")
     void testC_emergencyBypassesPrepaymentAndActivatesImmediately() {
         UUID facId = UUID.randomUUID();
+        FacilityContext.setFacilityId(facId);
         UUID patientId = UUID.randomUUID();
         UUID encounterId = UUID.randomUUID();
         FacilityBillingPolicyConfig strictPrepay = FacilityBillingPolicyConfig.defaultFacilityPolicy();
@@ -434,6 +489,7 @@ class PatientJourneyEndToEndAcceptanceTest {
     @DisplayName("Test D — Unpaid non-emergency order preserved on financial hold; payment confirmation releases cleanly")
     void testD_unpaidNonEmergencyOrderHeldIntactThenReleasedOnPayment() {
         UUID facId = UUID.randomUUID();
+        FacilityContext.setFacilityId(facId);
         UUID patientId = UUID.randomUUID();
         UUID encounterId = UUID.randomUUID();
         UUID orderId = UUID.randomUUID();
@@ -504,6 +560,7 @@ class PatientJourneyEndToEndAcceptanceTest {
     @DisplayName("Test F — Multiple concurrent orders prevent premature finalization; amended result reopens clinician action")
     void testF_concurrentOrdersAndAmendedResultGuardEncounterFinalization() {
         UUID facId = UUID.randomUUID();
+        FacilityContext.setFacilityId(facId);
         UUID patientId = UUID.randomUUID();
         UUID encounterId = UUID.randomUUID();
         FacilityBillingPolicyConfig freePolicy = new FacilityBillingPolicyConfig(false, false, false, false, true, false);
@@ -545,6 +602,7 @@ class PatientJourneyEndToEndAcceptanceTest {
     @DisplayName("Test G — Duplicate event replays create zero duplicate orders, queue tasks, or payment releases")
     void testG_duplicateEventReplaysAreStrictlyIdempotent() {
         UUID facId = UUID.randomUUID();
+        FacilityContext.setFacilityId(facId);
         UUID patientId = UUID.randomUUID();
         UUID encounterId = UUID.randomUUID();
         UUID orderId = UUID.randomUUID();
@@ -678,6 +736,7 @@ class PatientJourneyEndToEndAcceptanceTest {
     @DisplayName("Test J — Restart and recovery preserves queue counters, held orders, inbox items, and notifications")
     void testJ_restartAndRecoveryOverDurableState() {
         UUID facId = UUID.randomUUID();
+        FacilityContext.setFacilityId(facId);
         UUID patientId = UUID.randomUUID();
         UUID encounterId = UUID.randomUUID();
         UUID orderId = UUID.randomUUID();

@@ -20,6 +20,9 @@ import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
@@ -96,6 +99,17 @@ public class HospitalAnalyticsService {
                 .orElseThrow(() -> new AccessDeniedException("Missing authenticated facility context for Analytics."));
     }
 
+    private String requireActor(String assertedActor) {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken
+                || auth.getName() == null || auth.getName().isBlank() || auth.getName().length() > 120
+                || !auth.getName().equals(auth.getName().trim())
+                || !auth.getName().equals(assertedActor)) {
+            throw new AccessDeniedException("Authenticated analytics actor must match the asserted identity.");
+        }
+        return auth.getName();
+    }
+
     /**
      * Computes live, strictly facility-scoped operational KPIs (bed occupancy, orders/results turnaround backlog,
      * and revenue cycle claim status) directly from relational tables.
@@ -139,11 +153,15 @@ public class HospitalAnalyticsService {
                 || req.calculatedBy() == null || req.calculatedBy().isBlank()) {
             throw new IllegalArgumentException("measureCode, measureTitle, reportingPeriod, dataLineageSource, and calculatedBy are required.");
         }
+        String actor = requireActor(req.calculatedBy());
         if (req.numeratorCount() < 0 || req.denominatorCount() < 0 || req.exclusionCount() < 0) {
             throw new IllegalArgumentException("Measure counts must be non-negative.");
         }
-        long effectiveDenominator = Math.max(0L, req.denominatorCount() - req.exclusionCount());
-        if (req.numeratorCount() > effectiveDenominator && effectiveDenominator > 0) {
+        if (req.exclusionCount() > req.denominatorCount()) {
+            throw new IllegalArgumentException("exclusionCount cannot exceed denominatorCount.");
+        }
+        long effectiveDenominator = req.denominatorCount() - req.exclusionCount();
+        if (req.numeratorCount() > effectiveDenominator) {
             throw new IllegalArgumentException("numeratorCount cannot exceed (denominatorCount - exclusionCount).");
         }
         double ratePct = effectiveDenominator > 0
@@ -160,10 +178,10 @@ public class HospitalAnalyticsService {
         entity.setExclusionCount(req.exclusionCount());
         entity.setComplianceRatePct(ratePct);
         entity.setDataLineageSource(req.dataLineageSource().trim());
-        entity.setCalculatedBy(req.calculatedBy().trim());
+        entity.setCalculatedBy(actor);
 
         ClinicalQualityMeasureEntity saved = qualityMeasureRepo.save(entity);
-        audit(facilityId, req.calculatedBy(), "ANALYTICS_CQM_RECORDED", saved.getMeasureCode(),
+        audit(facilityId, actor, "ANALYTICS_CQM_RECORDED", saved.getMeasureCode(),
                 "period=" + saved.getReportingPeriod() + " ratePct=" + ratePct);
         return saved;
     }
@@ -181,6 +199,10 @@ public class HospitalAnalyticsService {
                 || cmd.requestedBy() == null || cmd.requestedBy().isBlank()) {
             throw new IllegalArgumentException("cohortName, filterCriteriaJson, exportPurpose, and requestedBy are required.");
         }
+        String actor = requireActor(cmd.requestedBy());
+        if (cmd.matchedPatientCount() < 0) {
+            throw new IllegalArgumentException("matchedPatientCount must be non-negative.");
+        }
         int minCell = Math.max(5, cmd.minimumCellSuppression());
         if (cmd.deidentifiedFlag() && cmd.matchedPatientCount() > 0 && cmd.matchedPatientCount() < minCell) {
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
@@ -195,33 +217,42 @@ public class HospitalAnalyticsService {
         entity.setExportPurpose(cmd.exportPurpose().trim());
         entity.setDeidentifiedFlag(cmd.deidentifiedFlag());
         entity.setMinimumCellSuppression(minCell);
-        entity.setMatchedPatientCount(Math.max(0L, cmd.matchedPatientCount()));
+        entity.setMatchedPatientCount(cmd.matchedPatientCount());
         entity.setApprovalStatus("PENDING_APPROVAL");
-        entity.setRequestedBy(cmd.requestedBy().trim());
+        entity.setRequestedBy(actor);
         entity.setLineageSha256(sha256(facilityId + "|" + cmd.cohortName() + "|" + cmd.filterCriteriaJson()));
 
         CohortExportRequestEntity saved = cohortExportRepo.save(entity);
-        audit(facilityId, cmd.requestedBy(), "COHORT_EXPORT_REQUESTED", saved.getId().toString(),
-                "cohort=" + saved.getCohortName() + " deidentified=" + saved.isDeidentifiedFlag());
+        audit(facilityId, actor, "COHORT_EXPORT_REQUESTED", saved.getId().toString(),
+                "deidentified=" + saved.isDeidentifiedFlag());
         return saved;
     }
 
     @Transactional
     public CohortExportRequestEntity approveCohortExport(UUID exportId, String approverId) {
         UUID facilityId = requireFacilityId();
-        if (approverId == null || approverId.isBlank()) {
-            throw new IllegalArgumentException("approverId is required.");
+        String actor = requireActor(approverId);
+        if (exportId == null) {
+            throw new IllegalArgumentException("exportId is required.");
         }
         CohortExportRequestEntity entity = cohortExportRepo.findByIdAndFacilityId(exportId, facilityId)
                 .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Cohort export request not found"));
-        if (entity.getRequestedBy().equalsIgnoreCase(approverId.trim())) {
+        if (!exportId.equals(entity.getId()) || !facilityId.equals(entity.getFacilityId())
+                || entity.getRequestedBy() == null || entity.getRequestedBy().isBlank()) {
+            throw new AccessDeniedException("Unexpected cohort request identity or ownership.");
+        }
+        if (entity.getRequestedBy().equalsIgnoreCase(actor)) {
             throw new AccessDeniedException("Four-eyes governance policy: requester cannot self-approve cohort export.");
         }
+        if (!"PENDING_APPROVAL".equals(entity.getApprovalStatus())
+                || entity.getApprovedBy() != null || entity.getApprovedAt() != null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Cohort request is not awaiting approval.");
+        }
         entity.setApprovalStatus("APPROVED");
-        entity.setApprovedBy(approverId.trim());
+        entity.setApprovedBy(actor);
         entity.setApprovedAt(Instant.now());
         CohortExportRequestEntity saved = cohortExportRepo.save(entity);
-        audit(facilityId, approverId, "COHORT_EXPORT_APPROVED", saved.getId().toString(),
+        audit(facilityId, actor, "COHORT_EXPORT_APPROVED", saved.getId().toString(),
                 "lineageSha256=" + saved.getLineageSha256());
         return saved;
     }
@@ -264,8 +295,9 @@ public class HospitalAnalyticsService {
 
     private void audit(UUID facilityId, String actor, String action, String resourceId, String detail) {
         if (auditService != null) {
-            auditService.record(facilityId, null, actor != null ? actor : "ANALYTICS_SYSTEM",
-                    action, "HospitalAnalytics", resourceId, "SUCCESS", detail);
+            // The audit event uses an independent transaction; business persistence is not yet confirmed.
+            auditService.recordEvent(facilityId.toString(), actor, null, action,
+                    "HospitalAnalytics", resourceId, null, "PENDING_COMMIT", detail, "internal");
         }
     }
 

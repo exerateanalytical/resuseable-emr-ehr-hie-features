@@ -11,7 +11,8 @@ package com.opeshealth.healthcore.quickstart.service;
 
 import com.opeshealth.healthcore.quickstart.service.FhirAuditLoggingService.FhirAccessAuditCommand;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -210,7 +211,7 @@ public class SmartHealthLinkService {
         }
 
         UUID shlId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         String label = (request.label() != null && !request.label().isBlank())
                 ? request.label().trim()
                 : "Opes HealthCore Patient Health Summary";
@@ -299,61 +300,60 @@ public class SmartHealthLinkService {
      */
     @ClinicalAudit(action = "SHL_MANIFEST_ACCESS", resourceType = "DocumentReference")
     public ShlManifestResponse resolveManifest(UUID shlId, ShlManifestRequest request, String baseUrl) {
-        ShlRecordState state = linksById.get(shlId);
-        if (state == null) {
-            throw new NoSuchElementException("SMART Health Link not found: " + shlId);
-        }
-        String recipient = (request != null && request.recipient() != null && !request.recipient().isBlank())
-                ? request.recipient().trim()
-                : "UNKNOWN_RECIPIENT";
+        ShlRecordState state = requireScopedLink(shlId);
+        synchronized (state) {
+            String recipient = (request != null && request.recipient() != null && !request.recipient().isBlank())
+                    ? request.recipient().trim()
+                    : "UNKNOWN_RECIPIENT";
 
-        if (state.revoked) {
-            recordManifestAudit(state, recipient, "FAILURE", "Rejected access to revoked SMART Health Link");
-            throw new IllegalStateException("SMART Health Link has been revoked");
-        }
-        if (Instant.now().isAfter(state.expiresAt)) {
-            recordManifestAudit(state, recipient, "FAILURE", "Rejected access to expired SMART Health Link");
-            throw new IllegalStateException("SMART Health Link has expired");
-        }
-        if (state.maxAccessCount != null && state.accessCount.get() >= state.maxAccessCount) {
-            recordManifestAudit(state, recipient, "FAILURE", "Rejected SMART Health Link: maximum access count reached");
-            throw new IllegalStateException("SMART Health Link maximum access limit reached");
-        }
-        if (state.passcodeHash != null) {
-            String supplied = request != null ? request.passcode() : null;
-            if (supplied == null || !state.passcodeHash.equals(sha256Hex(state.passcodeSalt + ":" + supplied.trim()))) {
-                recordManifestAudit(state, recipient, "FAILURE", "Invalid SMART Health Link passcode");
-                throw new SecurityException("Invalid SMART Health Link passcode");
+            if (state.revoked) {
+                recordManifestAudit(state, recipient, "FAILURE", "Rejected access to revoked SMART Health Link");
+                throw new IllegalStateException("SMART Health Link has been revoked");
             }
+            if (Instant.now().isAfter(state.expiresAt)) {
+                recordManifestAudit(state, recipient, "FAILURE", "Rejected access to expired SMART Health Link");
+                throw new IllegalStateException("SMART Health Link has expired");
+            }
+            if (state.maxAccessCount != null && state.accessCount.get() >= state.maxAccessCount) {
+                recordManifestAudit(state, recipient, "FAILURE", "Rejected SMART Health Link: maximum access count reached");
+                throw new IllegalStateException("SMART Health Link maximum access limit reached");
+            }
+            if (state.passcodeHash != null) {
+                String supplied = request != null ? request.passcode() : null;
+                if (supplied == null || !state.passcodeHash.equals(sha256Hex(state.passcodeSalt + ":" + supplied.trim()))) {
+                    recordManifestAudit(state, recipient, "FAILURE", "Invalid SMART Health Link passcode");
+                    throw new SecurityException("Invalid SMART Health Link passcode");
+                }
+            }
+
+            int currentAccess = state.accessCount.incrementAndGet();
+            String resolvedBase = normalizeBaseUrl(baseUrl);
+            int maxEmbed = (request != null && request.embeddedLengthMax() != null && request.embeddedLengthMax() > 0)
+                    ? request.embeddedLengthMax()
+                    : 0;
+
+            List<ShlManifestFileEntry> entries = new ArrayList<>();
+            for (EncryptedShlFile file : state.files) {
+                String location = resolvedBase + "/api/v1/shl/" + shlId + "/files/" + file.fileId();
+                String embedded = (maxEmbed > 0 && file.jweCompactCiphertext().length() <= maxEmbed)
+                        ? file.jweCompactCiphertext()
+                        : null;
+                entries.add(new ShlManifestFileEntry(file.fileId(), file.contentType(), location, embedded));
+            }
+
+            recordManifestAudit(state, recipient, "SUCCESS",
+                    "Resolved SMART Health Link manifest (access #" + currentAccess + ", files=" + entries.size() + ")");
+
+            return new ShlManifestResponse(
+                    shlId,
+                    state.longTerm ? "can-change" : "finalized",
+                    state.label,
+                    recipient,
+                    currentAccess,
+                    state.expiresAt,
+                    List.copyOf(entries)
+            );
         }
-
-        int currentAccess = state.accessCount.incrementAndGet();
-        String resolvedBase = normalizeBaseUrl(baseUrl);
-        int maxEmbed = (request != null && request.embeddedLengthMax() != null && request.embeddedLengthMax() > 0)
-                ? request.embeddedLengthMax()
-                : 0;
-
-        List<ShlManifestFileEntry> entries = new ArrayList<>();
-        for (EncryptedShlFile file : state.files) {
-            String location = resolvedBase + "/api/v1/shl/" + shlId + "/files/" + file.fileId();
-            String embedded = (maxEmbed > 0 && file.jweCompactCiphertext().length() <= maxEmbed)
-                    ? file.jweCompactCiphertext()
-                    : null;
-            entries.add(new ShlManifestFileEntry(file.fileId(), file.contentType(), location, embedded));
-        }
-
-        recordManifestAudit(state, recipient, "SUCCESS",
-                "Resolved SMART Health Link manifest (access #" + currentAccess + ", files=" + entries.size() + ")");
-
-        return new ShlManifestResponse(
-                shlId,
-                state.longTerm ? "can-change" : "finalized",
-                state.label,
-                recipient,
-                currentAccess,
-                state.expiresAt,
-                List.copyOf(entries)
-        );
     }
 
     /**
@@ -387,29 +387,45 @@ public class SmartHealthLinkService {
      */
     @ClinicalAudit(action = "SHL_REVOKE", resourceType = "DocumentReference")
     public SmartHealthLinkResponse revokeSmartHealthLink(UUID shlId, String reason, String baseUrl) {
-        ShlRecordState state = linksById.get(shlId);
-        if (state == null) {
-            throw new NoSuchElementException("SMART Health Link not found: " + shlId);
+        ShlRecordState state = requireScopedLink(shlId);
+        synchronized (state) {
+            state.revoked = true;
+            state.revocationReason = (reason != null && !reason.isBlank()) ? reason.trim() : "Revoked by patient or clinician";
+            recordManifestAudit(state, "SHL_REVOKER", "SUCCESS", "SMART Health Link revoked: " + state.revocationReason);
+            return toResponse(state, baseUrl);
         }
-        state.revoked = true;
-        state.revocationReason = (reason != null && !reason.isBlank()) ? reason.trim() : "Revoked by patient or clinician";
-        recordManifestAudit(state, "SHL_REVOKER", "SUCCESS", "SMART Health Link revoked: " + state.revocationReason);
-        return toResponse(state, baseUrl);
     }
 
     public List<SmartHealthLinkResponse> listPatientSmartHealthLinks(UUID patientId, String baseUrl) {
+        UUID facility = requireFacility(null);
         return linksById.values().stream()
+                .filter(s -> facility.equals(s.facilityId))
                 .filter(s -> patientId == null || Objects.equals(patientId, s.patientId))
                 .sorted(Comparator.comparing((ShlRecordState s) -> s.createdAt).reversed())
                 .map(s -> toResponse(s, baseUrl))
                 .toList();
     }
 
-    private ShlRecordState requireActiveLink(UUID shlId) {
-        ShlRecordState state = linksById.get(shlId);
-        if (state == null) {
-            throw new NoSuchElementException("SMART Health Link not found: " + shlId);
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Facility does not match active context");
         }
+        return active;
+    }
+
+    private ShlRecordState requireScopedLink(UUID shlId) {
+        UUID facility = requireFacility(null);
+        ShlRecordState state = linksById.get(shlId);
+        if (state == null || !facility.equals(state.facilityId)) {
+            throw new NoSuchElementException("SMART Health Link not found");
+        }
+        return state;
+    }
+
+    private ShlRecordState requireActiveLink(UUID shlId) {
+        ShlRecordState state = requireScopedLink(shlId);
         if (state.revoked) {
             throw new IllegalStateException("SMART Health Link is revoked: " + shlId);
         }
@@ -455,7 +471,7 @@ public class SmartHealthLinkService {
                 .encodeToString(shlPayloadJson.getBytes(StandardCharsets.UTF_8));
         String qrSvg = DigitalHealthCertificateService.QrCodeGeneratorUtility
                 .generateQrCodeAssets(shlinkUri, state.label)
-                .qrCodeSvg();
+                .svgXml();
 
         return new SmartHealthLinkResponse(
                 state.shlId,

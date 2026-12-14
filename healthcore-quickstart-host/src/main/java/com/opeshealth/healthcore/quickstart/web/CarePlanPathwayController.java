@@ -56,7 +56,7 @@ public class CarePlanPathwayController {
     }
 
     @PostMapping(value = "/{carePlanId}/tasks/{taskId}/complete", produces = MediaType.APPLICATION_JSON_VALUE)
-    @Operation(summary = "Mark a CarePlan milestone Task completed and evaluate Goal achievement")
+    @Operation(summary = "Mark a CarePlan milestone Task completed without inferring clinical Goal achievement")
     public ResponseEntity<LongitudinalCarePlan> completeTask(
             @PathVariable("carePlanId") UUID carePlanId,
             @PathVariable("taskId") UUID taskId,

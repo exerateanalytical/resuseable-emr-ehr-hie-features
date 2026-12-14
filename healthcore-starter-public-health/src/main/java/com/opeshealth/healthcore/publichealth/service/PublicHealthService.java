@@ -28,18 +28,27 @@ import java.util.*;
 
 public class PublicHealthService {
 
-    public interface ChwHouseholdRepository extends JpaRepository<ChwHouseholdEntity, UUID> {}
+    public interface ChwHouseholdRepository extends JpaRepository<ChwHouseholdEntity, UUID> {
+        Optional<ChwHouseholdEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+    }
     public interface ChwVisitRepository extends JpaRepository<ChwVisitEntity, UUID> {}
     public interface HomeCarePlanRepository extends JpaRepository<HomeCarePlanEntity, UUID> {}
-    public interface ImmunizationRepository extends JpaRepository<ImmunizationRecordEntity, UUID> {}
+    public interface ImmunizationRepository extends JpaRepository<ImmunizationRecordEntity, UUID> {
+        List<ImmunizationRecordEntity> findByFacilityIdAndPatientId(UUID facilityId, UUID patientId);
+    }
     public interface SurveillanceCaseRepository extends JpaRepository<SurveillanceCaseEntity, UUID> {
         long countByDistrictCodeAndDiseaseIcd10AndReportedAtAfter(String district, String icd10, Instant since);
         List<SurveillanceCaseEntity> findByDistrictCode(String district);
+        List<SurveillanceCaseEntity> findByFacilityIdAndDistrictCode(UUID facilityId, String districtCode);
+        Optional<SurveillanceCaseEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
     }
-    public interface ContactTracingRepository extends JpaRepository<ContactTracingLinkEntity, UUID> {}
+    public interface ContactTracingRepository extends JpaRepository<ContactTracingLinkEntity, UUID> {
+        List<ContactTracingLinkEntity> findByIndexCaseId(UUID indexCaseId);
+    }
     public interface CaseInvestigationRepository extends JpaRepository<CaseInvestigationFormEntity, UUID> {}
     public interface ChronicCascadeRepository extends JpaRepository<ChronicCascadeEntity, UUID> {
         List<ChronicCascadeEntity> findByPatientId(UUID patientId);
+        List<ChronicCascadeEntity> findByFacilityIdAndProgramCode(UUID facilityId, String programCode);
     }
 
     /** Epidemic alert thresholds over a rolling 7-day district window (WHO IDSR). */

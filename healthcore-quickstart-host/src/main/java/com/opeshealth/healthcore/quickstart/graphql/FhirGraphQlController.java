@@ -24,7 +24,8 @@ import com.opeshealth.healthcore.quickstart.service.ObservationService.Observati
 import com.opeshealth.healthcore.quickstart.service.PractitionerService;
 import com.opeshealth.healthcore.quickstart.service.PractitionerService.PractitionerSearchCriteria;
 import com.opeshealth.healthcore.quickstart.service.PractitionerService.PractitionerSearchResult;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import com.opeshealth.healthcore.service.PatientService;
 import com.opeshealth.healthcore.service.PatientService.PatientSearchCriteria;
 import com.opeshealth.healthcore.service.PatientService.PatientSearchResult;
@@ -45,6 +46,7 @@ import org.springframework.stereotype.Controller;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -106,9 +108,7 @@ public class FhirGraphQlController {
     @QueryMapping
     @PreAuthorize("hasAuthority('PERM_patient:read')")
     public GqlPatient patient(@Argument UUID id) {
-        PatientAggregateEntity entity = patientService.getPatientById(id);
-        Patient fhir = patientService.getFhirPatientById(entity.getId());
-        return FhirGraphQlTypes.fromFhirPatient(fhir, entity.getFacilityId());
+        return patientInActiveFacility(id);
     }
 
     @QueryMapping
@@ -120,7 +120,7 @@ public class FhirGraphQlController {
         PatientFilterInput f = filter != null
                 ? filter
                 : new PatientFilterInput(null, null, null, null, null, null, null, null, null, null, null, null, null);
-        UUID scopedFacility = f.facilityId() != null ? f.facilityId() : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = requireFacility(f.facilityId());
         List<StringSearchFilter> nameFilters = new ArrayList<>();
         if (f.name() != null && !f.name().isBlank()) nameFilters.add(StringSearchFilter.prefix(f.name()));
         if (f.nameContains() != null && !f.nameContains().isBlank()) nameFilters.add(StringSearchFilter.contains(f.nameContains()));
@@ -143,9 +143,17 @@ public class FhirGraphQlController {
                 count != null ? count : 20
         );
         PatientSearchResult result = patientService.searchPatients(criteria);
+        // Validate the entire page before hydrating any record. A mismatched
+        // repository result must not become a partial cross-facility response.
+        for (PatientAggregateEntity patient : result.patients()) {
+            if (patient == null || patient.getId() == null
+                    || !scopedFacility.equals(patient.getFacilityId())) {
+                throw new AccessDeniedException("Patient search result does not match active facility context");
+            }
+        }
         List<GqlPatient> items = result.patients().stream()
                 .map(p -> FhirGraphQlTypes.fromFhirPatient(
-                        patientService.getFhirPatientById(p.getId()), p.getFacilityId()))
+                        patientService.getFhirPatientByIdInFacility(p.getId(), scopedFacility), scopedFacility))
                 .toList();
         return new GqlPatientConnection(result.total(), result.offset(), result.count(), items);
     }
@@ -167,7 +175,7 @@ public class FhirGraphQlController {
         PractitionerFilterInput f = filter != null
                 ? filter
                 : new PractitionerFilterInput(null, null, null, null, null, null, null, null, null);
-        UUID scopedFacility = f.facilityId() != null ? f.facilityId() : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = requireFacility(f.facilityId());
         PractitionerSearchCriteria criteria = new PractitionerSearchCriteria(
                 f.id(),
                 scopedFacility,
@@ -204,7 +212,7 @@ public class FhirGraphQlController {
         EncounterFilterInput f = filter != null
                 ? filter
                 : new EncounterFilterInput(null, null, null, null, null, null, null, null, null, null);
-        UUID scopedFacility = f.facilityId() != null ? f.facilityId() : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = requireFacility(f.facilityId());
         EncounterSearchCriteria criteria = new EncounterSearchCriteria(
                 f.id(),
                 scopedFacility,
@@ -242,7 +250,7 @@ public class FhirGraphQlController {
         ObservationFilterInput f = filter != null
                 ? filter
                 : new ObservationFilterInput(null, null, null, null, null, null, null, null, null, null, null, null);
-        UUID scopedFacility = f.facilityId() != null ? f.facilityId() : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = requireFacility(f.facilityId());
         ObservationSearchCriteria criteria = new ObservationSearchCriteria(
                 f.id(),
                 scopedFacility,
@@ -277,9 +285,7 @@ public class FhirGraphQlController {
         if (input == null) {
             throw new IllegalArgumentException("PatientCreateInput must not be null");
         }
-        UUID scopedFacility = input.facilityId() != null
-                ? input.facilityId()
-                : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = requireFacility(input.facilityId());
         String json = FhirGraphQlTypes.toFhirPatientJson(input);
         Patient created = patientService.createFromFhirJson(scopedFacility, json);
         if (cdsHooksService != null) {
@@ -297,17 +303,17 @@ public class FhirGraphQlController {
         if (input == null) {
             throw new IllegalArgumentException("PatientUpdateInput must not be null");
         }
-        PatientAggregateEntity entity = patientService.getPatientById(id);
-        Patient existingFhir = patientService.getFhirPatientById(id);
-        String json = FhirGraphQlTypes.toFhirPatientUpdateJson(existingFhir, input);
-        Patient updated = patientService.updateFromFhirJson(id, json, expectedVersion);
-        return FhirGraphQlTypes.fromFhirPatient(updated, entity.getFacilityId());
+        UUID facility = requireFacility(input.facilityId());
+        Patient updated = patientService.patchFhirPatientInFacility(id, facility, expectedVersion,
+                existing -> FhirGraphQlTypes.toFhirPatientUpdateJson(existing, input));
+        return FhirGraphQlTypes.fromFhirPatient(updated, facility);
     }
 
     @MutationMapping
     @PreAuthorize("hasAuthority('PERM_patient:write') or hasAuthority('PERM_facility:manage')")
     public GqlDeactivationResult deactivatePatient(@Argument UUID id) {
-        PatientAggregateEntity saved = patientService.deactivatePatient(id);
+        UUID facility = requireFacility(null);
+        PatientAggregateEntity saved = patientService.deactivatePatientInFacility(id, facility);
         return new GqlDeactivationResult(
                 saved.getId().toString(),
                 "Patient",
@@ -322,9 +328,7 @@ public class FhirGraphQlController {
         if (input == null) {
             throw new IllegalArgumentException("PractitionerCreateInput must not be null");
         }
-        UUID scopedFacility = input.facilityId() != null
-                ? input.facilityId()
-                : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = requireFacility(input.facilityId());
         String json = FhirGraphQlTypes.toFhirPractitionerJson(input);
         Practitioner created = practitionerService.createFromFhirJson(scopedFacility, json);
         return FhirGraphQlTypes.fromFhirPractitioner(created, scopedFacility);
@@ -348,9 +352,7 @@ public class FhirGraphQlController {
         if (input == null) {
             throw new IllegalArgumentException("EncounterCreateInput must not be null");
         }
-        UUID scopedFacility = input.facilityId() != null
-                ? input.facilityId()
-                : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = requireFacility(input.facilityId());
         String json = FhirGraphQlTypes.toFhirEncounterJson(input);
         Encounter created = encounterService.createFromFhirJson(scopedFacility, json);
         if (cdsHooksService != null) {
@@ -368,10 +370,11 @@ public class FhirGraphQlController {
         if (input == null) {
             throw new IllegalArgumentException("EncounterUpdateInput must not be null");
         }
+        UUID scopedFacility = requireFacility(null);
         String json = FhirGraphQlTypes.toFhirEncounterJson(input);
         Encounter updated = encounterService.updateFromFhirJson(id, json, expectedVersion);
         if (cdsHooksService != null) {
-            cdsHooksService.triggerEncounterInteraction(updated, FacilityTenantInterceptor.currentFacility());
+            cdsHooksService.triggerEncounterInteraction(updated, scopedFacility);
         }
         return FhirGraphQlTypes.fromFhirEncounter(updated);
     }
@@ -394,9 +397,7 @@ public class FhirGraphQlController {
         if (input == null) {
             throw new IllegalArgumentException("ObservationCreateInput must not be null");
         }
-        UUID scopedFacility = input.facilityId() != null
-                ? input.facilityId()
-                : FacilityTenantInterceptor.currentFacility();
+        UUID scopedFacility = requireFacility(input.facilityId());
         String json = FhirGraphQlTypes.toFhirObservationJson(input);
         Observation created = observationService.createFromFhirJson(scopedFacility, json);
         if (cdsHooksService != null) {
@@ -428,7 +429,7 @@ public class FhirGraphQlController {
             @Argument String status,
             @Argument Integer count) {
         if (patient == null || patient.id() == null) return List.of();
-        UUID facilityId = parseUuid(patient.facilityId());
+        UUID facilityId = requirePatientParentFacility(patient);
         EncounterSearchResult result = encounterService.searchEncounters(new EncounterSearchCriteria(
                 null,
                 facilityId,
@@ -457,7 +458,7 @@ public class FhirGraphQlController {
             @Argument String category,
             @Argument Integer count) {
         if (patient == null || patient.id() == null) return List.of();
-        UUID facilityId = parseUuid(patient.facilityId());
+        UUID facilityId = requirePatientParentFacility(patient);
         ObservationSearchResult result = observationService.searchObservations(new ObservationSearchCriteria(
                 null,
                 facilityId,
@@ -514,10 +515,7 @@ public class FhirGraphQlController {
         if (encounter == null || encounter.subject() == null) return null;
         UUID patId = parseReferenceUuid(encounter.subject().reference());
         if (patId == null) return null;
-        return patientService.findPatientById(patId)
-                .map(p -> FhirGraphQlTypes.fromFhirPatient(
-                        patientService.getFhirPatientById(p.getId()), p.getFacilityId()))
-                .orElse(null);
+        return referencedPatientInActiveFacility(patId);
     }
 
     @SchemaMapping(typeName = "FhirEncounter", field = "attendingPractitioner")
@@ -573,10 +571,7 @@ public class FhirGraphQlController {
         if (observation == null || observation.subject() == null) return null;
         UUID patId = parseReferenceUuid(observation.subject().reference());
         if (patId == null) return null;
-        return patientService.findPatientById(patId)
-                .map(p -> FhirGraphQlTypes.fromFhirPatient(
-                        patientService.getFhirPatientById(p.getId()), p.getFacilityId()))
-                .orElse(null);
+        return referencedPatientInActiveFacility(patId);
     }
 
     @SchemaMapping(typeName = "FhirObservation", field = "encounter")
@@ -588,6 +583,39 @@ public class FhirGraphQlController {
         return encounterService.findEncounterById(encId)
                 .map(FhirGraphQlTypes::fromEncounterEntity)
                 .orElse(null);
+    }
+
+    private GqlPatient patientInActiveFacility(UUID id) {
+        UUID facility = requireFacility(null);
+        Patient fhir = patientService.getFhirPatientByIdInFacility(id, facility);
+        return FhirGraphQlTypes.fromFhirPatient(fhir, facility);
+    }
+
+    private GqlPatient referencedPatientInActiveFacility(UUID id) {
+        try {
+            return patientInActiveFacility(id);
+        } catch (NoSuchElementException ex) {
+            // Foreign and missing patient references have the same nullable result.
+            return null;
+        }
+    }
+
+    private static UUID requirePatientParentFacility(GqlPatient patient) {
+        UUID active = requireFacility(null);
+        UUID parentFacility = parseUuid(patient.facilityId());
+        if (!active.equals(parentFacility)) {
+            throw new AccessDeniedException("Patient facility does not match active facility context");
+        }
+        return active;
+    }
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId().orElseThrow(() ->
+                new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
+        return active;
     }
 
     private static UUID parseUuid(String raw) {

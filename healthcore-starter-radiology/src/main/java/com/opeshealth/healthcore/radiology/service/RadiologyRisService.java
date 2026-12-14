@@ -19,6 +19,9 @@ import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.server.ResponseStatusException;
@@ -100,9 +103,39 @@ public class RadiologyRisService {
                 .orElseThrow(() -> new AccessDeniedException("Missing authenticated facility context for Radiology RIS."));
     }
 
+    private String requireAuditActor() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken
+                || auth.getName() == null || auth.getName().isBlank() || auth.getName().length() > 120) {
+            throw new AccessDeniedException("Authenticated audit actor required for Radiology RIS mutation.");
+        }
+        return auth.getName();
+    }
+
+    private ModalityWorklistEntity requireWorklist(UUID id, UUID facilityId) {
+        if (id == null) throw new IllegalArgumentException("Worklist item identifier is required.");
+        ModalityWorklistEntity item = worklistRepo.findByIdAndFacilityId(id, facilityId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Worklist item not found"));
+        if (!id.equals(item.getId()) || !facilityId.equals(item.getFacilityId()) || item.getPatientId() == null) {
+            throw new AccessDeniedException("Unexpected worklist ownership or identity.");
+        }
+        return item;
+    }
+
+    private RadiologyReportEntity requireReport(UUID id, UUID facilityId) {
+        if (id == null) throw new IllegalArgumentException("Report identifier is required.");
+        RadiologyReportEntity report = reportRepo.findByIdAndFacilityId(id, facilityId)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Radiology report not found"));
+        if (!id.equals(report.getId()) || !facilityId.equals(report.getFacilityId()) || report.getPatientId() == null) {
+            throw new AccessDeniedException("Unexpected report ownership or identity.");
+        }
+        return report;
+    }
+
     @Transactional
     public ModalityWorklistEntity scheduleImagingExam(ScheduleExamRequest req) {
         UUID facilityId = requireFacilityId();
+        String auditActor = requireAuditActor();
         if (req == null || req.patientId() == null) {
             throw new IllegalArgumentException("patientId is required to schedule an imaging exam.");
         }
@@ -140,7 +173,7 @@ public class RadiologyRisService {
         item.setMppsStatus("SCHEDULED");
 
         ModalityWorklistEntity saved = worklistRepo.save(item);
-        audit(facilityId, req.patientId(), req.orderingClinicianId(), "RIS_MWL_SCHEDULED",
+        audit(facilityId, req.patientId(), auditActor, "RIS_MWL_SCHEDULED",
                 saved.getAccessionNumber(), "modality=" + modality + " stat=" + req.statUrgent());
         return saved;
     }
@@ -148,8 +181,9 @@ public class RadiologyRisService {
     @Transactional
     public ModalityWorklistEntity updateMpps(UUID worklistId, MppsUpdateRequest req) {
         UUID facilityId = requireFacilityId();
-        ModalityWorklistEntity item = worklistRepo.findByIdAndFacilityId(worklistId, facilityId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Worklist item not found"));
+        String auditActor = requireAuditActor();
+        if (req == null) throw new IllegalArgumentException("MPPS update is required.");
+        ModalityWorklistEntity item = requireWorklist(worklistId, facilityId);
 
         String next = req.status() == null ? "" : req.status().trim().toUpperCase(Locale.ROOT);
         if (!Set.of("IN_PROGRESS", "COMPLETED", "DISCONTINUED").contains(next)) {
@@ -173,7 +207,7 @@ public class RadiologyRisService {
         item.setInstanceCount(Math.max(0, req.instanceCount()));
 
         ModalityWorklistEntity saved = worklistRepo.save(item);
-        audit(facilityId, saved.getPatientId(), saved.getPerformingTechnologistId(), "RIS_MPPS_" + next,
+        audit(facilityId, saved.getPatientId(), auditActor, "RIS_MPPS_" + next,
                 saved.getAccessionNumber(), "series=" + saved.getSeriesCount() + " instances=" + saved.getInstanceCount());
         return saved;
     }
@@ -181,8 +215,9 @@ public class RadiologyRisService {
     @Transactional
     public RadiologyReportEntity signReport(SignRadiologyReportRequest req) {
         UUID facilityId = requireFacilityId();
-        ModalityWorklistEntity item = worklistRepo.findByIdAndFacilityId(req.worklistItemId(), facilityId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Worklist item not found"));
+        String auditActor = requireAuditActor();
+        if (req == null) throw new IllegalArgumentException("Report request is required.");
+        ModalityWorklistEntity item = requireWorklist(req.worklistItemId(), facilityId);
         if (!"COMPLETED".equals(item.getMppsStatus())) {
             throw new ResponseStatusException(HttpStatus.CONFLICT,
                     "Radiology report can only be signed after MPPS status is COMPLETED (current=" + item.getMppsStatus() + ").");
@@ -198,8 +233,13 @@ public class RadiologyRisService {
 
         String status = "FINAL";
         if (req.supersedesReportId() != null) {
-            reportRepo.findByIdAndFacilityId(req.supersedesReportId(), facilityId)
-                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Prior report to amend not found"));
+            RadiologyReportEntity prior = requireReport(req.supersedesReportId(), facilityId);
+            if (!item.getId().equals(prior.getWorklistItemId())
+                    || !item.getPatientId().equals(prior.getPatientId())
+                    || !Objects.equals(item.getStudyInstanceUid(), prior.getStudyInstanceUid())
+                    || !Objects.equals(item.getAccessionNumber(), prior.getAccessionNumber())) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "Prior report does not belong to this imaging exam.");
+            }
             status = "AMENDED";
         }
 
@@ -219,7 +259,7 @@ public class RadiologyRisService {
         report.setSupersedesReportId(req.supersedesReportId());
 
         RadiologyReportEntity saved = reportRepo.save(report);
-        audit(facilityId, saved.getPatientId(), saved.getRadiologistId(), "RIS_REPORT_SIGNED_" + status,
+        audit(facilityId, saved.getPatientId(), auditActor, "RIS_REPORT_SIGNED_" + status,
                 saved.getAccessionNumber(), "critical=" + saved.isCriticalFinding());
         return saved;
     }
@@ -227,14 +267,18 @@ public class RadiologyRisService {
     @Transactional
     public RadiologyReportEntity acknowledgeCriticalFinding(UUID reportId, AcknowledgeCriticalRequest req) {
         UUID facilityId = requireFacilityId();
+        String auditActor = requireAuditActor();
         if (req == null || req.acknowledgedBy() == null || req.acknowledgedBy().isBlank()
                 || req.readbackNotes() == null || req.readbackNotes().isBlank()) {
             throw new IllegalArgumentException("acknowledgedBy and readbackNotes are mandatory for closed-loop critical finding acknowledgment.");
         }
-        RadiologyReportEntity report = reportRepo.findByIdAndFacilityId(reportId, facilityId)
-                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Radiology report not found"));
+        RadiologyReportEntity report = requireReport(reportId, facilityId);
         if (!report.isCriticalFinding()) {
             throw new IllegalArgumentException("Report does not have an active critical finding.");
+        }
+        if (report.isCriticalAcknowledged() || report.getAcknowledgedAt() != null
+                || report.getAcknowledgedBy() != null || report.getReadbackNotes() != null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Critical finding acknowledgment already exists.");
         }
         report.setCriticalAcknowledged(true);
         report.setAcknowledgedBy(req.acknowledgedBy().trim());
@@ -242,8 +286,8 @@ public class RadiologyRisService {
         report.setAcknowledgedAt(Instant.now());
 
         RadiologyReportEntity saved = reportRepo.save(report);
-        audit(facilityId, saved.getPatientId(), req.acknowledgedBy(), "RIS_CRITICAL_FINDING_ACKNOWLEDGED",
-                saved.getAccessionNumber(), "category=" + saved.getCriticalCategory());
+        audit(facilityId, saved.getPatientId(), auditActor, "RIS_CRITICAL_FINDING_ACKNOWLEDGED",
+                saved.getAccessionNumber(), "critical=true");
         return saved;
     }
 
@@ -271,8 +315,10 @@ public class RadiologyRisService {
 
     private void audit(UUID facilityId, UUID patientId, String actor, String action, String resourceId, String detail) {
         if (auditService != null) {
-            auditService.record(facilityId, patientId, actor != null ? actor : "RIS_SYSTEM", action, "RadiologyRis",
-                    resourceId, "SUCCESS", detail);
+            // The audit transaction is independent of the enclosing clinical mutation.
+            // Do not claim the clinical transaction has committed.
+            auditService.recordEvent(facilityId.toString(), actor, null, action, "RadiologyRis",
+                    resourceId, patientId, "PENDING_COMMIT", detail, "internal");
         }
     }
 

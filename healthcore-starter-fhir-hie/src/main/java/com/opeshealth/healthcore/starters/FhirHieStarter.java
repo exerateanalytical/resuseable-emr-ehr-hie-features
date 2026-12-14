@@ -30,6 +30,7 @@ import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.http.MediaType;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
@@ -108,10 +109,18 @@ public class FhirHieStarter {
             List<FhirSubscriptionEntity> facilitySubs = subscriptionRepository.findByFacilityId(facilityId);
             List<String> criteria = new ArrayList<>();
             int active = 0;
+            Set<UUID> seen = new HashSet<>();
             for (FhirSubscriptionEntity sub : facilitySubs) {
+                if (sub == null || !facilityId.equals(sub.getFacilityId())) {
+                    throw new AccessDeniedException("Subscription outside active facility scope");
+                }
+                if (sub.getId() == null || !seen.add(sub.getId())) {
+                    throw new IllegalStateException("Invalid or duplicate subscription identifier");
+                }
                 if ("ACTIVE".equalsIgnoreCase(sub.getStatus())) {
                     active++;
-                    criteria.add(sub.getCriteria() + " -> " + sub.getEndpointUrl());
+                    // Endpoint URLs can contain confidential routing data or query credentials.
+                    criteria.add(sub.getCriteria());
                 }
             }
             return new SubscriptionChannelHealth(facilitySubs.size(), active, List.copyOf(criteria));

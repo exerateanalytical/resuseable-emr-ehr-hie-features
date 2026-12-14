@@ -323,9 +323,30 @@ public class CoreModulesDataDrivenTestFixture {
                     for (LabSpecimenFixture ls : dataset.pharmacyAndLab().labSpecimens()) {
                         LabSpecimenEntity entity = new LabSpecimenEntity();
                         entity.setFacilityId(facilityId);
-                        entity.setPatientId(patientIdsByMrn.get(ls.patientMrn()));
+                        UUID patientId = Objects.requireNonNull(patientIdsByMrn.get(ls.patientMrn()),
+                                "Unknown synthetic specimen patient");
+                        String panelCode = ls.loincPanelCode();
+                        if (panelCode == null || panelCode.isBlank()) {
+                            throw new IllegalArgumentException("Synthetic specimen requires a laboratory panel code");
+                        }
+                        // This is a separate accession fixture, not the previously verified analyte order.
+                        // The panel code belongs on the order; the specimen stores its order reference.
+                        UnifiedClinicalOrderEntity panelOrder = ordersResultsService.placeOrder(facilityId,
+                                new PlaceOrderRequest(patientId, null, OrderDomain.LABORATORY,
+                                        "http://loinc.org", panelCode, "Synthetic panel " + panelCode,
+                                        OrderPriority.ROUTINE, "Synthetic specimen accession " + ls.accessionBarcode()),
+                                FIXTURE_ACTOR);
+                        if (panelOrder == null || panelOrder.getId() == null
+                                || !facilityId.equals(panelOrder.getFacilityId())
+                                || !patientId.equals(panelOrder.getPatientId())
+                                || panelOrder.getOrderDomain() != OrderDomain.LABORATORY
+                                || !"http://loinc.org".equals(panelOrder.getCodeSystem())
+                                || !panelCode.equals(panelOrder.getOrderCode())) {
+                            throw new IllegalStateException("Unexpected synthetic laboratory panel order ownership or code");
+                        }
+                        entity.setPatientId(patientId);
                         entity.setSpecimenType(ls.specimenType());
-                        entity.setLoincPanelCode(ls.loincPanelCode());
+                        entity.setLabOrderId(panelOrder.getId());
                         entity.setAccessionBarcode(ls.accessionBarcode());
                         pharmacyLisService.accessionSpecimen(entity);
                         specCount++;
@@ -378,8 +399,12 @@ public class CoreModulesDataDrivenTestFixture {
                     radiologyService.scheduleImagingExam(new ScheduleExamRequest(
                             patientIdsByMrn.get(r.patientMrn()), encounterIdsByKey.get(r.encounterKey()),
                             r.modality(), r.procedureCode(), r.procedureName(), r.bodyPart(),
-                            r.clinicalIndication(), r.aeTitle(), r.orderingProvider(),
-                            r.contrastRequired(), Instant.now().plus(Duration.ofMinutes(30))));
+                            // Preserve the synthetic contrast flag as a note, not STAT urgency.
+                            // The RIS has no structured contrast or requested-time field.
+                            (r.clinicalIndication() == null ? "" : r.clinicalIndication() + "; ")
+                                    + "Fixture contrast requirement: " + (r.contrastRequired() ? "required" : "not required"),
+                            r.aeTitle(), r.orderingProvider(),
+                            false, null)); // No explicit STAT flag or custom study UID in this fixture schema.
                     radCount++;
                 }
             }

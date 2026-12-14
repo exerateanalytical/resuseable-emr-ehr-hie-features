@@ -129,6 +129,15 @@
         </dependencies>
     </dependencyManagement>
 
+    <!-- Test-only dependency: composable starters inherit the same managed test toolchain. -->
+    <dependencies>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+
     <build>
         <pluginManagement>
             <plugins>

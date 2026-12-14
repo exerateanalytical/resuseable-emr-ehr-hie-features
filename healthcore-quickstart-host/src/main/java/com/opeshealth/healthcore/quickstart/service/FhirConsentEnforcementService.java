@@ -11,7 +11,8 @@ package com.opeshealth.healthcore.quickstart.service;
 
 import com.opeshealth.healthcore.quickstart.service.FhirSubscriptionTopicService.SubscriptionEventDispatchRequest;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -211,7 +212,7 @@ public class FhirConsentEnforcementService {
             throw new IllegalArgumentException("ConsentDirectiveRequest with patientId is required");
         }
         UUID consentId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         ConsentProvisionType provision = request.provisionType() != null
                 ? request.provisionType()
                 : ConsentProvisionType.DENY;
@@ -228,6 +229,9 @@ public class FhirConsentEnforcementService {
         Instant now = Instant.now();
         Instant validFrom = request.validFrom() != null ? request.validFrom() : now;
         Instant validUntil = request.validUntil() != null ? request.validUntil() : now.plus(Duration.ofDays(365));
+        if (!validUntil.isAfter(validFrom)) {
+            throw new IllegalArgumentException("Consent validity end must follow start");
+        }
         String policyUri = (request.policyUri() != null && !request.policyUri().isBlank())
                 ? request.policyUri().trim()
                 : "https://opeshealthsystems.com/fhir/Policy/hipaa-gdpr-ds4p-privacy";
@@ -276,7 +280,9 @@ public class FhirConsentEnforcementService {
     }
 
     public List<FhirConsentDirective> listPatientConsents(UUID patientId) {
+        UUID facilityId = requireFacility(null);
         return consentsById.values().stream()
+                .filter(c -> facilityId.equals(c.facilityId()))
                 .filter(c -> patientId == null || Objects.equals(patientId, c.patientId()))
                 .sorted(Comparator.comparing(FhirConsentDirective::createdAt).reversed())
                 .toList();
@@ -286,8 +292,9 @@ public class FhirConsentEnforcementService {
         if (consentId == null) {
             throw new IllegalArgumentException("consentId is required");
         }
+        UUID facilityId = requireFacility(null);
         FhirConsentDirective found = consentsById.get(consentId);
-        if (found == null) {
+        if (found == null || !facilityId.equals(found.facilityId())) {
             throw new NoSuchElementException("FHIR Consent directive not found: " + consentId);
         }
         return found;
@@ -295,8 +302,14 @@ public class FhirConsentEnforcementService {
 
     public FhirConsentDirective updateConsentDirective(FhirConsentDirective directive) {
         Objects.requireNonNull(directive, "FhirConsentDirective is required");
-        consentsById.put(directive.consentId(), directive);
-        return directive;
+        UUID facilityId = requireFacility(directive.facilityId());
+        return consentsById.compute(directive.consentId(), (id, existing) -> {
+            if (existing == null || !facilityId.equals(existing.facilityId())
+                    || !Objects.equals(existing.patientId(), directive.patientId())) {
+                throw new NoSuchElementException("FHIR Consent directive not found in active scope");
+            }
+            return directive;
+        });
     }
 
     /**
@@ -321,7 +334,7 @@ public class FhirConsentEnforcementService {
                 : 60;
 
         UUID sessionId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         String token = "BTG-" + sessionId.toString().replace("-", "").substring(0, 20).toUpperCase(Locale.ROOT);
         Instant now = Instant.now();
         Instant expiresAt = now.plus(Duration.ofMinutes(minutes));
@@ -399,8 +412,9 @@ public class FhirConsentEnforcementService {
         if (emergencyToken == null || emergencyToken.isBlank()) {
             throw new IllegalArgumentException("emergencyToken is required");
         }
+        UUID facilityId = requireFacility(null);
         BreakTheGlassSession existing = btgSessionsByToken.get(emergencyToken.trim());
-        if (existing == null) {
+        if (existing == null || !facilityId.equals(existing.facilityId())) {
             throw new NoSuchElementException("Break-the-Glass session not found for token");
         }
         BreakTheGlassSession revoked = new BreakTheGlassSession(
@@ -438,10 +452,16 @@ public class FhirConsentEnforcementService {
         String resolvedActor = (actorId != null && !actorId.isBlank()) ? actorId.trim() : "ANONYMOUS";
         String resolvedPurpose = (purposeOfUse != null && !purposeOfUse.isBlank()) ? purposeOfUse.trim() : "TREAT";
 
+        requireFacility(null);
         BreakTheGlassSession activeBtg = validateBreakTheGlassToken(patientId, breakTheGlassToken);
+        if (activeBtg != null && !Objects.equals(resolvedActor, activeBtg.clinicianId())) {
+            activeBtg = null;
+        }
+        Instant evaluationTime = Instant.now();
         List<FhirConsentDirective> activeConsents = listPatientConsents(patientId).stream()
                 .filter(c -> "active".equalsIgnoreCase(c.status()))
-                .filter(c -> !Instant.now().isAfter(c.validUntil()))
+                .filter(c -> c.validFrom() != null && !evaluationTime.isBefore(c.validFrom()))
+                .filter(c -> c.validUntil() != null && evaluationTime.isBefore(c.validUntil()))
                 .toList();
 
         List<ClinicalSegmentItem> permitted = new ArrayList<>();
@@ -468,7 +488,7 @@ public class FhirConsentEnforcementService {
                 continue;
             }
 
-            if (isCategoryPermittedByConsent(cat, resolvedActor, activeConsents)) {
+            if (isCategoryPermittedByConsent(cat, resolvedActor, resolvedPurpose, activeConsents)) {
                 permitted.add(item);
                 securityLabels.add("http://terminology.hl7.org/CodeSystem/v3-Confidentiality|"
                         + item.confidentialityLevel().code());
@@ -500,43 +520,54 @@ public class FhirConsentEnforcementService {
         if (token == null || token.isBlank()) {
             return null;
         }
+        UUID facilityId = requireFacility(null);
         BreakTheGlassSession session = btgSessionsByToken.get(token.trim());
-        if (session == null || !session.active()) {
+        if (session == null || !session.active() || !facilityId.equals(session.facilityId())) {
             return null;
         }
         if (!Objects.equals(patientId, session.patientId())) {
             return null;
         }
-        if (Instant.now().isAfter(session.expiresAt())) {
+        if (!Instant.now().isBefore(session.expiresAt())) {
             return null;
         }
         return session;
     }
 
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId().orElseThrow(() ->
+                new AccessDeniedException("Active facility context required for consent"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
+        return active;
+    }
+
     private static boolean isCategoryPermittedByConsent(
             SensitivityCategory category,
             String actorId,
+            String purposeOfUse,
             List<FhirConsentDirective> activeConsents) {
-
+        boolean permitted = false;
         for (FhirConsentDirective directive : activeConsents) {
             if (!directive.restrictedCategories().contains(category)) {
                 continue;
             }
-            if (directive.provisionType() == ConsentProvisionType.PERMIT) {
-                if (directive.authorizedActorIds().isEmpty()
-                        || directive.authorizedActorIds().contains(actorId)
-                        || directive.authorizedActorIds().contains("*")) {
-                    return true;
-                }
-            } else if (directive.provisionType() == ConsentProvisionType.DENY) {
-                if (directive.authorizedActorIds().contains(actorId)) {
-                    return true;
-                }
+            boolean actorMatches = directive.authorizedActorIds().contains(actorId)
+                    || directive.authorizedActorIds().contains("*");
+            boolean purposeMatches = directive.purposeOfUseCodes().contains(purposeOfUse);
+            // Conservative local policy: matching denials override permits regardless of ordering.
+            if (directive.provisionType() == ConsentProvisionType.DENY
+                    && (directive.authorizedActorIds().isEmpty() || actorMatches)
+                    && (directive.purposeOfUseCodes().isEmpty() || purposeMatches)) {
                 return false;
             }
+            if (directive.provisionType() == ConsentProvisionType.PERMIT
+                    && actorMatches && purposeMatches) {
+                permitted = true;
+            }
         }
-        // By default under HIPAA/GDPR DS4P, Very Restricted (V) and Restricted (R) categories require explicit permit
-        return false;
+        return permitted;
     }
 
     private static String buildFhirConsentResourceJson(

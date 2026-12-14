@@ -12,7 +12,8 @@ package com.opeshealth.healthcore.quickstart.service;
 import ca.uhn.fhir.context.FhirContext;
 import com.opeshealth.healthcore.quickstart.service.FhirAuditLoggingService.FhirAccessAuditCommand;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.hl7.fhir.r4.model.CodeableConcept;
 import org.hl7.fhir.r4.model.Coding;
 import org.hl7.fhir.r4.model.MeasureReport;
@@ -102,7 +103,8 @@ public class ClinicalQualityMeasureService {
 
     private final FhirAuditLoggingService fhirAuditLoggingService;
     private final Map<String, QualityMeasureDefinition> measuresById = new ConcurrentHashMap<>();
-    private final Map<UUID, MeasureEvaluationResult> reportsById = new ConcurrentHashMap<>();
+    private record ScopedReportId(UUID facilityId, UUID reportId) {}
+    private final Map<ScopedReportId, MeasureEvaluationResult> reportsById = new ConcurrentHashMap<>();
 
     @Autowired
     public ClinicalQualityMeasureService(@Autowired(required = false) FhirAuditLoggingService fhirAuditLoggingService) {
@@ -148,7 +150,7 @@ public class ClinicalQualityMeasureService {
 
         LocalDate periodStart = request.periodStart() != null ? request.periodStart() : LocalDate.now().withDayOfYear(1);
         LocalDate periodEnd = request.periodEnd() != null ? request.periodEnd() : LocalDate.now();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
 
         int initialPop = 0;
         int exclusions = 0;
@@ -184,11 +186,13 @@ public class ClinicalQualityMeasureService {
             }
         }
 
-        double scorePercent = denominator == 0
-                ? 0.0
-                : BigDecimal.valueOf((numerator * 100.0) / denominator)
-                        .setScale(2, RoundingMode.HALF_UP)
-                        .doubleValue();
+        // An undefined rate must not be published as a completed zero-percent measure.
+        if (denominator == 0) {
+            throw new IllegalArgumentException("Measure denominator is zero; performance rate is undefined");
+        }
+        double scorePercent = BigDecimal.valueOf((numerator * 100.0) / denominator)
+                .setScale(2, RoundingMode.HALF_UP)
+                .doubleValue();
 
         Map<String, Double> stratumRates = new LinkedHashMap<>();
         for (Map.Entry<String, int[]> e : stratumCounters.entrySet()) {
@@ -219,7 +223,7 @@ public class ClinicalQualityMeasureService {
                 fhirJson,
                 Instant.now()
         );
-        reportsById.put(reportId, result);
+        reportsById.put(new ScopedReportId(facilityId, reportId), result);
 
         if (fhirAuditLoggingService != null) {
             fhirAuditLoggingService.recordFhirAccess(new FhirAccessAuditCommand(
@@ -244,11 +248,20 @@ public class ClinicalQualityMeasureService {
     }
 
     public MeasureEvaluationResult getMeasureReport(UUID reportId) {
-        MeasureEvaluationResult report = reportsById.get(reportId);
+        MeasureEvaluationResult report = reportsById.get(new ScopedReportId(requireFacility(null), reportId));
         if (report == null) {
             throw new NoSuchElementException("FHIR MeasureReport not found: " + reportId);
         }
         return report;
+    }
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId().orElseThrow(() ->
+                new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
+        return active;
     }
 
     private static boolean evaluateNumeratorCriteria(QualityMeasureDefinition measure, PatientMeasureEvidence ev) {

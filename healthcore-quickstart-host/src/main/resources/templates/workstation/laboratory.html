@@ -40,7 +40,7 @@
                             <tr>
                                 <th>Barcode</th>
                                 <th>Specimen Type</th>
-                                <th>LOINC Panel</th>
+                                <th>Linked Laboratory Order</th>
                                 <th>QC Status</th>
                             </tr>
                             </thead>
@@ -48,7 +48,7 @@
                             <tr th:each="s : ${specimens}">
                                 <td class="mono" th:text="${s.accessionBarcode}">SPEC-001</td>
                                 <td th:text="${s.specimenType}">WHOLE_BLOOD</td>
-                                <td class="mono" th:text="${s.loincPanelCode}">24323-8</td>
+                                <td class="mono" th:text="${s.labOrderId != null ? s.labOrderId : 'Not linked'}">Not linked</td>
                                 <td class="state-text state-ok" th:text="${s.status}">ACCESSIONED</td>
                             </tr>
                             </tbody>
@@ -110,8 +110,11 @@
                                     </select>
                                 </div>
                                 <div class="form-field">
-                                    <label>LOINC Panel Code</label>
-                                    <input type="text" name="loincPanelCode" required placeholder="24323-8"/>
+                                    <label>Existing Laboratory Order (must match patient)</label>
+                                    <select name="labOrderId" required>
+                                        <option value="">Select a laboratory order</option>
+                                        <option th:each="o : ${labOrders}" th:value="${o.id}" th:text="${o.orderDisplay + ' — ' + o.orderCode + ' — ' + o.id}"></option>
+                                    </select>
                                 </div>
                                 <div class="form-field full">
                                     <label>Barcode (optional auto-generated)</label>

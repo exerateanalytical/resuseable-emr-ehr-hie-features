@@ -52,6 +52,7 @@
     <include file="classpath:db/changelog/public_health/003-dhis2-sync.xml"/>
     <include file="classpath:db/changelog/hospital_ops/001-hospital-ops.xml"/>
     <include file="classpath:db/changelog/hospital_ops/002-hospital-ops-expanded.xml"/>
+    <include file="classpath:db/changelog/hospital_ops/003-telemedicine-status-capacity.xml"/>
     <include file="classpath:db/changelog/offline_sync/001-offline-sync.xml"/>
     <include file="classpath:db/changelog/offline_sync/002-device-revocation.xml"/>
     <include file="classpath:db/changelog/templates_dashboards/001-templates-dashboards.xml"/>

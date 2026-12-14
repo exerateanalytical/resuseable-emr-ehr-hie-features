@@ -24,6 +24,7 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
@@ -54,13 +55,14 @@ public class WorkflowOrchestrationService {
     }
 
     public interface WorkflowInstanceRepository extends JpaRepository<WorkflowInstanceEntity, UUID> {
+        Optional<WorkflowInstanceEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
         List<WorkflowInstanceEntity> findByFacilityIdAndStatusOrderBySlaDeadlineAtAsc(UUID facilityId, String status);
         List<WorkflowInstanceEntity> findByFacilityIdAndSubjectPatientIdOrderByStartedAtDesc(UUID facilityId, UUID patientId);
         List<WorkflowInstanceEntity> findByStatusAndCompletedAtIsNullAndSlaDeadlineAtBefore(String status, Instant cutoff);
     }
 
     public interface WorkflowStepLogRepository extends JpaRepository<WorkflowStepLogEntity, UUID> {
-        List<WorkflowStepLogEntity> findByInstanceIdOrderByTransitionedAtAsc(UUID instanceId);
+        List<WorkflowStepLogEntity> findByFacilityIdAndInstanceIdOrderByTransitionedAtAsc(UUID facilityId, UUID instanceId);
     }
 
     private final WorkflowDefinitionRepository definitionRepo;
@@ -95,23 +97,38 @@ public class WorkflowOrchestrationService {
     @Transactional
     @ClinicalAudit(action = "WORKFLOW_SEED_CATALOG", resourceType = "WorkflowDefinition")
     public List<WorkflowDefinitionEntity> seedCatalogForFacility(UUID facilityId) {
-        List<WorkflowDefinitionEntity> created = new ArrayList<>();
+        UUID activeFacility = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Workflow catalog unavailable in active facility"));
+        if (!activeFacility.equals(facilityId)) {
+            throw new AccessDeniedException("Workflow catalog unavailable in active facility");
+        }
+        List<WorkflowTemplate> missing = new ArrayList<>();
         for (WorkflowTemplate t : ReusableWorkflowCatalog.allTemplates().values()) {
             Optional<WorkflowDefinitionEntity> existing = definitionRepo
                     .findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(facilityId, t.workflowCode());
-            if (existing.isEmpty()) {
-                WorkflowDefinitionEntity def = new WorkflowDefinitionEntity();
-                def.setFacilityId(facilityId);
-                def.setWorkflowCode(t.workflowCode());
-                def.setDomainCategory(t.domainCategory().name());
-                def.setVersionNumber(1);
-                def.setInitialStage(t.initialStage());
-                def.setAllowedTransitionsJson(toJson(t.allowedTransitions()));
-                def.setTerminalStagesCsv(String.join(",", t.terminalStages()));
-                def.setSlaMinutes(t.defaultSlaMinutes());
-                def.setActive(true);
-                created.add(definitionRepo.save(def));
+            if (existing.isPresent()) {
+                WorkflowDefinitionEntity def = existing.get();
+                if (!activeFacility.equals(def.getFacilityId())
+                        || !t.workflowCode().equals(def.getWorkflowCode()) || !def.isActive()) {
+                    throw new AccessDeniedException("Workflow catalog unavailable in active facility");
+                }
+            } else {
+                missing.add(t);
             }
+        }
+        List<WorkflowDefinitionEntity> created = new ArrayList<>();
+        for (WorkflowTemplate t : missing) {
+            WorkflowDefinitionEntity def = new WorkflowDefinitionEntity();
+            def.setFacilityId(facilityId);
+            def.setWorkflowCode(t.workflowCode());
+            def.setDomainCategory(t.domainCategory().name());
+            def.setVersionNumber(1);
+            def.setInitialStage(t.initialStage());
+            def.setAllowedTransitionsJson(toJson(t.allowedTransitions()));
+            def.setTerminalStagesCsv(String.join(",", t.terminalStages()));
+            def.setSlaMinutes(t.defaultSlaMinutes());
+            def.setActive(true);
+            created.add(definitionRepo.save(def));
         }
         return created;
     }
@@ -129,6 +146,11 @@ public class WorkflowOrchestrationService {
             Map<String, Set<String>> allowedTransitions,
             Set<String> terminalStages,
             int slaMinutes) {
+        UUID activeFacility = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Workflow definition unavailable in active facility"));
+        if (!activeFacility.equals(facilityId)) {
+            throw new AccessDeniedException("Workflow definition unavailable in active facility");
+        }
         if (slaMinutes <= 0) {
             throw new IllegalArgumentException("Workflow SLA minutes must be positive");
         }
@@ -136,6 +158,10 @@ public class WorkflowOrchestrationService {
         int nextVersion = definitionRepo
                 .findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(facilityId, normalizedCode)
                 .map(prev -> {
+                    if (!activeFacility.equals(prev.getFacilityId())
+                            || !normalizedCode.equals(prev.getWorkflowCode()) || !prev.isActive()) {
+                        throw new AccessDeniedException("Workflow definition unavailable in active facility");
+                    }
                     prev.setActive(false);
                     definitionRepo.save(prev);
                     return prev.getVersionNumber() + 1;
@@ -212,8 +238,7 @@ public class WorkflowOrchestrationService {
             String actorRole,
             String notes,
             Map<String, Object> metadata) {
-        WorkflowInstanceEntity inst = instanceRepo.findById(instanceId)
-                .orElseThrow(() -> new NoSuchElementException("Workflow instance not found: " + instanceId));
+        WorkflowInstanceEntity inst = requireScopedInstance(instanceId);
 
         if ("COMPLETED".equals(inst.getStatus()) || "CANCELLED".equals(inst.getStatus())) {
             throw new IllegalStateException("Workflow instance is already finalized with status " + inst.getStatus());
@@ -288,23 +313,80 @@ public class WorkflowOrchestrationService {
     }
 
     public List<WorkflowStepLogEntity> getAuditTimeline(UUID instanceId) {
-        return stepLogRepo.findByInstanceIdOrderByTransitionedAtAsc(instanceId);
+        WorkflowInstanceEntity inst = requireScopedInstance(instanceId);
+        List<WorkflowStepLogEntity> logs = stepLogRepo
+                .findByFacilityIdAndInstanceIdOrderByTransitionedAtAsc(inst.getFacilityId(), inst.getId());
+        for (WorkflowStepLogEntity log : logs) {
+            if (log == null || !inst.getFacilityId().equals(log.getFacilityId())
+                    || !inst.getId().equals(log.getInstanceId())) {
+                throw new AccessDeniedException("Workflow timeline unavailable in active facility");
+            }
+        }
+        return logs;
+    }
+
+    private WorkflowInstanceEntity requireScopedInstance(UUID instanceId) {
+        UUID facilityId = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Workflow instance unavailable in active facility"));
+        if (instanceId == null) {
+            throw new AccessDeniedException("Workflow instance unavailable in active facility");
+        }
+        WorkflowInstanceEntity inst = instanceRepo.findByIdAndFacilityId(instanceId, facilityId)
+                .orElseThrow(() -> new AccessDeniedException("Workflow instance unavailable in active facility"));
+        if (!facilityId.equals(inst.getFacilityId()) || !instanceId.equals(inst.getId())) {
+            throw new AccessDeniedException("Workflow instance unavailable in active facility");
+        }
+        return inst;
     }
 
     public List<WorkflowInstanceEntity> listActiveByFacility(UUID facilityId) {
-        return instanceRepo.findByFacilityIdAndStatusOrderBySlaDeadlineAtAsc(facilityId, "ACTIVE");
+        requireListingFacility(facilityId);
+        List<WorkflowInstanceEntity> instances =
+                instanceRepo.findByFacilityIdAndStatusOrderBySlaDeadlineAtAsc(facilityId, "ACTIVE");
+        for (WorkflowInstanceEntity instance : instances) {
+            if (instance == null || !facilityId.equals(instance.getFacilityId())
+                    || !"ACTIVE".equals(instance.getStatus())) {
+                throw new AccessDeniedException("Workflow listing unavailable in active facility");
+            }
+        }
+        return instances;
     }
 
     public List<WorkflowDefinitionEntity> listDefinitions(UUID facilityId) {
-        return definitionRepo.findByFacilityIdAndActiveTrueOrderByWorkflowCodeAsc(facilityId);
+        requireListingFacility(facilityId);
+        List<WorkflowDefinitionEntity> definitions =
+                definitionRepo.findByFacilityIdAndActiveTrueOrderByWorkflowCodeAsc(facilityId);
+        for (WorkflowDefinitionEntity definition : definitions) {
+            if (definition == null || !facilityId.equals(definition.getFacilityId()) || !definition.isActive()) {
+                throw new AccessDeniedException("Workflow listing unavailable in active facility");
+            }
+        }
+        return definitions;
+    }
+
+    private void requireListingFacility(UUID requestedFacility) {
+        UUID activeFacility = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Workflow listing unavailable in active facility"));
+        if (!activeFacility.equals(requestedFacility)) {
+            throw new AccessDeniedException("Workflow listing unavailable in active facility");
+        }
     }
 
     private ResolvedGraph resolveGraph(UUID facilityId, String workflowCode) {
+        UUID activeFacility = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Workflow graph unavailable in active facility"));
+        if (!activeFacility.equals(facilityId)) {
+            throw new AccessDeniedException("Workflow graph unavailable in active facility");
+        }
         String code = workflowCode.trim().toUpperCase(Locale.ROOT);
         Optional<WorkflowDefinitionEntity> custom = definitionRepo
                 .findTopByFacilityIdAndWorkflowCodeAndActiveTrueOrderByVersionNumberDesc(facilityId, code);
         if (custom.isPresent()) {
             WorkflowDefinitionEntity d = custom.get();
+            if (!activeFacility.equals(d.getFacilityId())
+                    || !code.equals(d.getWorkflowCode()) || !d.isActive()) {
+                throw new AccessDeniedException("Workflow graph unavailable in active facility");
+            }
             Map<String, Set<String>> map = parseTransitionsMap(d.getAllowedTransitionsJson());
             Set<String> terminals = new HashSet<>();
             for (String s : d.getTerminalStagesCsv().split(",")) {

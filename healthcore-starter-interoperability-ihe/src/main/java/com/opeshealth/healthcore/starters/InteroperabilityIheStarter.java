@@ -12,6 +12,11 @@ package com.opeshealth.healthcore.starters;
 import com.opeshealth.healthcore.hie.autoconfigure.HieInteropAutoConfiguration;
 import com.opeshealth.healthcore.hie.domain.HieEntities.IheDocumentEntity;
 import com.opeshealth.healthcore.hie.service.HieInteropService;
+import com.opeshealth.healthcore.hie.security.HieInteropSecurityConfiguration;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import com.opeshealth.healthcore.hie.service.HieInteropService.IheDocumentRepository;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
 import io.swagger.v3.oas.annotations.Operation;
@@ -28,10 +33,8 @@ import java.security.MessageDigest;
 import java.util.*;
 
 /**
- * End-to-end IHE (Integrating the Healthcare Enterprise) Profile Registry module
- * supporting IHE MHD (`ITI-65` / `ITI-67` DocumentReference metadata &amp; SHA-256
- * integrity verification), IHE PIXm (`ITI-83` Cross-Enterprise Patient Identifier
- * Cross-Reference), and IHE mCSD (`ITI-90` Care Services Discovery) backed by PostgreSQL.
+ * Local IHE-oriented document registry adapter and delegated PIXm lookup.
+ * A recorded digest is not proof of clinical provenance or IHE profile conformance.
  */
 @AutoConfiguration(after = HieInteropAutoConfiguration.class)
 public class InteroperabilityIheStarter {
@@ -47,12 +50,20 @@ public class InteroperabilityIheStarter {
             String documentPayloadContent
     ) {}
 
+    /** Trusted host policy verifies patient membership, actor authorization, document provenance,
+     * actual payload and profile metadata. No default implementation grants publication. */
+    @FunctionalInterface
+    public interface MhdPublicationAuthority {
+        boolean mayPublish(Authentication actor, UUID facilityId, IheMhdPublishSubmission submission);
+    }
+
     @Bean
     @ConditionalOnMissingBean
     public IheProfileRegistryService iheProfileRegistryService(
             HieInteropService hieInteropService,
-            IheDocumentRepository iheDocumentRepository) {
-        return new IheProfileRegistryService(hieInteropService, iheDocumentRepository);
+            IheDocumentRepository iheDocumentRepository,
+            ObjectProvider<MhdPublicationAuthority> authority) {
+        return new IheProfileRegistryService(hieInteropService, iheDocumentRepository, authority.getIfUnique());
     }
 
     @Bean
@@ -66,55 +77,71 @@ public class InteroperabilityIheStarter {
 
         private final HieInteropService hieInteropService;
         private final IheDocumentRepository iheDocumentRepository;
+        private final MhdPublicationAuthority publicationAuthority;
 
         public IheProfileRegistryService(
                 HieInteropService hieInteropService,
                 IheDocumentRepository iheDocumentRepository) {
+            this(hieInteropService, iheDocumentRepository, null);
+        }
+
+        public IheProfileRegistryService(
+                HieInteropService hieInteropService,
+                IheDocumentRepository iheDocumentRepository,
+                MhdPublicationAuthority publicationAuthority) {
+            this.publicationAuthority = publicationAuthority;
             this.hieInteropService = Objects.requireNonNull(hieInteropService, "HieInteropService is required");
             this.iheDocumentRepository = Objects.requireNonNull(iheDocumentRepository, "IheDocumentRepository is required");
         }
 
         /**
-         * Validates IHE MHD (Mobile access to Health Documents) ITI-65 required metadata
-         * attributes, computes the cryptographic SHA-256 document digest, and indexes the
+         * Screens local MHD publication metadata (not a complete ITI-65 conformance implementation),
+         * computes the SHA-256 digest of the stored UTF-8 bytes, and indexes the
          * {@link IheDocumentEntity} in PostgreSQL.
          */
         @Transactional
         @ClinicalAudit(action = "IHE_MHD_ITI65_PUBLISH", resourceType = "DocumentReference")
         public IheDocumentEntity validateAndPublishMhdDocument(IheMhdPublishSubmission submission) {
             Objects.requireNonNull(submission, "IheMhdPublishSubmission must not be null");
-            if (submission.patientId() == null) {
-                throw new IllegalArgumentException("IHE MHD ITI-65 requires a non-null patientId");
-            }
-            if (submission.typeLoincCode() == null || submission.typeLoincCode().isBlank()) {
-                throw new IllegalArgumentException("IHE MHD ITI-65 requires a LOINC typeCode (e.g., 34133-9 Summarization of Episode Note)");
-            }
-            if (submission.mimeType() == null || submission.mimeType().isBlank()) {
-                throw new IllegalArgumentException("IHE MHD ITI-65 requires a valid contentAttachment.contentType mimeType");
-            }
-
             UUID activeFacilityId = HieInteropService.requireTenantFacilityId();
-            HieInteropService.enforcePayloadFacilityMatchesTenant(submission.facilityId(), activeFacilityId);
-
-            String payload = submission.documentPayloadContent() != null ? submission.documentPayloadContent() : "";
-            String sha256 = computeSha256Hex(payload);
+            Authentication actor = SecurityContextHolder.getContext().getAuthentication();
+            if (!HieInteropSecurityConfiguration.hasAuthority(actor, "PERM_patient:read")
+                    || !(HieInteropSecurityConfiguration.hasAuthority(actor, "PERM_patient:write")
+                    || HieInteropSecurityConfiguration.hasAuthority(actor, "PERM_encounter:sign"))
+                    || !HieInteropSecurityConfiguration.extractAssignedFacilityId(actor)
+                        .filter(activeFacilityId::equals).isPresent()
+                    || !activeFacilityId.equals(submission.facilityId())) {
+                throw new AccessDeniedException("Verified facility and clinical write authority required");
+            }
+            if (submission.patientId() == null) {
+                throw new IllegalArgumentException("Patient identifier required");
+            }
+            String classCode = required(submission.classCode(), 128, "classCode");
+            String typeCode = required(submission.typeLoincCode(), 32, "typeLoincCode");
+            String formatCode = required(submission.formatCode(), 256, "formatCode");
+            String mimeType = required(submission.mimeType(), 80, "mimeType");
+            String repository = required(submission.repositoryUniqueId(), 256, "repositoryUniqueId");
+            String payload = submission.documentPayloadContent();
+            if (payload == null || payload.isBlank() || payload.length() > 1_048_576) {
+                throw new IllegalArgumentException("Nonempty bounded textual document required");
+            }
+            byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
+            if (bytes.length > 1_048_576) {
+                throw new IllegalArgumentException("Textual document exceeds local publication limit");
+            }
+            if (publicationAuthority == null
+                    || !publicationAuthority.mayPublish(actor, activeFacilityId, submission)) {
+                throw new AccessDeniedException("Trusted patient and document publication approval required");
+            }
 
             IheDocumentEntity doc = new IheDocumentEntity();
             doc.setFacilityId(activeFacilityId);
             doc.setPatientId(submission.patientId());
-            doc.setClassCode(submission.classCode() != null && !submission.classCode().isBlank()
-                    ? submission.classCode().trim()
-                    : "CLINICAL-SUMMARY");
-            doc.setTypeLoinc(submission.typeLoincCode().trim());
-            doc.setFormatCode(submission.formatCode() != null && !submission.formatCode().isBlank()
-                    ? submission.formatCode().trim()
-                    : "urn:ihe:pcc:ips:2020");
-            doc.setMimeType(submission.mimeType().trim());
-            doc.setRepositoryUniqueId(submission.repositoryUniqueId() != null && !submission.repositoryUniqueId().isBlank()
-                    ? submission.repositoryUniqueId().trim()
-                    : "urn:oid:2.16.840.1.113883.3.OPES.1");
-            doc.setSha256Hash(sha256);
-            doc.setStatus("CURRENT");
+            doc.setDocumentTypeLoinc(typeCode);
+            doc.setTitle("MHD document");
+            doc.setContentType(mimeType);
+            doc.setContentUrlOrBase64(Base64.getEncoder().encodeToString(bytes));
+            doc.recordMhdMetadata(classCode, formatCode, repository, computeSha256Hex(payload));
 
             return iheDocumentRepository.save(doc);
         }
@@ -125,6 +152,14 @@ public class InteroperabilityIheStarter {
         @Transactional(readOnly = true)
         public Map<String, Object> queryPixmCrossReference(UUID patientId, String targetSystem) {
             return hieInteropService.ihePixmLookup(patientId, targetSystem);
+        }
+
+        private static String required(String value, int max, String field) {
+            if (value == null || value.isBlank() || value.trim().length() > max
+                    || !value.equals(value.trim())) {
+                throw new IllegalArgumentException("Missing or invalid " + field);
+            }
+            return value;
         }
 
         private static String computeSha256Hex(String content) {
@@ -139,7 +174,7 @@ public class InteroperabilityIheStarter {
 
     @RestController
     @RequestMapping("/api/v1/ihe")
-    @Tag(name = "IHE PIXm, PDQm, MHD & mCSD Profiles", description = "IHE ITI-65 MHD DocumentReference publication with SHA-256 verification and ITI-83 PIXm identifier lookup")
+    @Tag(name = "IHE PIXm, PDQm, MHD & mCSD Profiles", description = "Local MHD document indexing with SHA-256 digest and delegated PIXm lookup; profile conformance not established")
     public static class IheProfileRegistryController {
 
         private final IheProfileRegistryService iheProfileRegistryService;
@@ -150,7 +185,7 @@ public class InteroperabilityIheStarter {
 
         @PostMapping("/mhd/validate-and-publish")
         @PreAuthorize("hasAuthority('PERM_patient:read') and (hasAuthority('PERM_patient:write') or hasAuthority('PERM_encounter:sign'))")
-        @Operation(summary = "Validate IHE MHD ITI-65 DocumentReference metadata, compute SHA-256 digest, and persist (tenant-scoped)")
+        @Operation(summary = "Screen authorized local MHD metadata, compute SHA-256 digest, and persist (tenant-scoped)")
         public IheDocumentEntity publishMhdDocument(@RequestBody IheMhdPublishSubmission submission) {
             return iheProfileRegistryService.validateAndPublishMhdDocument(submission);
         }

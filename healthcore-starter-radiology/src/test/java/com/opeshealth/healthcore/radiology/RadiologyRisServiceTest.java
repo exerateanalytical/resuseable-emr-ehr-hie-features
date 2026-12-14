@@ -18,6 +18,11 @@ import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.http.HttpStatus;
+import java.util.List;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.util.Optional;
@@ -43,11 +48,14 @@ class RadiologyRisServiceTest {
         service = new RadiologyRisService(worklistRepo, reportRepo, auditService);
         facilityId = UUID.randomUUID();
         FacilityContext.setFacilityId(facilityId);
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("synthetic-authenticated-subject", null, List.of()));
     }
 
     @AfterEach
     void tearDown() {
         FacilityContext.clear();
+        SecurityContextHolder.clearContext();
     }
 
     @Test
@@ -96,5 +104,78 @@ class RadiologyRisServiceTest {
         assertTrue(acked.isCriticalAcknowledged());
         assertEquals("dr-er-1", acked.getAcknowledgedBy());
         assertNotNull(acked.getAcknowledgedAt());
+        verify(auditService).recordEvent(facilityId.toString(), "synthetic-authenticated-subject", null,
+                "RIS_MWL_SCHEDULED", "RadiologyRis", exam.getAccessionNumber(), exam.getPatientId(),
+                "PENDING_COMMIT", "modality=CT stat=true", "internal");
+        verify(auditService).recordEvent(facilityId.toString(), "synthetic-authenticated-subject", null,
+                "RIS_CRITICAL_FINDING_ACKNOWLEDGED", "RadiologyRis", report.getAccessionNumber(), report.getPatientId(),
+                "PENDING_COMMIT", "critical=true", "internal");
+
+        var originalTime = acked.getAcknowledgedAt();
+        var originalNotes = acked.getReadbackNotes();
+        clearInvocations(reportRepo, auditService);
+        ResponseStatusException conflict = assertThrows(ResponseStatusException.class, () ->
+                service.acknowledgeCriticalFinding(report.getId(), new AcknowledgeCriticalRequest("other", "replacement")));
+        assertEquals(HttpStatus.CONFLICT, conflict.getStatusCode());
+        assertEquals("dr-er-1", acked.getAcknowledgedBy());
+        assertEquals(originalTime, acked.getAcknowledgedAt());
+        assertEquals(originalNotes, acked.getReadbackNotes());
+        verify(reportRepo, never()).save(any());
+        verifyNoInteractions(auditService);
+    }
+
+    @Test
+    void rejectsUnauthenticatedMutationBeforeRepositoryAccess() {
+        SecurityContextHolder.clearContext();
+        assertThrows(AccessDeniedException.class, () ->
+                service.updateMpps(UUID.randomUUID(), new MppsUpdateRequest("COMPLETED", "tech", 1, 1)));
+        verifyNoInteractions(worklistRepo, reportRepo, auditService);
+    }
+
+    @Test
+    void rejectsForeignWorklistAndReportBeforeMutation() {
+        ModalityWorklistEntity exam = new ModalityWorklistEntity();
+        exam.setFacilityId(UUID.randomUUID());
+        exam.setPatientId(UUID.randomUUID());
+        when(worklistRepo.findByIdAndFacilityId(exam.getId(), facilityId)).thenReturn(Optional.of(exam));
+        assertThrows(AccessDeniedException.class, () ->
+                service.updateMpps(exam.getId(), new MppsUpdateRequest("COMPLETED", "tech", 1, 1)));
+        assertEquals("SCHEDULED", exam.getMppsStatus());
+
+        RadiologyReportEntity report = new RadiologyReportEntity();
+        report.setFacilityId(UUID.randomUUID());
+        report.setPatientId(UUID.randomUUID());
+        report.setCriticalFinding(true);
+        when(reportRepo.findByIdAndFacilityId(report.getId(), facilityId)).thenReturn(Optional.of(report));
+        assertThrows(AccessDeniedException.class, () ->
+                service.acknowledgeCriticalFinding(report.getId(), new AcknowledgeCriticalRequest("clinician", "readback")));
+        assertFalse(report.isCriticalAcknowledged());
+        verify(worklistRepo, never()).save(any());
+        verify(reportRepo, never()).save(any());
+        verifyNoInteractions(auditService);
+    }
+
+    @Test
+    void rejectsAmendmentOfAnotherExamInSameFacility() {
+        ModalityWorklistEntity exam = new ModalityWorklistEntity();
+        exam.setFacilityId(facilityId);
+        exam.setPatientId(UUID.randomUUID());
+        exam.setStudyInstanceUid("1.2.3");
+        exam.setAccessionNumber("SYNTHETIC-EXAM");
+        exam.setMppsStatus("COMPLETED");
+        RadiologyReportEntity prior = new RadiologyReportEntity();
+        prior.setFacilityId(facilityId);
+        prior.setPatientId(exam.getPatientId());
+        prior.setWorklistItemId(UUID.randomUUID());
+        prior.setStudyInstanceUid(exam.getStudyInstanceUid());
+        prior.setAccessionNumber(exam.getAccessionNumber());
+        when(worklistRepo.findByIdAndFacilityId(exam.getId(), facilityId)).thenReturn(Optional.of(exam));
+        when(reportRepo.findByIdAndFacilityId(prior.getId(), facilityId)).thenReturn(Optional.of(prior));
+        ResponseStatusException conflict = assertThrows(ResponseStatusException.class, () ->
+                service.signReport(new SignRadiologyReportRequest(exam.getId(), "Synthetic findings",
+                        "Synthetic impression", "rad", false, null, prior.getId())));
+        assertEquals(HttpStatus.CONFLICT, conflict.getStatusCode());
+        verify(reportRepo, never()).save(any());
+        verifyNoInteractions(auditService);
     }
 }

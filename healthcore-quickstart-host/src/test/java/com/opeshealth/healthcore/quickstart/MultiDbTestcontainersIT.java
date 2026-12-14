@@ -65,6 +65,34 @@ class MultiDbTestcontainersIT {
             int countAfterUpgrade = assertLiquibaseTablesAndChangelogCount(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
             assertEquals(countAfterInstall, countAfterUpgrade, "Upgrade re-run must remain idempotent");
 
+            // Verify real PostgreSQL persistence of the longest transport state after migration.
+            try (Connection conn = DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword())) {
+                conn.setAutoCommit(false);
+                java.util.UUID id = java.util.UUID.randomUUID();
+                try (var insert = conn.prepareStatement(
+                        "INSERT INTO hc_telemedicine_sessions (id, facility_id, patient_id, clinician_id, "
+                        + "signaling_room_token, low_bandwidth_audio_mode, status, started_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)")) {
+                    insert.setObject(1, id);
+                    insert.setObject(2, java.util.UUID.randomUUID());
+                    insert.setObject(3, java.util.UUID.randomUUID());
+                    insert.setString(4, "synthetic-clinician");
+                    insert.setString(5, "synthetic-room-reference");
+                    insert.setBoolean(6, true);
+                    insert.setString(7, "ASYNC_STORE_AND_FORWARD_2G");
+                    assertEquals(1, insert.executeUpdate());
+                }
+                try (var select = conn.prepareStatement(
+                        "SELECT status FROM hc_telemedicine_sessions WHERE id = ?")) {
+                    select.setObject(1, id);
+                    try (ResultSet rs = select.executeQuery()) {
+                        assertTrue(rs.next());
+                        assertEquals("ASYNC_STORE_AND_FORWARD_2G", rs.getString(1));
+                    }
+                }
+                conn.rollback();
+            }
+
             // 3. PostgreSQL runtime advisory lock & SKIP LOCKED outbox concurrency check
             try (Connection conn = DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
                  Statement st = conn.createStatement()) {

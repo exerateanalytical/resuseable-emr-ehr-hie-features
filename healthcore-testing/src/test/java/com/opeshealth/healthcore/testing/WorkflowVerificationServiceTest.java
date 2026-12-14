@@ -146,11 +146,13 @@ class WorkflowVerificationServiceTest {
                 new PacuDischargeDecision(UUID.randomUUID(), UUID.randomUUID(), 10, true, "ELIGIBLE", "Cleared for ward"));
 
         // Patient Portal
-        when(portal.listPatientThreads(eq(facId), anyString(), any())).thenReturn(List.of(mock(PortalMessageThreadEntity.class)));
+        PortalMessageThreadEntity thread = mock(PortalMessageThreadEntity.class);
+        when(portal.listPatientThreads(eq(facId), anyString(), any())).thenReturn(List.of(thread));
 
         // Integration Ops
         PartnerConformanceProfileEntity partner1 = mock(PartnerConformanceProfileEntity.class);
-        when(partner1.getId()).thenReturn(UUID.randomUUID());
+        UUID partner1Id = UUID.randomUUID();
+        when(partner1.getId()).thenReturn(partner1Id);
         PartnerConformanceProfileEntity partner2 = mock(PartnerConformanceProfileEntity.class);
         when(partner2.getId()).thenReturn(UUID.randomUUID());
         when(intOps.upsertPartnerProfile(any(), anyString())).thenReturn(partner1, partner2);
@@ -161,7 +163,7 @@ class WorkflowVerificationServiceTest {
         });
         when(intOps.listPartners()).thenReturn(List.of(partner1, partner2));
         when(intOps.getPartnerHealthSummaries()).thenReturn(List.of(
-                new PartnerHealthSummary(partner1.getId(), "ISO-NAT-HIE-FHIR", "HIE", "FHIR_R4", "CLOSED", 0, 1, 1, 0)));
+                new PartnerHealthSummary(partner1Id, "ISO-NAT-HIE-FHIR", "HIE", "FHIR_R4", "CLOSED", 0, 1, 1, 0)));
 
         // Analytics
         ClinicalQualityMeasureEntity measure = mock(ClinicalQualityMeasureEntity.class);

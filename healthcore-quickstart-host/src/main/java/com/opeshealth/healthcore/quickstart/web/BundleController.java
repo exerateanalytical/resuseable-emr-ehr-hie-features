@@ -11,7 +11,8 @@ package com.opeshealth.healthcore.quickstart.web;
 
 import com.opeshealth.healthcore.quickstart.service.BundleService;
 import com.opeshealth.healthcore.quickstart.service.BundleService.BundleExecutionResult;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.headers.Header;
 import io.swagger.v3.oas.annotations.media.Content;
@@ -80,9 +81,12 @@ public class BundleController {
             @RequestParam(required = false) UUID facilityId,
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @RequestBody String fhirBundleJson) {
-        UUID scopedFacility = facilityId != null
-                ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+        UUID scopedFacility = FacilityContext.getFacilityId().orElseThrow(() ->
+                new AccessDeniedException("Active facility context required for FHIR Bundle"));
+        if ((facilityId != null && !scopedFacility.equals(facilityId))
+                || (headerFacilityId != null && !scopedFacility.equals(headerFacilityId))) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
 
         BundleExecutionResult result = bundleService.processBundleWithSummary(scopedFacility, fhirBundleJson);
         ResponseEntity.BodyBuilder builder = ResponseEntity.ok()

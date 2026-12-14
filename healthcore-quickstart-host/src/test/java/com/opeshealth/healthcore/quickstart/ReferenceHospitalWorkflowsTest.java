@@ -40,6 +40,8 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.math.BigDecimal;
@@ -115,10 +117,11 @@ class ReferenceHospitalWorkflowsTest {
         Map<UUID, ScheduledAppointmentEntity> appts = new HashMap<>();
         when(calRepo.save(any())).thenAnswer(inv -> { ResourceCalendarEntity c = inv.getArgument(0); cals.put(c.getId(), c); return c; });
         when(calRepo.findByIdAndFacilityId(any(), eq(facilityId))).thenAnswer(inv -> Optional.ofNullable(cals.get(inv.getArgument(0))));
-        when(apptRepo.findOverlapping(any(), any(), any(), any())).thenReturn(List.of());
+        when(apptRepo.findOverlappingBookings(eq(facilityId), any(UUID.class), anyCollection(),
+                any(Instant.class), any(Instant.class))).thenReturn(List.of());
         when(apptRepo.save(any())).thenAnswer(inv -> { ScheduledAppointmentEntity a = inv.getArgument(0); appts.put(a.getId(), a); return a; });
         when(apptRepo.findByIdAndFacilityId(any(), eq(facilityId))).thenAnswer(inv -> Optional.ofNullable(appts.get(inv.getArgument(0))));
-        when(apptRepo.countByFacilityIdAndDepartmentCodeAndScheduledStartBetween(eq(facilityId), anyString(), any(), any())).thenReturn(0L);
+        when(apptRepo.findMaxQueueTokenForDepartmentSince(eq(facilityId), eq("OPD-MED"), any(Instant.class))).thenReturn(3);
 
         SchedulingService scheduling = new SchedulingService(calRepo, typeRepo, apptRepo, waitRepo, auditService);
         ResourceCalendarEntity cal = scheduling.createCalendar(facilityId, new CreateCalendarRequest(
@@ -128,6 +131,13 @@ class ReferenceHospitalWorkflowsTest {
                 cal.getId(), null, patient.getId(), "CONSULT", start, start.plus(Duration.ofMinutes(20)), "Fever"), "reception-1");
         ScheduledAppointmentEntity checkedIn = scheduling.checkIn(facilityId, booked.getId());
         assertEquals(AppointmentStatus.CHECKED_IN, checkedIn.getStatus());
+        assertEquals(4, checkedIn.getQueueTokenNumber());
+        assertNotNull(checkedIn.getCheckedInAt());
+        verify(apptRepo).findOverlappingBookings(eq(facilityId), eq(cal.getId()),
+                eq(Set.of(AppointmentStatus.BOOKED, AppointmentStatus.CHECKED_IN, AppointmentStatus.IN_PROGRESS)),
+                eq(start), eq(start.plus(Duration.ofMinutes(20))));
+        verify(apptRepo).findMaxQueueTokenForDepartmentSince(eq(facilityId), eq("OPD-MED"), any(Instant.class));
+        assertThrows(AccessDeniedException.class, () -> scheduling.checkIn(UUID.randomUUID(), booked.getId()));
 
         // 3. Pharmacy FEFO dispense
         PharmacyLisService.MedicationBatchRepository batchRepo = mock(PharmacyLisService.MedicationBatchRepository.class);
@@ -161,9 +171,11 @@ class ReferenceHospitalWorkflowsTest {
         when(acctRepo.findByFacilityIdAndPatientId(facilityId, patient.getId()))
                 .thenAnswer(inv -> accounts.values().stream().filter(a -> a.getPatientId().equals(patient.getId())).findFirst());
         when(acctRepo.save(any())).thenAnswer(inv -> { PatientAccountEntity a = inv.getArgument(0); accounts.put(a.getId(), a); return a; });
-        when(ledgerRepo.findByAccountIdAndReferenceCode(any(), anyString())).thenReturn(List.of());
         when(ledgerRepo.save(any())).thenAnswer(inv -> { LedgerEntryEntity e = inv.getArgument(0); postedEntries.add(e); return e; });
-        when(ledgerRepo.findByAccountIdOrderByPostedAtAsc(any())).thenReturn(postedEntries);
+        when(ledgerRepo.findByAccountIdOrderByPostedAtAsc(any(UUID.class))).thenAnswer(inv -> {
+            UUID accountId = inv.getArgument(0);
+            return postedEntries.stream().filter(entry -> accountId.equals(entry.getAccountId())).toList();
+        });
 
         UhcBillingService billing = new UhcBillingService(
                 acctRepo, ledgerRepo, mock(UhcBillingService.CbhiPolicyRepository.class),
@@ -172,8 +184,21 @@ class ReferenceHospitalWorkflowsTest {
 
         billing.postCharge(facilityId, patient.getId(), 15000L, "XAF", "INV-OPD-101", "OPD visit + Amoxicillin");
         UhcBillingService.AccountReconciliationReport report = billing.generateAccountReconciliationReport(facilityId, patient.getId());
-        assertTrue(report.balanced());
+        assertTrue(report.doubleEntryBalanced());
         assertEquals(15000L, report.accountBalanceMinor());
+        assertEquals(15000L, report.totalDebitsMinor());
+        assertEquals(15000L, report.totalCreditsMinor());
+        assertEquals(2, report.entryCount());
+        assertEquals(2, postedEntries.size());
+        assertNotNull(postedEntries.getFirst().getJournalBatchId());
+        assertEquals(postedEntries.getFirst().getJournalBatchId(), postedEntries.getLast().getJournalBatchId());
+        assertTrue(postedEntries.stream().allMatch(entry -> report.accountId().equals(entry.getAccountId())
+                && "XAF".equals(entry.getCurrency()) && "INV-OPD-101".equals(entry.getReferenceCode())));
+        assertTrue(postedEntries.stream().anyMatch(entry -> "DEBIT".equals(entry.getEntryType())
+                && UhcBillingService.GL_PATIENT_AR.equals(entry.getAccountCode())));
+        assertTrue(postedEntries.stream().anyMatch(entry -> "CREDIT".equals(entry.getEntryType())
+                && UhcBillingService.GL_CLINICAL_REVENUE.equals(entry.getAccountCode())));
+        verify(ledgerRepo, times(2)).save(any(LedgerEntryEntity.class));
     }
 
     @Test
@@ -227,14 +252,53 @@ class ReferenceHospitalWorkflowsTest {
         when(dischRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
         EmergencyNursingService nursing = new EmergencyNursingService(edRepo, assignRepo, news2Repo, dischRepo, auditService);
-        NursingAssignmentEntity assignment = nursing.assignNurseToPatient(
-                new NurseAssignmentRequest("WARD-A", "A-04", patientId, "rn-ward-1", "DAY", 6));
-        assertEquals("WARD-A", assignment.getWardCode());
+        NurseAssignmentRequest assignmentRequest = new NurseAssignmentRequest(
+                "WARD-A", "A-04", patientId, "rn-ward-1", "DAY", 6);
+        News2RecordingRequest observationRequest = new News2RecordingRequest(
+                patientId, encounterId, 26, 90, true, 88, 128, 39.2, "A", "rn-ward-1");
+        DischargeReadinessRequest readinessRequest = new DischargeReadinessRequest(
+                patientId, encounterId, true, true, true, true, true, "dr.ngono");
 
-        News2ObservationEntity obs = nursing.recordNews2Observation(
-                new News2RecordingRequest(patientId, encounterId, 26, 90, true, 88, 128, 39.2, "A", "rn-ward-1"));
+        // A payload's nurse/clinician identifier is not authentication.
+        assertThrows(AccessDeniedException.class, () -> nursing.assignNurseToPatient(assignmentRequest));
+        assertThrows(AccessDeniedException.class, () -> nursing.recordNews2Observation(observationRequest));
+        assertThrows(AccessDeniedException.class, () -> nursing.updateDischargeReadiness(readinessRequest));
+        verifyNoInteractions(assignRepo, news2Repo, dischRepo, auditService);
+
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                "synthetic-charge-nurse", null, List.of(new SimpleGrantedAuthority("PERM_facility:manage"),
+                new SimpleGrantedAuthority("PERM_patient:write"))));
+        FacilityContext.clear();
+        try {
+            assertThrows(AccessDeniedException.class, () -> nursing.assignNurseToPatient(assignmentRequest));
+            assertThrows(AccessDeniedException.class, () -> nursing.recordNews2Observation(observationRequest));
+            assertThrows(AccessDeniedException.class, () -> nursing.updateDischargeReadiness(readinessRequest));
+            verifyNoInteractions(assignRepo, news2Repo, dischRepo, auditService);
+        } finally {
+            FacilityContext.setFacilityId(facilityId);
+        }
+        NursingAssignmentEntity assignment = nursing.assignNurseToPatient(assignmentRequest);
+        assertEquals("WARD-A", assignment.getWardCode());
+        assertEquals(facilityId, assignment.getFacilityId());
+        assertEquals(patientId, assignment.getPatientId());
+        assertEquals("rn-ward-1", assignment.getNurseId());
+        verify(assignRepo).countByFacilityIdAndNurseIdAndActiveFlagTrue(facilityId, "rn-ward-1");
+        verify(auditService).recordEvent(facilityId.toString(), "synthetic-charge-nurse", null,
+                "NURSING_ASSIGNMENT_CREATED", "EmergencyNursing", assignment.getId().toString(), patientId,
+                "PENDING_COMMIT", "ward=WARD-A bed=A-04", "internal");
+
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                "synthetic-bedside-nurse", null, List.of(new SimpleGrantedAuthority("PERM_patient:write"))));
+        News2ObservationEntity obs = nursing.recordNews2Observation(observationRequest);
         assertTrue(obs.isEscalationRequired());
         assertTrue(obs.getTotalScore() >= 7);
+        assertEquals("HIGH", obs.getRiskBand());
+        assertEquals(facilityId, obs.getFacilityId());
+        assertEquals(patientId, obs.getPatientId());
+        assertEquals(encounterId, obs.getEncounterId());
+        verify(auditService).recordEvent(facilityId.toString(), "synthetic-bedside-nurse", null,
+                "NEWS2_ESCALATION_TRIGGERED", "EmergencyNursing", obs.getId().toString(), patientId,
+                "PENDING_COMMIT", "score=" + obs.getTotalScore() + " riskBand=HIGH", "internal");
 
         // 3. 5-Rights Barcode eMAR Administration
         ClinicalOrderEntity medOrder = new ClinicalOrderEntity();
@@ -259,11 +323,34 @@ class ReferenceHospitalWorkflowsTest {
         assertNotNull(emr.administerMedicationFiveRights(mar));
 
         // 4. 5-Gate Discharge Readiness Checklist + Discharge Bed Release
-        DischargeReadinessEntity ready = nursing.updateDischargeReadiness(
-                new DischargeReadinessRequest(patientId, encounterId, true, true, true, true, true, "dr.ngono"));
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                "synthetic-discharge-clinician", null, List.of(new SimpleGrantedAuthority("PERM_encounter:sign"))));
+        DischargeReadinessEntity incomplete = nursing.updateDischargeReadiness(
+                new DischargeReadinessRequest(patientId, encounterId, true, true, true, false, true, "dr.ngono"));
+        assertFalse(incomplete.isReadyForDischarge());
+        assertTrue(bed.isOccupied());
+        when(dischRepo.findByFacilityIdAndEncounterId(facilityId, encounterId)).thenReturn(Optional.of(incomplete));
+        DischargeReadinessEntity ready = nursing.updateDischargeReadiness(readinessRequest);
+        assertSame(incomplete, ready);
         assertTrue(ready.isReadyForDischarge());
+        assertEquals(facilityId, ready.getFacilityId());
+        assertEquals(patientId, ready.getPatientId());
+        assertEquals(encounterId, ready.getEncounterId());
+        verify(auditService).recordEvent(facilityId.toString(), "synthetic-discharge-clinician", null,
+                "DISCHARGE_READINESS_UPDATED", "EmergencyNursing", encounterId.toString(), patientId,
+                "PENDING_COMMIT", "ready=false", "internal");
+        verify(auditService).recordEvent(facilityId.toString(), "synthetic-discharge-clinician", null,
+                "DISCHARGE_READINESS_UPDATED", "EmergencyNursing", encounterId.toString(), patientId,
+                "PENDING_COMMIT", "ready=true", "internal");
+        verify(assignRepo, times(1)).save(any(NursingAssignmentEntity.class));
+        verify(news2Repo, times(1)).save(any(News2ObservationEntity.class));
+        verify(dischRepo, times(2)).save(any(DischargeReadinessEntity.class));
 
+        when(admRepo.findByIdAndFacilityId(admission.getId(), facilityId)).thenReturn(Optional.of(admission));
+        when(bedRepo.findByIdAndFacilityId(bed.getId(), facilityId)).thenReturn(Optional.of(bed));
         emr.dischargePatient(admission.getId(), "HOME_IMPROVED", "Completed IV antibiotics", LocalDate.now().plusDays(7));
+        verify(admRepo).findByIdAndFacilityId(admission.getId(), facilityId);
+        verify(bedRepo).findByIdAndFacilityId(bed.getId(), facilityId);
         assertFalse(bed.isOccupied());
     }
 
@@ -303,7 +390,8 @@ class ReferenceHospitalWorkflowsTest {
         when(uSpecRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
         when(uResRepo.save(any())).thenAnswer(inv -> { ClinicalResultEntity r = inv.getArgument(0); resStore.put(r.getId(), r); return r; });
         when(uResRepo.findByIdAndFacilityId(any(), eq(facilityId))).thenAnswer(inv -> Optional.ofNullable(resStore.get(inv.getArgument(0))));
-        when(uReflexRepo.findByFacilityIdAndTriggerResultCodeAndTriggerAbnormalFlagAndActiveTrue(any(), any(), any())).thenReturn(List.of());
+        when(uReflexRepo.findByFacilityIdAndTriggerResultCodeAndTriggerFlagAndActiveTrue(
+                facilityId, "2823-3", AbnormalFlag.CRITICAL_HIGH)).thenReturn(List.of());
 
         UnifiedOrdersResultsService orders = new UnifiedOrdersResultsService(
                 mock(OrderSetRepository.class), uOrderRepo, uSpecRepo, uResRepo, uReflexRepo, auditService);
@@ -315,12 +403,26 @@ class ReferenceHospitalWorkflowsTest {
         ClinicalResultEntity kRes = orders.enterResult(facilityId, new EnterResultRequest(
                 kOrder.getId(), "2823-3", "Serum Potassium", new BigDecimal("6.6"), null,
                 "mmol/L", "3.5-5.1", AbnormalFlag.CRITICAL_HIGH), "lab.tech1");
-        orders.verifyResult(facilityId, kRes.getId(), "lab.director");
+        VerificationOutcome verified = orders.verifyResult(facilityId, kRes.getId(), "lab.director");
+        assertSame(kRes, verified.verifiedResult());
+        assertEquals(ResultStatus.FINAL, kRes.getStatus());
+        assertEquals(OrderStatus.VERIFIED, kOrder.getStatus());
+        assertTrue(verified.triggeredReflexOrders().isEmpty());
+        verify(uReflexRepo).findByFacilityIdAndTriggerResultCodeAndTriggerFlagAndActiveTrue(
+                facilityId, "2823-3", AbnormalFlag.CRITICAL_HIGH);
         assertTrue(kRes.isCriticalAckRequired());
+        assertThrows(AccessDeniedException.class, () -> orders.acknowledgeCriticalResult(
+                UUID.randomUUID(), kRes.getId(), "synthetic-other-facility", "Wrong facility"));
+        assertNull(kRes.getCriticalAckAt());
 
         ClinicalResultEntity acked = orders.acknowledgeCriticalResult(
                 facilityId, kRes.getId(), "dr.ngono", "Verbal read-back confirmed: K+ 6.6 mmol/L; IV calcium gluconate ordered");
         assertNotNull(acked.getCriticalAckAt());
+        assertEquals("dr.ngono", acked.getCriticalAckBy());
+        Instant acknowledgedAt = acked.getCriticalAckAt();
+        assertThrows(IllegalStateException.class, () -> orders.acknowledgeCriticalResult(
+                facilityId, kRes.getId(), "another-clinician", "Repeated acknowledgment"));
+        assertEquals(acknowledgedAt, acked.getCriticalAckAt());
         assertEquals("dr.ngono", acked.getCriticalAckBy());
     }
 
@@ -355,10 +457,14 @@ class ReferenceHospitalWorkflowsTest {
         block.setGivenMetaphone(FellegiSunterMatcher.phoneticKey("Jean"));
         block.setBirthYear(1975);
 
-        when(phoneticRepo.findByFamilyMetaphoneAndBirthYearBetween(anyString(), anyInt(), anyInt())).thenReturn(List.of(block));
-        when(patientRepo.findByIdIn(List.of(p1.getId()))).thenReturn(List.of(p1));
-        when(patientRepo.findById(p1.getId())).thenReturn(Optional.of(p1));
-        when(patientRepo.findById(p2.getId())).thenReturn(Optional.of(p2));
+        p1.setActive(true);
+        p1.setGoldenRecord(true);
+        when(phoneticRepo.findByFacilityAndFamilyMetaphoneAndBirthYearBetween(
+                facilityId, FellegiSunterMatcher.phoneticKey("Fotso"), 1973, 1977)).thenReturn(List.of(block));
+        when(patientRepo.findByFacilityIdAndIdInAndActiveTrueAndGoldenRecordTrue(
+                facilityId, List.of(p1.getId()))).thenReturn(List.of(p1));
+        when(patientRepo.findByIdAndFacilityId(p1.getId(), facilityId)).thenReturn(Optional.of(p1));
+        when(patientRepo.findByIdAndFacilityId(p2.getId(), facilityId)).thenReturn(Optional.of(p2));
         when(patientRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
         when(mergeRepo.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
@@ -371,12 +477,16 @@ class ReferenceHospitalWorkflowsTest {
         assertEquals(1, candidates.size());
         assertTrue(candidates.getFirst().score() >= 0.85);
 
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                "him.officer", null, List.of(new SimpleGrantedAuthority("PERM_patient:write"))));
         PatientMergeHistoryEntity merged = mpi.mergePatients(facilityId, p2.getId(), p1.getId(), "him.officer", "Duplicate registration");
         assertFalse(p2.isGoldenRecord());
         assertEquals(p1.getId(), p2.getSurvivingPatientId());
         verify(publisher).publishEvent(any(PatientMergedApplicationEvent.class));
 
-        when(mergeRepo.findById(merged.getId())).thenReturn(Optional.of(merged));
+        when(mergeRepo.findByIdAndFacilityId(merged.getId(), facilityId)).thenReturn(Optional.of(merged));
+        SecurityContextHolder.getContext().setAuthentication(new UsernamePasswordAuthenticationToken(
+                "him.lead", null, List.of(new SimpleGrantedAuthority("PERM_patient:write"))));
         mpi.unmergePatients(merged.getId(), "him.lead", "Verified distinct patients");
         assertTrue(p2.isGoldenRecord());
         verify(publisher).publishEvent(any(PatientUnmergedApplicationEvent.class));

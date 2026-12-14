@@ -39,7 +39,7 @@ import java.util.UUID;
 @RestController
 @RequestMapping("/api/v1/clearinghouse")
 @Tag(name = "Payer Clearinghouse, EDI X12 (837 / 835) & Denial Appeals",
-        description = "Pre-submission claim scrubbing, EDI X12 837P/837I generation, EDI 835 remittance reconciliation, FHIR ExplanationOfBenefit, and CARC/RARC denial appeal workflows")
+        description = "Clearinghouse contract; operations return 503 until authenticated payer transport and durable evidence storage are available")
 public class PayerClearinghouseController {
 
     private final PayerClearinghouseService clearinghouseService;
@@ -49,21 +49,21 @@ public class PayerClearinghouseController {
     }
 
     @PostMapping(value = "/claims", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
-    @Operation(summary = "Scrub a healthcare claim and generate an EDI X12 837P/837I submission")
+    @Operation(summary = "Request claim submission (unavailable without verified clearinghouse integration)")
     public ResponseEntity<ClearinghouseClaimRecord> submitClaim(
             @RequestBody ClaimSubmissionRequest request) {
         return ResponseEntity.status(201).body(clearinghouseService.scrubAndSubmitClaim(request));
     }
 
     @PostMapping(value = "/remittances/835", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
-    @Operation(summary = "Reconcile an EDI X12 835 remittance and generate a FHIR ExplanationOfBenefit")
+    @Operation(summary = "Request remittance reconciliation (requires authoritative payer evidence)")
     public ResponseEntity<ClearinghouseClaimRecord> reconcileRemittance(
             @RequestBody Edi835RemittanceRequest remittance) {
         return ResponseEntity.ok(clearinghouseService.reconcileEdi835Remittance(remittance));
     }
 
     @PostMapping(value = "/claims/{claimId}/appeal", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
-    @Operation(summary = "File a clinical denial appeal on a rejected or denied claim")
+    @Operation(summary = "Request a denial appeal (requires authoritative claim history)")
     public ResponseEntity<ClearinghouseClaimRecord> appealClaim(
             @PathVariable("claimId") UUID claimId,
             @RequestBody ClaimAppealRequest appealRequest) {
@@ -71,7 +71,7 @@ public class PayerClearinghouseController {
     }
 
     @GetMapping(value = "/claims", produces = MediaType.APPLICATION_JSON_VALUE)
-    @Operation(summary = "List clearinghouse claims optionally filtered by status")
+    @Operation(summary = "Request authoritative clearinghouse claim history")
     public ResponseEntity<List<ClearinghouseClaimRecord>> listClaims(
             @RequestParam(value = "status", required = false) String status) {
         return ResponseEntity.ok(clearinghouseService.listClaimsByStatus(status));

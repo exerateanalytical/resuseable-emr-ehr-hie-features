@@ -10,7 +10,8 @@
 package com.opeshealth.healthcore.quickstart.service;
 
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -138,7 +139,9 @@ public class PharmacogenomicsCdsService {
     );
 
     private final FhirAuditLoggingService fhirAuditLoggingService;
-    private final Map<UUID, Map<String, PatientPgxGeneProfile>> profilesByPatient = new ConcurrentHashMap<>();
+    private record PatientScope(UUID facilityId, UUID patientId) {}
+
+    private final Map<PatientScope, Map<String, PatientPgxGeneProfile>> profilesByPatient = new ConcurrentHashMap<>();
 
     @Autowired
     public PharmacogenomicsCdsService(
@@ -172,7 +175,7 @@ public class PharmacogenomicsCdsService {
                 : inferPhenotype(normalizedGene, diplotype);
 
         UUID profileId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         String loinc = GENE_TO_LOINC.getOrDefault(normalizedGene, "69548-6");
         String hgnc = GENE_TO_HGNC.getOrDefault(normalizedGene, "HGNC:0000");
 
@@ -206,7 +209,7 @@ public class PharmacogenomicsCdsService {
         );
 
         profilesByPatient
-                .computeIfAbsent(request.patientId(), k -> new ConcurrentHashMap<>())
+                .computeIfAbsent(new PatientScope(facilityId, request.patientId()), k -> new ConcurrentHashMap<>())
                 .put(normalizedGene, profile);
 
         if (fhirAuditLoggingService != null) {
@@ -233,7 +236,8 @@ public class PharmacogenomicsCdsService {
 
     public List<PatientPgxGeneProfile> getPatientGenotypes(UUID patientId) {
         Objects.requireNonNull(patientId, "patientId is required");
-        Map<String, PatientPgxGeneProfile> map = profilesByPatient.get(patientId);
+        UUID facilityId = requireFacility(null);
+        Map<String, PatientPgxGeneProfile> map = profilesByPatient.get(new PatientScope(facilityId, patientId));
         if (map == null) {
             return List.of();
         }
@@ -255,7 +259,9 @@ public class PharmacogenomicsCdsService {
         }
 
         String medLower = request.medicationName().trim().toLowerCase(Locale.ROOT);
-        Map<String, PatientPgxGeneProfile> genes = profilesByPatient.getOrDefault(request.patientId(), Map.of());
+        UUID facilityId = requireFacility(request.facilityId());
+        Map<String, PatientPgxGeneProfile> genes = profilesByPatient.getOrDefault(
+                new PatientScope(facilityId, request.patientId()), Map.of());
 
         // 1. Clopidogrel <-> CYP2C19
         if (medLower.contains("clopidogrel") || "B01AC04".equalsIgnoreCase(request.rxNormOrAtcCode())) {
@@ -423,6 +429,15 @@ public class PharmacogenomicsCdsService {
                 false,
                 Instant.now()
         );
+    }
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility differs from active facility");
+        }
+        return active;
     }
 
     private static MetabolizerPhenotype inferPhenotype(String gene, String diplotype) {

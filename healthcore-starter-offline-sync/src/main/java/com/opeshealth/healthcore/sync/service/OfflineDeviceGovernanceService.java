@@ -191,8 +191,14 @@ public class OfflineDeviceGovernanceService {
 
     private void audit(UUID facilityId, String actor, String action, String resourceId, String detail) {
         if (auditService != null) {
-            auditService.record(facilityId, null, actor != null ? actor : "SYNC_GOVERNANCE",
-                    action, "OfflineSyncDevice", resourceId, "SUCCESS", detail);
+            var authentication = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+            boolean authenticated = authentication != null && authentication.isAuthenticated()
+                    && !(authentication instanceof org.springframework.security.authentication.AnonymousAuthenticationToken);
+            String verifiedActor = authenticated ? authentication.getName() : "SYSTEM";
+            String role = authenticated && !authentication.getAuthorities().isEmpty()
+                    ? authentication.getAuthorities().iterator().next().getAuthority() : "INTERNAL";
+            auditService.recordEvent(facilityId.toString(), verifiedActor, role, action,
+                    "OfflineSyncDevice", resourceId, null, "SUCCESS", detail, "internal");
         }
     }
 

@@ -262,16 +262,19 @@ public class FlywayMultiDbMigrationConfiguration {
             throw new IllegalArgumentException("JDBC URL or database product name must not be blank");
         }
         String normalized = jdbcUrlOrProductName.trim().toLowerCase(Locale.ROOT);
-        if (normalized.contains("postgresql") || normalized.contains("postgres")) {
+        if (normalized.startsWith("jdbc:postgresql:") || normalized.equals("postgresql") || normalized.equals("postgres")) {
             return RdbmsDialect.POSTGRESQL;
         }
-        if (normalized.contains("mysql") || normalized.contains("mariadb")) {
+        if (normalized.startsWith("jdbc:mysql:") || normalized.startsWith("jdbc:mariadb:")
+                || normalized.equals("mysql") || normalized.equals("mariadb")) {
             return RdbmsDialect.MYSQL;
         }
-        if (normalized.contains("sqlserver") || normalized.contains("microsoft sql server") || normalized.contains("mssql")) {
+        if (normalized.startsWith("jdbc:sqlserver:") || normalized.equals("microsoft sql server")
+                || normalized.equals("sqlserver") || normalized.equals("mssql")) {
             return RdbmsDialect.SQLSERVER;
         }
-        throw new IllegalArgumentException("Unsupported RDBMS target for Flyway schema migration: " + jdbcUrlOrProductName);
+        // JDBC URLs can contain credentials or connection parameters; never echo them.
+        throw new IllegalArgumentException("Unsupported RDBMS target for Flyway schema migration");
     }
 
     /**
@@ -290,9 +293,10 @@ public class FlywayMultiDbMigrationConfiguration {
                 return resolveDialect(productName);
             }
         } catch (SQLException ex) {
-            log.warn("Unable to inspect DataSource JDBC metadata for Flyway dialect resolution; defaulting to POSTGRESQL: {}", ex.getMessage());
+            // Do not log driver exception text: it can include sensitive connection details.
+            throw new IllegalStateException("Unable to inspect DataSource metadata for Flyway dialect resolution");
         }
-        return RdbmsDialect.POSTGRESQL;
+        throw new IllegalStateException("DataSource metadata does not identify a Flyway dialect");
     }
 
     /**

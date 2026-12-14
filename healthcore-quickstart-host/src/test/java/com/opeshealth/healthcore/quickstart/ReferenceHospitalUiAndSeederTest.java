@@ -27,4 +27,23 @@ class ReferenceHospitalUiAndSeederTest {
         IllegalStateException ex = assertThrows(IllegalStateException.class, seeder::seedDemoHospital);
         assertTrue(ex.getMessage().contains("prod"));
     }
+    @Test
+    void demoHospitalSeederRequiresExplicitDevelopmentProfile() {
+        MockEnvironment env = new MockEnvironment();
+        env.setActiveProfiles("test");
+        DemoHospitalDataSeeder seeder = new DemoHospitalDataSeeder(
+                env, null, null, null, null, null, null, null, null, null, null, null);
+        IllegalStateException ex = assertThrows(IllegalStateException.class, seeder::seedDemoHospital);
+        assertTrue(ex.getMessage().contains("dev-seed"));
+    }
+
+    @Test
+    void demoHospitalSeederRejectsProductionAliasBeforeAnyRepositoryAccess() {
+        MockEnvironment env = new MockEnvironment();
+        env.setActiveProfiles("dev-seed", "production");
+        DemoHospitalDataSeeder seeder = new DemoHospitalDataSeeder(
+                env, null, null, null, null, null, null, null, null, null, null, null);
+        IllegalStateException ex = assertThrows(IllegalStateException.class, seeder::seedDemoHospital);
+        assertTrue(ex.getMessage().contains("production"));
+    }
 }

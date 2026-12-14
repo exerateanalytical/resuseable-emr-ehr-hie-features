@@ -12,6 +12,8 @@ package com.opeshealth.healthcore.quickstart.service;
 import ca.uhn.fhir.context.FhirContext;
 import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientAggregateEntity;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import com.opeshealth.healthcore.service.PatientService;
 import org.hl7.fhir.r4.model.Bundle;
 import org.hl7.fhir.r4.model.CodeableConcept;
@@ -268,14 +270,17 @@ public class DigitalHealthCertificateService {
             throw new IllegalArgumentException("CertificateIssuanceRequest with patientId is required");
         }
 
+        UUID facilityId = requireFacility(request.facilityId());
         PatientAggregateEntity patientEntity = patientService.getPatientById(request.patientId());
+        if (!facilityId.equals(patientEntity.getFacilityId())) {
+            throw new NoSuchElementException("Patient not found in active facility");
+        }
         SigningAlgorithm algorithm = SigningAlgorithm.fromInput(request.signingAlgorithm());
         CertificateType certType = request.certificateType() != null
                 ? request.certificateType()
                 : CertificateType.IMMUNIZATION_ICVP;
 
         UUID certificateId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : patientEntity.getFacilityId();
         String country = (request.countryIsoCode() != null && !request.countryIsoCode().isBlank())
                 ? request.countryIsoCode().trim().toUpperCase(Locale.ROOT)
                 : "CM";
@@ -359,7 +364,7 @@ public class DigitalHealthCertificateService {
 
         if (fhirAuditLoggingService != null) {
             fhirAuditLoggingService.recordFhirAccess(new FhirAuditLoggingService.FhirAccessAuditCommand(
-                    (facilityId != null ? facilityId : PatientService.DEFAULT_FACILITY_ID).toString(),
+                    facilityId.toString(),
                     "DIGITAL_HEALTH_CERT_AUTHORITY",
                     "CERTIFIER",
                     "DIGITAL_HEALTH_CERTIFICATE_ISSUED",
@@ -386,6 +391,7 @@ public class DigitalHealthCertificateService {
      */
     @ClinicalAudit(action = "DIGITAL_HEALTH_CERTIFICATE_VERIFY", resourceType = "Bundle")
     public CertificateVerificationResult verifyCertificate(String jwsOrQrPayload) {
+        UUID facility = requireFacility(null);
         if (jwsOrQrPayload == null || jwsOrQrPayload.isBlank()) {
             throw new IllegalArgumentException("jwsOrQrPayload is required for mobile certificate verification");
         }
@@ -411,12 +417,6 @@ public class DigitalHealthCertificateService {
 
         try {
             String headerJson = new String(Base64.getUrlDecoder().decode(parts[0]), StandardCharsets.UTF_8);
-            byte[] rawPayloadBytes = Base64.getUrlDecoder().decode(parts[1]);
-            boolean deflated = headerJson.contains("\"zip\":\"DEF\"");
-            String payloadJson = deflated
-                    ? inflateRawBytes(rawPayloadBytes)
-                    : new String(rawPayloadBytes, StandardCharsets.UTF_8);
-
             byte[] signatureBytes = Base64.getUrlDecoder().decode(parts[2]);
             byte[] signingInput = (parts[0] + "." + parts[1]).getBytes(StandardCharsets.UTF_8);
 
@@ -427,15 +427,27 @@ public class DigitalHealthCertificateService {
             verifier.initVerify(isEdDsa ? ed25519KeyPair.getPublic() : rsaKeyPair.getPublic());
             verifier.update(signingInput);
             boolean sigOk = verifier.verify(signatureBytes);
+            if (!sigOk) {
+                return invalidResult("Certificate could not be verified");
+            }
+            byte[] rawPayloadBytes = Base64.getUrlDecoder().decode(parts[1]);
+            boolean deflated = headerJson.contains("\"zip\":\"DEF\"");
+            String payloadJson = deflated
+                    ? inflateRawBytes(rawPayloadBytes)
+                    : new String(rawPayloadBytes, StandardCharsets.UTF_8);
 
             UUID certId = extractJsonUuidField(payloadJson, "jti");
             IssuedDigitalHealthCertificate stored = certId != null ? certificatesById.get(certId) : null;
 
+            if (stored == null || !facility.equals(stored.facilityId())
+                    || !jwsToken.equals(stored.jwsCompactToken())) {
+                return invalidResult("Certificate could not be verified");
+            }
             Instant now = Instant.now();
-            Instant expiresAt = stored != null ? stored.expiresAt() : now.plus(Duration.ofDays(1));
-            Instant issuedAt = stored != null ? stored.issuedAt() : now;
-            boolean notExpired = !now.isAfter(expiresAt);
-            boolean notRevoked = stored == null || stored.status() != CertificateStatus.REVOKED;
+            Instant expiresAt = stored.expiresAt();
+            Instant issuedAt = stored.issuedAt();
+            boolean notExpired = now.isBefore(expiresAt);
+            boolean notRevoked = stored.status() != CertificateStatus.REVOKED;
             boolean overallValid = sigOk && notExpired && notRevoked;
 
             CertificateStatus status = !notRevoked
@@ -474,22 +486,25 @@ public class DigitalHealthCertificateService {
                     now
             );
         } catch (Exception ex) {
-            return invalidResult("JWS verification error: " + ex.getMessage());
+            return invalidResult("Certificate could not be verified");
         }
     }
 
     public IssuedDigitalHealthCertificate getCertificate(UUID certificateId) {
+        UUID facility = requireFacility(null);
         Objects.requireNonNull(certificateId, "certificateId is required");
         IssuedDigitalHealthCertificate cert = certificatesById.get(certificateId);
-        if (cert == null) {
+        if (cert == null || !facility.equals(cert.facilityId())) {
             throw new NoSuchElementException("Digital Health Certificate not found: " + certificateId);
         }
         return cert;
     }
 
     public List<IssuedDigitalHealthCertificate> listPatientCertificates(UUID patientId) {
+        UUID facility = requireFacility(null);
+        Objects.requireNonNull(patientId, "patientId is required");
         return certificatesById.values().stream()
-                .filter(c -> patientId == null || Objects.equals(patientId, c.patientId()))
+                .filter(c -> facility.equals(c.facilityId()) && patientId.equals(c.patientId()))
                 .sorted(Comparator.comparing(IssuedDigitalHealthCertificate::issuedAt).reversed())
                 .toList();
     }
@@ -564,6 +579,15 @@ public class DigitalHealthCertificateService {
         edJwk.put("x5t#S256", ed25519ThumbprintSha256);
 
         return Map.of("keys", List.of(rsaJwk, edJwk));
+    }
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Facility does not match active context");
+        }
+        return active;
     }
 
     // ========================================================================

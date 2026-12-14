@@ -34,14 +34,23 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
     }
     public interface BloodDonorRepository extends JpaRepository<BloodDonorEntity, UUID> {}
     public interface TransfusionReactionRepository extends JpaRepository<TransfusionReactionEntity, UUID> {}
-    public interface SurgicalScheduleRepository extends JpaRepository<SurgicalScheduleEntity, UUID> {}
+    public interface SurgicalScheduleRepository extends JpaRepository<SurgicalScheduleEntity, UUID> {
+        Optional<SurgicalScheduleEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+    }
     public interface AnesthesiaPacuRepository extends JpaRepository<AnesthesiaPacuLogEntity, UUID> {}
-    public interface TelemedicineRepository extends JpaRepository<TelemedicineSessionEntity, UUID> {}
-    public interface ColdChainRepository extends JpaRepository<ColdChainTelemetryEntity, UUID> {}
-    public interface BiomedMaintenanceRepository extends JpaRepository<BiomedMaintenanceEntity, UUID> {}
+    public interface TelemedicineRepository extends JpaRepository<TelemedicineSessionEntity, UUID> {
+        Optional<TelemedicineSessionEntity> findByIdAndFacilityId(UUID id, UUID facilityId);
+    }
+    public interface ColdChainRepository extends JpaRepository<ColdChainTelemetryEntity, UUID> {
+        List<ColdChainTelemetryEntity> findByFacilityIdAndEquipmentTag(UUID facilityId, String equipmentTag);
+    }
+    public interface BiomedMaintenanceRepository extends JpaRepository<BiomedMaintenanceEntity, UUID> {
+        List<BiomedMaintenanceEntity> findByFacilityId(UUID facilityId);
+    }
     public interface CrvsRepository extends JpaRepository<CrvsBirthDeathEntity, UUID> {}
     public interface CredentialRepository extends JpaRepository<PractitionerCredentialEntity, UUID> {
         Optional<PractitionerCredentialEntity> findByFacilityIdAndPractitionerId(UUID facilityId, String practitionerId);
+        List<PractitionerCredentialEntity> findByFacilityId(UUID facilityId);
     }
     public interface WorkforceRosterRepository extends JpaRepository<WorkforceRosterEntity, UUID> {
         List<WorkforceRosterEntity> findByFacilityIdAndShiftDate(UUID facilityId, LocalDate shiftDate);
@@ -133,11 +142,16 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
         return saved;
     }
 
-    /** Gates Operating Theater incision on completed WHO Surgical Safety Checklist. */
+    /** Gates legacy surgical completion on the recorded checklist within the active facility. */
     @Transactional
     public SurgicalScheduleEntity completeSurgeryWithWhoGate(UUID surgeryId, String implantUdi) {
-        SurgicalScheduleEntity op = surgeryRepo.findById(surgeryId)
+        UUID facilityId = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId()
+                .orElseThrow(() -> new org.springframework.security.access.AccessDeniedException("Active facility required"));
+        SurgicalScheduleEntity op = surgeryRepo.findByIdAndFacilityId(surgeryId, facilityId)
                 .orElseThrow(() -> new NoSuchElementException("Surgical schedule not found"));
+        if (!facilityId.equals(op.getFacilityId())) {
+            throw new org.springframework.security.access.AccessDeniedException("Surgical schedule outside active facility");
+        }
         if (!op.isWhoChecklistCompleted()) {
             throw new IllegalStateException("WHO Surgical Safety Checklist (Sign-In/Time-Out/Sign-Out) must be completed");
         }
@@ -148,10 +162,37 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
     @Transactional
     public AnesthesiaPacuLogEntity recordAnesthesiaAndPacu(AnesthesiaPacuLogEntity log) {
+        UUID facilityId = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId()
+                .orElseThrow(() -> new org.springframework.security.access.AccessDeniedException("Active facility required"));
+        Objects.requireNonNull(log, "PACU log required");
+        if (!facilityId.equals(log.getFacilityId())) {
+            throw new org.springframework.security.access.AccessDeniedException("PACU log outside active facility");
+        }
+        UUID surgeryId = Objects.requireNonNull(log.getSurgeryId(), "Surgical schedule required");
+        SurgicalScheduleEntity schedule = surgeryRepo.findByIdAndFacilityId(surgeryId, facilityId)
+                .orElseThrow(() -> new NoSuchElementException("Surgical schedule not found"));
+        if (!facilityId.equals(schedule.getFacilityId()) || !surgeryId.equals(schedule.getId())) {
+            throw new org.springframework.security.access.AccessDeniedException("Surgical schedule scope mismatch");
+        }
         if (log.getPacuAldreteScore() != null && (log.getPacuAldreteScore() < 0 || log.getPacuAldreteScore() > 10)) {
             throw new IllegalArgumentException("PACU Aldrete score must be between 0 and 10");
         }
-        return anesthesiaRepo.save(log);
+        if (log.getAsaClass() == null || log.getAsaClass().isBlank() || log.getAsaClass().length() > 16
+                || log.getInductionAgent() == null || log.getInductionAgent().isBlank() || log.getInductionAgent().length() > 160
+                || log.getAnesthetistId() == null || log.getAnesthetistId().isBlank() || log.getAnesthetistId().length() > 120) {
+            throw new IllegalArgumentException("Recorded ASA class, induction agent and anesthetist are required");
+        }
+        // Persist a new server-owned record rather than accepting a caller-supplied entity identity.
+        AnesthesiaPacuLogEntity recorded = new AnesthesiaPacuLogEntity();
+        recorded.setFacilityId(facilityId);
+        recorded.setSurgeryId(schedule.getId());
+        recorded.setAsaClass(log.getAsaClass());
+        recorded.setInductionAgent(log.getInductionAgent());
+        recorded.setAirwayManagement(log.getAirwayManagement());
+        recorded.setEstimatedBloodLossMl(log.getEstimatedBloodLossMl());
+        recorded.setPacuAldreteScore(log.getPacuAldreteScore());
+        recorded.setAnesthetistId(log.getAnesthetistId());
+        return anesthesiaRepo.save(recorded);
     }
 
     /** Records vaccine/blood fridge telemetry and triggers alert if outside WHO 2.0C - 8.0C range. */
@@ -168,15 +209,12 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
         return saved;
     }
 
-    /** Releases a mortuary body cleanly to Next-of-Kin under CRVS custody tracking. */
+    /** Legacy release cannot prove independently authenticated custody approvals. */
     @Transactional
     @ClinicalAudit(action = "CRVS_MORTUARY_RELEASE", resourceType = "CrvsBirthDeath")
     public CrvsBirthDeathEntity releaseMortuaryBody(UUID crvsEventId, String nextOfKinName) {
-        CrvsBirthDeathEntity evt = crvsRepo.findById(crvsEventId)
-                .orElseThrow(() -> new NoSuchElementException("CRVS event not found: " + crvsEventId));
-        evt.setMortuaryCustodyStatus("RELEASED");
-        evt.setReleasedToNextOfKin(nextOfKinName);
-        return crvsRepo.save(evt);
+        throw new org.springframework.security.access.AccessDeniedException(
+                "Legacy mortuary release unavailable until verified custody approvals are implemented");
     }
 
     /**
@@ -311,9 +349,13 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
         @PostMapping("/ot/surgeries")
         @PreAuthorize("hasAuthority('PERM_ot:schedule')")
-        @Operation(summary = "Schedule operating theater procedure")
+        @Operation(summary = "Legacy raw surgical scheduling unavailable pending authorized scheduling workflow")
         public SurgicalScheduleEntity scheduleSurgery(@RequestBody SurgicalScheduleEntity op) {
-            return surgeryRepo.save(op);
+            // Raw entity binding can forge checklist completion or target another facility.
+            // A trusted scheduling command must verify patient and surgeon membership and
+            // initialize server-owned safety state before this write path is enabled.
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Legacy raw surgical scheduling unavailable until verified scheduling is implemented");
         }
 
         @PostMapping("/ot/surgeries/{id}/complete")
@@ -396,14 +438,16 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
         @PostMapping("/crvs/events")
         @PreAuthorize("hasAuthority('PERM_encounter:sign') or hasAuthority('PERM_facility:manage')")
-        @Operation(summary = "Record Civil Registration & Vital Statistics (Birth / WHO MCCD Cause of Death / Mortuary)")
+        @Operation(summary = "Legacy raw CRVS write unavailable pending verified registration workflow")
         public CrvsBirthDeathEntity recordCrvs(@RequestBody CrvsBirthDeathEntity evt) {
-            return crvsRepo.save(evt);
+            // Raw entity binding can assert a release, certificate or foreign facility.
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Legacy raw CRVS write unavailable until verified registration is implemented");
         }
 
         @PostMapping("/crvs/events/{id}/mortuary-release")
         @PreAuthorize("hasAuthority('PERM_facility:manage') or hasAuthority('PERM_encounter:sign')")
-        @Operation(summary = "Log mortuary body custody release to Next-of-Kin")
+        @Operation(summary = "Legacy mortuary release unavailable pending verified custody approvals")
         public CrvsBirthDeathEntity releaseMortuary(@PathVariable UUID id, @RequestParam String nextOfKin) {
             return service.releaseMortuaryBody(id, nextOfKin);
         }
@@ -423,28 +467,36 @@ public class HospitalOpsService implements WorkforceCredentialSpi {
 
         @PostMapping("/workforce/credentials")
         @PreAuthorize("hasAuthority('PERM_staff:onboard') or hasAuthority('PERM_facility:manage')")
-        @Operation(summary = "Register clinician medical/nursing license expiry")
+        @Operation(summary = "Legacy raw credential write unavailable pending verified credential onboarding")
         public PractitionerCredentialEntity registerCredential(@RequestBody PractitionerCredentialEntity cred) {
-            return credentialRepo.save(cred);
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Legacy raw credential write unavailable until verified onboarding is implemented");
         }
 
         @PostMapping("/workforce/rosters")
         @PreAuthorize("hasAuthority('PERM_staff:onboard') or hasAuthority('PERM_facility:manage')")
-        @Operation(summary = "Assign department shift or on-call roster entry")
+        @Operation(summary = "Legacy raw roster write unavailable; use validated roster workflow")
         public WorkforceRosterEntity assignRoster(@RequestBody WorkforceRosterEntity entry) {
-            return rosterRepo.save(entry);
+            throw new org.springframework.security.access.AccessDeniedException(
+                    "Legacy raw roster write cannot bypass credential and duty-hour checks");
         }
 
         @GetMapping("/workforce/rosters")
         @PreAuthorize("hasAuthority('PERM_staff:onboard') or hasAuthority('PERM_facility:manage') or hasAuthority('PERM_encounter:sign')")
         @Operation(summary = "List facility staff shift & on-call roster by date")
         public List<WorkforceRosterEntity> getRosters(@RequestParam UUID facilityId, @RequestParam LocalDate shiftDate) {
-            UUID activeFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId().orElse(null);
-            if (activeFacility != null && !activeFacility.equals(facilityId)) {
-                throw new org.springframework.security.access.AccessDeniedException(
-                        "Cross-tenant roster read denied for facility " + facilityId);
+            UUID activeFacility = com.opeshealth.healthcore.security.tenant.FacilityContext.getFacilityId()
+                    .orElseThrow(() -> new org.springframework.security.access.AccessDeniedException("Active facility required"));
+            if (!activeFacility.equals(facilityId)) {
+                throw new org.springframework.security.access.AccessDeniedException("Cross-tenant roster read denied");
             }
-            return rosterRepo.findByFacilityIdAndShiftDate(facilityId, shiftDate);
+            Objects.requireNonNull(shiftDate, "Shift date required");
+            List<WorkforceRosterEntity> rows = rosterRepo.findByFacilityIdAndShiftDate(activeFacility, shiftDate);
+            if (rows.stream().anyMatch(row -> row == null || !activeFacility.equals(row.getFacilityId())
+                    || !shiftDate.equals(row.getShiftDate()))) {
+                throw new org.springframework.security.access.AccessDeniedException("Roster result scope mismatch");
+            }
+            return List.copyOf(rows);
         }
     }
 

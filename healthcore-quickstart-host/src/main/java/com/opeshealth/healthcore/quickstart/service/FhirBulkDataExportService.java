@@ -16,10 +16,13 @@ import com.opeshealth.healthcore.quickstart.domain.ObservationEntity;
 import com.opeshealth.healthcore.quickstart.domain.PractitionerEntity;
 import com.opeshealth.healthcore.quickstart.service.EncounterService.EncounterSearchCriteria;
 import com.opeshealth.healthcore.quickstart.service.ObservationService.ObservationSearchCriteria;
-import com.opeshealth.healthcore.quickstart.service.PractitionerService.PractitionerSearchCriteria;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
 import com.opeshealth.healthcore.service.PatientService;
-import com.opeshealth.healthcore.service.PatientService.PatientRecord;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.http.HttpStatus;
+import org.springframework.web.server.ResponseStatusException;
 import com.opeshealth.healthcore.service.PatientService.PatientSearchCriteria;
 import org.hl7.fhir.instance.model.api.IBaseResource;
 import org.hl7.fhir.r4.model.Bundle;
@@ -73,7 +76,6 @@ public class FhirBulkDataExportService {
     );
 
     private static final FhirContext FHIR_R4 = FhirContext.forR4();
-    private static final UUID DEFAULT_FACILITY_ID = new UUID(0L, 1L);
 
     /** Input parameters for a FHIR R4 Bulk Data cohort export request. */
     public record BulkExportRequest(
@@ -151,22 +153,39 @@ public class FhirBulkDataExportService {
         Objects.requireNonNull(request, "BulkExportRequest must not be null");
         validateOutputFormat(request.outputFormat());
         List<String> requestedTypes = normalizeAndValidateTypes(request.resourceTypes());
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility();
+        String actor = requireActor();
+        if ((request.facilityId() != null && !facilityId.equals(request.facilityId()))
+                || !actor.equals(request.requestedBy())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Bulk export scope mismatch");
+        }
 
         // If practitionerId is specified, verify practitioner exists
         PractitionerEntity targetPractitioner = null;
         if (request.practitionerId() != null) {
             targetPractitioner = practitionerService.getPractitionerById(request.practitionerId());
+            if (targetPractitioner == null || !facilityId.equals(targetPractitioner.getFacilityId())
+                    || !request.practitionerId().equals(targetPractitioner.getId())) {
+                throw new NoSuchElementException("Practitioner not found in active facility");
+            }
         }
 
         // 1. Load facility encounters and observations to resolve practitioner attribution and cohort clinical data
-        List<EncounterEntity> allEncounters = encounterService.searchEncounters(new EncounterSearchCriteria(
+        var encounterPage = encounterService.searchEncounters(new EncounterSearchCriteria(
                 null, facilityId, null, null, null, null, null, null, List.of(), null, null, 0, 100
-        )).encounters();
+        ));
+        List<EncounterEntity> allEncounters = encounterPage.encounters();
+        if (encounterPage.total() != allEncounters.size() || allEncounters.stream().anyMatch(e -> !facilityId.equals(e.getFacilityId()))) {
+            throw new IllegalStateException("Incomplete or foreign encounter page");
+        }
 
-        List<ObservationEntity> allObservations = observationService.searchObservations(new ObservationSearchCriteria(
+        var observationPage = observationService.searchObservations(new ObservationSearchCriteria(
                 null, facilityId, null, null, null, null, null, null, null, null, List.of(), null, null, 0, 100
-        )).observations();
+        ));
+        List<ObservationEntity> allObservations = observationPage.observations();
+        if (observationPage.total() != allObservations.size() || allObservations.stream().anyMatch(o -> !facilityId.equals(o.getFacilityId()))) {
+            throw new IllegalStateException("Incomplete or foreign observation page");
+        }
 
         // 2. Determine the target patient cohort UUIDs
         Set<UUID> cohortPatientIds = resolveCohortPatientIds(
@@ -176,16 +195,16 @@ public class FhirBulkDataExportService {
         Instant since = request.since();
         List<Patient> cohortPatients = new ArrayList<>();
         for (UUID patId : cohortPatientIds) {
-            patientService.findRecordById(patId)
-                    .filter(rec -> facilityId.equals(rec.facilityId()))
-                    .filter(rec -> since == null || rec.updatedAt() == null || !rec.updatedAt().isBefore(since))
-                    .map(PatientService::toFhirPatient)
-                    .ifPresent(cohortPatients::add);
+            Patient patient = resolvePatient(facilityId, patId);
+            if (since == null || !patient.getMeta().hasLastUpdated()
+                    || !patient.getMeta().getLastUpdated().toInstant().isBefore(since)) {
+                cohortPatients.add(patient);
+            }
         }
 
         List<Encounter> cohortEncounters = allEncounters.stream()
                 .filter(e -> e.getPatientId() != null && cohortPatientIds.contains(e.getPatientId()))
-                .filter(e -> request.practitionerId() == null || Objects.equals(request.practitionerId(), e.getPractitionerId()))
+                .filter(e -> request.practitionerId() == null || Objects.equals(request.practitionerId(), attendingPractitionerId(e)))
                 .filter(e -> since == null || e.getStartedAt() == null || !e.getStartedAt().isBefore(since))
                 .map(EncounterService::toFhirEncounter)
                 .toList();
@@ -202,7 +221,7 @@ public class FhirBulkDataExportService {
         }
         allEncounters.stream()
                 .filter(e -> e.getPatientId() != null && cohortPatientIds.contains(e.getPatientId()))
-                .map(EncounterEntity::getPractitionerId)
+                .map(FhirBulkDataExportService::attendingPractitionerId)
                 .filter(Objects::nonNull)
                 .forEach(referencedPractitionerIds::add);
         allObservations.stream()
@@ -215,14 +234,13 @@ public class FhirBulkDataExportService {
         if (targetPractitioner != null) {
             cohortPractitioners.add(PractitionerService.toFhirPractitioner(targetPractitioner));
         } else {
-            List<PractitionerEntity> facPractitioners = practitionerService.searchPractitioners(
-                    new PractitionerSearchCriteria(null, facilityId, null, List.of(), List.of(), List.of(), null, null, null, 0, 100)
-            ).practitioners();
-            for (PractitionerEntity pe : facPractitioners) {
-                if (referencedPractitionerIds.isEmpty() || referencedPractitionerIds.contains(pe.getId())) {
-                    if (since == null || pe.getUpdatedAt() == null || !pe.getUpdatedAt().isBefore(since)) {
-                        cohortPractitioners.add(PractitionerService.toFhirPractitioner(pe));
-                    }
+            for (UUID practitionerId : referencedPractitionerIds) {
+                PractitionerEntity pe = practitionerService.getPractitionerById(practitionerId);
+                if (pe == null || !facilityId.equals(pe.getFacilityId()) || !practitionerId.equals(pe.getId())) {
+                    throw new NoSuchElementException("Referenced practitioner not found in active facility");
+                }
+                if (since == null || pe.getUpdatedAt() == null || !pe.getUpdatedAt().isBefore(since)) {
+                    cohortPractitioners.add(PractitionerService.toFhirPractitioner(pe));
                 }
             }
         }
@@ -256,7 +274,7 @@ public class FhirBulkDataExportService {
                 now,
                 now.plusSeconds(86_400),
                 request.requestUrl() != null ? request.requestUrl() : "/api/v1/fhir/Patient/$export",
-                request.requestedBy() != null ? request.requestedBy() : "SYSTEM",
+                actor,
                 cohortPatientIds.size(),
                 Map.copyOf(ndjsonByType),
                 Map.copyOf(countByType),
@@ -351,10 +369,8 @@ public class FhirBulkDataExportService {
      */
     @ClinicalAudit(action = "FHIR_BULK_DATA_EXPORT_DELETE", resourceType = "BulkDataExport")
     public void deleteExportJob(UUID jobId) {
-        if (jobId == null || !jobStore.containsKey(jobId)) {
-            throw new NoSuchElementException("Bulk Data export job not found: " + jobId);
-        }
-        jobStore.remove(jobId);
+        BulkExportJob job = getRequiredActiveJob(jobId);
+        jobStore.remove(jobId, job);
     }
 
     public String encodeFhirBundle(Bundle bundle) {
@@ -375,12 +391,18 @@ public class FhirBulkDataExportService {
     }
 
     private BulkExportJob getRequiredActiveJob(UUID jobId) {
+        UUID facility = requireFacility();
+        String actor = requireActor();
         if (jobId == null) {
             throw new IllegalArgumentException("Bulk export jobId is required");
         }
         BulkExportJob job = jobStore.get(jobId);
-        if (job == null) {
-            throw new NoSuchElementException("Bulk Data export job not found or expired: " + jobId);
+        if (job == null || !facility.equals(job.facilityId()) || !actor.equals(job.requestedBy())) {
+            throw new NoSuchElementException("Bulk Data export job not found or expired");
+        }
+        if (!job.expiresAt().isAfter(Instant.now())) {
+            jobStore.remove(jobId, job);
+            throw new NoSuchElementException("Bulk Data export job not found or expired");
         }
         return job;
     }
@@ -400,7 +422,7 @@ public class FhirBulkDataExportService {
         if (practitionerId != null) {
             Set<UUID> attributed = new LinkedHashSet<>();
             for (EncounterEntity enc : encounters) {
-                if (Objects.equals(practitionerId, enc.getPractitionerId()) && enc.getPatientId() != null) {
+                if (Objects.equals(practitionerId, attendingPractitionerId(enc)) && enc.getPatientId() != null) {
                     attributed.add(enc.getPatientId());
                 }
             }
@@ -421,13 +443,62 @@ public class FhirBulkDataExportService {
             return cohort;
         }
 
-        List<PatientRecord> facPatients = patientService.searchPatients(new PatientSearchCriteria(
-                null, facilityId, null, List.of(), List.of(), List.of(), List.of(), null, null, null, null, null, 0, 100
-        )).patients();
-        for (PatientRecord rec : facPatients) {
-            cohort.add(rec.id());
+        Bundle page = patientService.searchFhirBundle(patientCriteria(null, facilityId, 100));
+        if (page == null || !page.hasTotal() || page.getTotal() != page.getEntry().size()) {
+            throw new IllegalStateException("Incomplete facility patient page");
+        }
+        for (Bundle.BundleEntryComponent entry : page.getEntry()) {
+            if (!(entry.getResource() instanceof Patient patient)) {
+                throw new IllegalStateException("Unexpected resource in patient page");
+            }
+            cohort.add(UUID.fromString(patient.getIdElement().getIdPart()));
+        }
+        if (cohort.size() != page.getTotal()) {
+            throw new IllegalStateException("Duplicate patient in facility page");
         }
         return cohort;
+    }
+
+    private static UUID requireFacility() {
+        return FacilityContext.getFacilityId().orElseThrow(() ->
+                new ResponseStatusException(HttpStatus.FORBIDDEN, "Active facility scope required"));
+    }
+
+    private static String requireActor() {
+        var auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken
+                || auth.getName() == null || auth.getName().isBlank()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "Authenticated export actor required");
+        }
+        return auth.getName();
+    }
+
+    private static PatientSearchCriteria patientCriteria(UUID patientId, UUID facilityId, int count) {
+        return new PatientSearchCriteria(patientId, facilityId, null, null, null, null,
+                null, null, null, null, null, 0, count);
+    }
+
+    private Patient resolvePatient(UUID facilityId, UUID patientId) {
+        if (patientId == null) throw new IllegalArgumentException("Patient identifier required");
+        Bundle matches = patientService.searchFhirBundle(patientCriteria(patientId, facilityId, 1));
+        if (matches == null || matches.getTotal() != 1 || matches.getEntry().size() != 1
+                || !(matches.getEntryFirstRep().getResource() instanceof Patient patient)
+                || !patientId.toString().equals(patient.getIdElement().getIdPart())) {
+            throw new NoSuchElementException("Patient not found in active facility");
+        }
+        return patient;
+    }
+
+    static UUID attendingPractitionerId(EncounterEntity encounter) {
+        String value = encounter.getAttendingId();
+        if (value == null || value.isBlank()) return null;
+        String id = value.startsWith("Practitioner/") ? value.substring("Practitioner/".length()) : value;
+        try {
+            UUID parsed = UUID.fromString(id);
+            return parsed.toString().equalsIgnoreCase(id) ? parsed : null;
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
     }
 
     private static void validateOutputFormat(String outputFormat) {

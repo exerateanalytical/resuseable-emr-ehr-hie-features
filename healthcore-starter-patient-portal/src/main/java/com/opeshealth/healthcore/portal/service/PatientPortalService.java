@@ -187,7 +187,14 @@ public class PatientPortalService {
     public List<PortalReleasedResultView> getReleasedResults(
             UUID facilityId, String callerSubject, UUID patientId) {
         assertPortalAccess(facilityId, callerSubject, patientId, PortalScope.RESULTS);
-        return ordersResultsService.listPatientResults(facilityId, patientId).stream()
+        List<ClinicalResultEntity> results = ordersResultsService.listPatientResults(facilityId, patientId);
+        for (ClinicalResultEntity result : results) {
+            if (result == null || !facilityId.equals(result.getFacilityId())
+                    || !patientId.equals(result.getPatientId())) {
+                throw new AccessDeniedException("Result does not belong to requested facility and patient.");
+            }
+        }
+        return results.stream()
                 .filter(r -> r.getStatus() == ResultStatus.FINAL || r.getStatus() == ResultStatus.AMENDED)
                 .map(this::toPortalResultView)
                 .toList();
@@ -272,19 +279,28 @@ public class PatientPortalService {
         if (facilityId == null || isBlank(callerSubject) || targetPatientId == null || requiredScope == null) {
             throw new AccessDeniedException("Missing facility, identity, patient, or scope for portal access.");
         }
-        Optional<PatientPortalAccountEntity> self =
-                accountRepo.findByFacilityIdAndIdentitySubjectAndActiveTrue(facilityId, callerSubject.trim());
-        if (self.isPresent() && self.get().getPatientId().equals(targetPatientId)) {
+        Optional<PatientPortalAccountEntity> self = findScopedActiveAccount(facilityId, callerSubject);
+        if (self.isPresent() && targetPatientId.equals(self.get().getPatientId())) {
             return "PATIENT";
         }
         Instant now = Instant.now();
         List<PatientProxyGrantEntity> grants =
                 proxyRepo.findByFacilityIdAndPatientIdAndProxySubjectAndRevokedFalse(
                         facilityId, targetPatientId, callerSubject.trim());
+        boolean allowed = false;
         for (PatientProxyGrantEntity grant : grants) {
-            if (grant.getExpiresAt().isAfter(now) && hasScope(grant.getAllowedScopesCsv(), requiredScope)) {
-                return "PROXY";
+            if (grant == null || !facilityId.equals(grant.getFacilityId())
+                    || !targetPatientId.equals(grant.getPatientId())
+                    || !callerSubject.trim().equals(grant.getProxySubject())) {
+                throw new AccessDeniedException("Unexpected proxy grant ownership.");
             }
+            if (!grant.isRevoked() && grant.getExpiresAt() != null && grant.getExpiresAt().isAfter(now)
+                    && hasScope(grant.getAllowedScopesCsv(), requiredScope)) {
+                allowed = true;
+            }
+        }
+        if (allowed) {
+            return "PROXY";
         }
         if (auditService != null) {
             auditService.recordEvent(
@@ -304,10 +320,25 @@ public class PatientPortalService {
                         + requiredScope.name());
     }
 
-    private void assertPatientSelfOnly(UUID facilityId, String callerSubject, UUID targetPatientId) {
-        Optional<PatientPortalAccountEntity> self =
+    private Optional<PatientPortalAccountEntity> findScopedActiveAccount(UUID facilityId, String callerSubject) {
+        if (facilityId == null || isBlank(callerSubject)) {
+            throw new AccessDeniedException("Facility and caller subject are required.");
+        }
+        Optional<PatientPortalAccountEntity> account =
                 accountRepo.findByFacilityIdAndIdentitySubjectAndActiveTrue(facilityId, callerSubject.trim());
-        if (self.isEmpty() || !self.get().getPatientId().equals(targetPatientId)) {
+        if (account.isPresent()) {
+            PatientPortalAccountEntity row = account.get();
+            if (!facilityId.equals(row.getFacilityId()) || !callerSubject.trim().equals(row.getIdentitySubject())
+                    || !row.isActive() || row.getPatientId() == null) {
+                throw new AccessDeniedException("Unexpected active portal account identity.");
+            }
+        }
+        return account;
+    }
+
+    private void assertPatientSelfOnly(UUID facilityId, String callerSubject, UUID targetPatientId) {
+        Optional<PatientPortalAccountEntity> self = findScopedActiveAccount(facilityId, callerSubject);
+        if (targetPatientId == null || self.isEmpty() || !targetPatientId.equals(self.get().getPatientId())) {
             throw new AccessDeniedException("Only the patient or a facility administrator may manage proxy grants.");
         }
     }

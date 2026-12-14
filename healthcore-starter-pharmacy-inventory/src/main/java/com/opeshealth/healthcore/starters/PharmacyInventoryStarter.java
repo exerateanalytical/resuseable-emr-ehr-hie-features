@@ -125,7 +125,7 @@ public class PharmacyInventoryStarter {
                     alerts.add(new NearExpiryBatchAlert(
                             b.getId(),
                             b.getDrugCode(),
-                            b.getBatchNumber(),
+                            b.getLotNumber(),
                             b.getExpiryDate(),
                             daysLeft,
                             b.getQuantityOnHand(),
@@ -155,8 +155,8 @@ public class PharmacyInventoryStarter {
         public List<PharmacyDispenseEntity> getControlledSubstanceDispenseLedger(UUID facilityId) {
             return pharmacyDispenseRepository.findAll().stream()
                     .filter(d -> (facilityId == null || facilityId.equals(d.getFacilityId()))
-                            && d.getControlledSubstanceWitnessId() != null
-                            && !d.getControlledSubstanceWitnessId().isBlank())
+                            && d.getControlledWitnessId() != null
+                            && !d.getControlledWitnessId().isBlank())
                     .toList();
         }
     }

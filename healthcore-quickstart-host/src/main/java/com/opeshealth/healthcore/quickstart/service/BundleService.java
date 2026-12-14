@@ -23,6 +23,7 @@ import com.opeshealth.healthcore.quickstart.service.EncounterService.EncounterSe
 import com.opeshealth.healthcore.quickstart.service.ObservationService.ObservationSearchCriteria;
 import com.opeshealth.healthcore.quickstart.service.PractitionerService.PractitionerSearchCriteria;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
 import com.opeshealth.healthcore.service.PatientService;
 import com.opeshealth.healthcore.service.PatientService.PatientSearchCriteria;
 import com.opeshealth.healthcore.service.PatientService.StringSearchFilter;
@@ -48,6 +49,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -69,7 +71,6 @@ import java.util.*;
 public class BundleService {
 
     private static final FhirContext FHIR_R4 = FhirContext.forR4();
-    private static final UUID DEFAULT_FACILITY_ID = new UUID(0L, 1L);
 
     /**
      * HAPI FHIR R4 structural &amp; schema validator embedded within {@link BundleService}.
@@ -161,7 +162,8 @@ public class BundleService {
             PractitionerService practitionerService,
             EncounterService encounterService,
             ObservationService observationService) {
-        this(patientService, practitionerService, encounterService, observationService, null, null, null, null, null);
+        this(patientService, practitionerService, encounterService, observationService,
+                (PlatformTransactionManager) null, null, null, null, null);
     }
 
     public BundleService(
@@ -261,7 +263,11 @@ public class BundleService {
      */
     @ClinicalAudit(action = "BUNDLE_PROCESS", resourceType = "Bundle")
     public BundleExecutionResult processBundleWithSummary(UUID facilityId, String bundleJson) {
-        UUID scopedFacility = facilityId != null ? facilityId : DEFAULT_FACILITY_ID;
+        UUID scopedFacility = FacilityContext.getFacilityId().orElseThrow(() ->
+                new AccessDeniedException("Active facility context required for FHIR Bundle"));
+        if (facilityId != null && !scopedFacility.equals(facilityId)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
         Bundle inbound = validatorService.parseStrict(bundleJson);
         validateBundleEnvelope(inbound);
 

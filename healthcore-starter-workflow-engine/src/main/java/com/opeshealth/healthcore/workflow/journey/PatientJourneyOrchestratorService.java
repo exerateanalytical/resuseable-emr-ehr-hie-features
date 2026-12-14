@@ -6,10 +6,14 @@
 package com.opeshealth.healthcore.workflow.journey;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.module.SimpleModule;
+import com.fasterxml.jackson.databind.ser.std.ToStringSerializer;
 import com.opeshealth.healthcore.persistence.id.UuidV7Generator;
 import com.opeshealth.healthcore.persistence.outbox.OutboxRelayService;
 import com.opeshealth.healthcore.persistence.outbox.TransactionalOutboxEntity;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import com.opeshealth.healthcore.workflow.catalog.ReusableWorkflowCatalog;
 import com.opeshealth.healthcore.workflow.domain.WorkflowEntities.WorkflowInstanceEntity;
 import com.opeshealth.healthcore.workflow.journey.ClinicalJourneyContracts.*;
@@ -133,7 +137,10 @@ public class PatientJourneyOrchestratorService {
     private final OutboxRelayService.OutboxRepository outboxRepo;
     private final WorkflowBillingClearancePolicySpi billingPolicy;
     private final List<NotificationProviderAdapterSpi> notificationAdapters;
-    private final ObjectMapper objectMapper = new ObjectMapper();
+    // The canonical event timestamp is an ISO-8601 UTC string, not an epoch number.
+    // Register only the required Instant serializer; preserve fail-closed handling of unsupported payloads.
+    private final ObjectMapper objectMapper = new ObjectMapper().registerModule(
+            new SimpleModule().addSerializer(Instant.class, ToStringSerializer.instance));
 
     public PatientJourneyOrchestratorService(
             WorkflowOrchestrationService workflowService,
@@ -234,13 +241,27 @@ public class PatientJourneyOrchestratorService {
     public DepartmentOrderRoutingEntity routeSignedOrder(
             RouteSignedOrderCommand cmd, FacilityBillingPolicyConfig facilityConfig) {
         Objects.requireNonNull(cmd, "RouteSignedOrderCommand is required");
+        if (cmd.facilityId() == null || FacilityContext.getFacilityId().filter(cmd.facilityId()::equals).isEmpty()) {
+            throw new AccessDeniedException("Matching active facility required for order routing");
+        }
         String idempKey = (cmd.idempotencyKey() != null && !cmd.idempotencyKey().isBlank())
                 ? cmd.idempotencyKey()
                 : "ROUTE-" + cmd.orderId() + "-" + cmd.targetDepartment().name();
 
         Optional<DepartmentOrderRoutingEntity> existing = routingRepo.findByFacilityIdAndIdempotencyKey(cmd.facilityId(), idempKey);
         if (existing.isPresent()) {
-            return existing.get();
+            DepartmentOrderRoutingEntity replay = existing.get();
+            if (!cmd.facilityId().equals(replay.getFacilityId())
+                    || !idempKey.equals(replay.getIdempotencyKey())
+                    || !Objects.equals(cmd.patientId(), replay.getPatientId())
+                    || !Objects.equals(cmd.encounterId(), replay.getEncounterId())
+                    || !Objects.equals(cmd.orderId(), replay.getOrderId())
+                    || !Objects.equals(cmd.parentWorkflowId(), replay.getParentWorkflowId())
+                    || cmd.targetDepartment() != replay.getTargetDepartment()
+                    || !Objects.equals(cmd.externalPharmacyCode(), replay.getExternalPharmacyCode())) {
+                throw new AccessDeniedException("Order routing replay scope mismatch");
+            }
+            return replay;
         }
 
         ServiceClearanceCategory cat = switch (cmd.targetDepartment()) {
@@ -328,12 +349,28 @@ public class PatientJourneyOrchestratorService {
     public DepartmentOrderRoutingEntity confirmPaymentAndReleaseOrder(
             UUID facilityId, UUID orderId, PaymentClearanceOutcome confirmedOutcome,
             String paymentIdempotencyKey, String actorId) {
+        if (facilityId == null || FacilityContext.getFacilityId().filter(facilityId::equals).isEmpty()
+                || orderId == null) {
+            throw new AccessDeniedException("Matching active facility and order required for payment release");
+        }
+        Objects.requireNonNull(confirmedOutcome, "Payment clearance outcome is required");
+        if (paymentIdempotencyKey == null || paymentIdempotencyKey.isBlank()) {
+            throw new IllegalArgumentException("Payment idempotency key is required");
+        }
         DepartmentOrderRoutingEntity routing = routingRepo.findByFacilityIdAndOrderId(facilityId, orderId)
                 .orElseThrow(() -> new NoSuchElementException("Order routing task not found for order " + orderId));
-        if (!facilityId.equals(routing.getFacilityId())) {
-            throw new SecurityException("Cross-facility payment release denied");
+        if (!facilityId.equals(routing.getFacilityId()) || !orderId.equals(routing.getOrderId())) {
+            throw new AccessDeniedException("Payment release routing scope mismatch");
         }
-        if (processedEventRepo.findByFacilityIdAndIdempotencyKey(facilityId, paymentIdempotencyKey).isPresent()) {
+        Optional<DurableProcessedEventEntity> processed =
+                processedEventRepo.findByFacilityIdAndIdempotencyKey(facilityId, paymentIdempotencyKey);
+        if (processed.isPresent()) {
+            DurableProcessedEventEntity event = processed.get();
+            if (!facilityId.equals(event.getFacilityId())
+                    || !paymentIdempotencyKey.equals(event.getIdempotencyKey())
+                    || !CanonicalWorkflowEventType.ServiceCleared.name().equals(event.getEventType())) {
+                throw new AccessDeniedException("Payment release replay scope mismatch");
+            }
             return routing; // Idempotent replay: no duplicate state transition or event emission
         }
 

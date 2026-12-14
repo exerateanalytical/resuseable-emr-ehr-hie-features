@@ -23,7 +23,8 @@ import com.opeshealth.healthcore.quickstart.service.FhirConsentEnforcementServic
 import com.opeshealth.healthcore.quickstart.service.FhirConsentEnforcementService.SensitivityCategory;
 import com.opeshealth.healthcore.quickstart.service.FhirSubscriptionTopicService.SubscriptionEventDispatchRequest;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.hl7.fhir.instance.model.api.IBaseResource;
 import org.hl7.fhir.r4.model.BooleanType;
 import org.hl7.fhir.r4.model.Bundle;
@@ -273,7 +274,17 @@ public class ConsentService {
     private final Map<UUID, FhirConsentDirective> directivesById = new ConcurrentHashMap<>();
     private final Map<UUID, BreakTheGlassAuditFlag> auditFlagsById = new ConcurrentHashMap<>();
     private final Map<String, UUID> auditFlagIdByToken = new ConcurrentHashMap<>();
-    private final Map<UUID, PatientAiProcessingConsent> aiConsentsByPatientId = new ConcurrentHashMap<>();
+    private record ScopedPatient(UUID facilityId, UUID patientId) {}
+    private final Map<ScopedPatient, PatientAiProcessingConsent> aiConsentsByPatientId = new ConcurrentHashMap<>();
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId().orElseThrow(() ->
+                new AccessDeniedException("Active facility context required for consent"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
+        return active;
+    }
 
     @Autowired
     public ConsentService(
@@ -388,7 +399,7 @@ public class ConsentService {
                 ? parsed.getPolicyFirstRep().getUri()
                 : DS4P_POLICY_URI;
 
-        UUID resolvedFacilityId = facilityId != null ? facilityId : PatientService.DEFAULT_FACILITY_ID;
+        UUID resolvedFacilityId = requireFacility(facilityId);
         syncAiConsentFromParsedFhirConsent(resolvedFacilityId, patientId, parsed, validFrom, validUntil);
 
         return registerConsentDirective(new ConsentDirectiveRequest(
@@ -411,12 +422,13 @@ public class ConsentService {
         if (consentId == null) {
             throw new IllegalArgumentException("consentId is required");
         }
+        UUID facilityId = requireFacility(null);
         FhirConsentDirective found = directivesById.get(consentId);
-        if (found != null) {
+        if (found != null && facilityId.equals(found.facilityId())) {
             return found;
         }
         return enforcementService.listPatientConsents(null).stream()
-                .filter(c -> consentId.equals(c.consentId()))
+                .filter(c -> facilityId.equals(c.facilityId()) && consentId.equals(c.consentId()))
                 .findFirst()
                 .orElseThrow(() -> new NoSuchElementException("FHIR Consent directive not found: " + consentId));
     }
@@ -425,13 +437,16 @@ public class ConsentService {
      * Lists all {@link FhirConsentDirective} records for a patient (or all directives if {@code patientId} is null).
      */
     public List<FhirConsentDirective> listPatientConsents(UUID patientId) {
+        UUID facilityId = requireFacility(null);
         List<FhirConsentDirective> fromEnforcement = enforcementService.listPatientConsents(patientId);
         Map<UUID, FhirConsentDirective> merged = new LinkedHashMap<>();
         for (FhirConsentDirective dir : fromEnforcement) {
-            merged.put(dir.consentId(), dir);
+            if (facilityId.equals(dir.facilityId())) {
+                merged.put(dir.consentId(), dir);
+            }
         }
         for (FhirConsentDirective dir : directivesById.values()) {
-            if (patientId == null || Objects.equals(patientId, dir.patientId())) {
+            if (facilityId.equals(dir.facilityId()) && (patientId == null || Objects.equals(patientId, dir.patientId()))) {
                 merged.put(dir.consentId(), dir);
             }
         }
@@ -530,6 +545,7 @@ public class ConsentService {
             String breakTheGlassToken,
             List<ClinicalSegmentItem> items) {
 
+        requireFacility(null);
         SegmentedAccessEvaluationResult result = enforcementService.evaluateSegmentedAccess(
                 patientId, actorId, purposeOfUse, breakTheGlassToken, items);
 
@@ -538,7 +554,7 @@ public class ConsentService {
                     ? "DS4P_BREAK_THE_GLASS_OVERRIDE_ACCESS"
                     : (result.redactedItemsCount() > 0 ? "DS4P_SEGMENTED_REDACTED_ACCESS" : "DS4P_PERMITTED_ACCESS");
             fhirAuditLoggingService.recordFhirAccess(new FhirAccessAuditCommand(
-                    PatientService.DEFAULT_FACILITY_ID.toString(),
+                    requireFacility(null).toString(),
                     result.actorId(),
                     "ROLE_CLINICIAN",
                     auditAction,
@@ -649,7 +665,7 @@ public class ConsentService {
         if (request == null || request.patientId() == null) {
             throw new IllegalArgumentException("BreakTheGlassRequest with patientId is required");
         }
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
 
         if (request.clinicianId() == null || request.clinicianId().isBlank()
                 || request.emergencyReason() == null || request.emergencyReason().trim().length() < 10) {
@@ -779,7 +795,9 @@ public class ConsentService {
      * or {@code ESCALATED_UNAUTHORIZED_OVERRIDE}).
      */
     public List<BreakTheGlassAuditFlag> listBreakTheGlassAuditFlags(UUID patientId, String reviewStatus) {
+        UUID facilityId = requireFacility(null);
         return auditFlagsById.values().stream()
+                .filter(f -> facilityId.equals(f.facilityId()))
                 .filter(f -> patientId == null || Objects.equals(patientId, f.patientId()))
                 .filter(f -> reviewStatus == null || reviewStatus.isBlank()
                         || reviewStatus.trim().equalsIgnoreCase(f.reviewStatus()))
@@ -794,8 +812,9 @@ public class ConsentService {
         if (flagId == null) {
             throw new IllegalArgumentException("flagId is required");
         }
+        UUID facilityId = requireFacility(null);
         BreakTheGlassAuditFlag flag = auditFlagsById.get(flagId);
-        if (flag == null) {
+        if (flag == null || !facilityId.equals(flag.facilityId())) {
             throw new NoSuchElementException("Break-the-Glass audit flag not found: " + flagId);
         }
         return flag;
@@ -904,7 +923,7 @@ public class ConsentService {
         if (request == null || request.patientId() == null) {
             throw new IllegalArgumentException("AiProcessingConsentRequest with patientId is required");
         }
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         Instant now = Instant.now();
         Instant validFrom = request.validFrom() != null ? request.validFrom() : now;
         Instant validUntil = request.validUntil() != null
@@ -924,7 +943,8 @@ public class ConsentService {
         }
         normalizedFlags.put(AiProcessingScope.ALL_AI_PROCESSING, request.globalAiAssistedProcessingOptIn());
 
-        PatientAiProcessingConsent existing = aiConsentsByPatientId.get(request.patientId());
+        ScopedPatient key = new ScopedPatient(facilityId, request.patientId());
+        PatientAiProcessingConsent existing = aiConsentsByPatientId.get(key);
         UUID recordId = existing != null ? existing.consentRecordId() : UUID.randomUUID();
         String recordedBy = (request.recordedBy() != null && !request.recordedBy().isBlank())
                 ? request.recordedBy().trim()
@@ -954,7 +974,7 @@ public class ConsentService {
                 fhirConsentJson,
                 now
         );
-        aiConsentsByPatientId.put(request.patientId(), saved);
+        aiConsentsByPatientId.put(key, saved);
 
         if (fhirAuditLoggingService != null) {
             fhirAuditLoggingService.recordFhirAccess(new FhirAccessAuditCommand(
@@ -995,7 +1015,8 @@ public class ConsentService {
         if (patientId == null || scope == null) {
             throw new IllegalArgumentException("patientId and AiProcessingScope are required");
         }
-        PatientAiProcessingConsent existing = aiConsentsByPatientId.get(patientId);
+        UUID activeFacility = requireFacility(facilityId);
+        PatientAiProcessingConsent existing = aiConsentsByPatientId.get(new ScopedPatient(activeFacility, patientId));
         EnumMap<AiProcessingScope, Boolean> merged = new EnumMap<>(AiProcessingScope.class);
         if (existing != null && existing.scopeFlags() != null) {
             merged.putAll(existing.scopeFlags());
@@ -1011,7 +1032,7 @@ public class ConsentService {
             globalOptIn = existing != null ? existing.globalAiAssistedProcessingOptIn() : optIn;
         }
         return upsertAiProcessingConsent(new AiProcessingConsentRequest(
-                facilityId != null ? facilityId : (existing != null ? existing.facilityId() : PatientService.DEFAULT_FACILITY_ID),
+                activeFacility,
                 patientId,
                 globalOptIn,
                 merged,
@@ -1036,10 +1057,9 @@ public class ConsentService {
         if (patientId == null) {
             throw new IllegalArgumentException("patientId is required");
         }
-        PatientAiProcessingConsent existing = aiConsentsByPatientId.get(patientId);
-        UUID resolvedFacility = facilityId != null
-                ? facilityId
-                : (existing != null ? existing.facilityId() : PatientService.DEFAULT_FACILITY_ID);
+        UUID resolvedFacility = requireFacility(facilityId);
+        ScopedPatient key = new ScopedPatient(resolvedFacility, patientId);
+        PatientAiProcessingConsent existing = aiConsentsByPatientId.get(key);
         UUID recordId = existing != null ? existing.consentRecordId() : UUID.randomUUID();
         Instant now = Instant.now();
 
@@ -1072,7 +1092,7 @@ public class ConsentService {
                 fhirJson,
                 now
         );
-        aiConsentsByPatientId.put(patientId, revoked);
+        aiConsentsByPatientId.put(key, revoked);
 
         if (fhirAuditLoggingService != null) {
             fhirAuditLoggingService.recordFhirAccess(new FhirAccessAuditCommand(
@@ -1103,7 +1123,7 @@ public class ConsentService {
         if (patientId == null) {
             return Optional.empty();
         }
-        return Optional.ofNullable(aiConsentsByPatientId.get(patientId));
+        return Optional.ofNullable(aiConsentsByPatientId.get(new ScopedPatient(requireFacility(null), patientId)));
     }
 
     /**
@@ -1115,7 +1135,7 @@ public class ConsentService {
         if (patientId == null || scope == null) {
             return false;
         }
-        PatientAiProcessingConsent consent = aiConsentsByPatientId.get(patientId);
+        PatientAiProcessingConsent consent = aiConsentsByPatientId.get(new ScopedPatient(requireFacility(null), patientId));
         if (consent == null || !"active".equalsIgnoreCase(consent.status())) {
             return false;
         }
@@ -1336,7 +1356,7 @@ public class ConsentService {
             ));
         }
 
-        PatientAiProcessingConsent consent = aiConsentsByPatientId.get(patientId);
+        PatientAiProcessingConsent consent = aiConsentsByPatientId.get(new ScopedPatient(requireFacility(null), patientId));
         if (consent == null) {
             return recordAiConsentValidationAudit(new AiConsentValidationOutcome(
                     patientId, resourceType, resourceId, Set.copyOf(requestedScopes), false,
@@ -1552,7 +1572,7 @@ public class ConsentService {
     private AiConsentValidationOutcome recordAiConsentValidationAudit(AiConsentValidationOutcome outcome) {
         if (fhirAuditLoggingService != null) {
             fhirAuditLoggingService.recordFhirAccess(new FhirAccessAuditCommand(
-                    PatientService.DEFAULT_FACILITY_ID.toString(),
+                    requireFacility(null).toString(),
                     "FHIR_AI_CONSENT_VALIDATOR",
                     "ROLE_SYSTEM_VALIDATOR",
                     outcome.allowed() ? "FHIR_AI_CONSENT_VALIDATION_PERMITTED" : "FHIR_AI_CONSENT_VALIDATION_DENIED",

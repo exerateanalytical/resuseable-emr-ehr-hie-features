@@ -31,6 +31,7 @@ import org.slf4j.MDC;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -184,9 +185,9 @@ public class PatientAuditAspect {
         String methodName = pjp.getSignature().getName();
         String resourceType = resolveResourceType(pjp);
         String action = resolveHipaaAction(resourceType, methodName, req);
-        String userId = resolveUserId(req);
+        String userId = resolveUserId();
         String actorRole = resolveActorRole();
-        String facilityKey = resolveFacilityKey(req);
+        String facilityKey = resolveFacilityKey();
         String httpMethod = req != null ? req.getMethod() : resolveHttpMethodFallback(resourceType, methodName);
         String fallbackUri = switch (resourceType) {
             case "Practitioner" -> "/api/v1/practitioners";
@@ -494,22 +495,20 @@ public class PatientAuditAspect {
         };
     }
 
-    private static String resolveUserId(HttpServletRequest req) {
+    private static Authentication authenticatedActor() {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
-        if (auth != null && auth.isAuthenticated() && auth.getName() != null && !auth.getName().isBlank()) {
-            return auth.getName();
-        }
-        if (req != null) {
-            String actorHeader = req.getHeader("X-Actor-Id");
-            if (actorHeader != null && !actorHeader.isBlank()) {
-                return actorHeader.trim();
-            }
-        }
-        return "ANONYMOUS";
+        return auth != null && auth.isAuthenticated()
+                && !(auth instanceof AnonymousAuthenticationToken)
+                && auth.getName() != null && !auth.getName().isBlank() ? auth : null;
+    }
+
+    private static String resolveUserId() {
+        Authentication auth = authenticatedActor();
+        return auth != null ? auth.getName() : "ANONYMOUS";
     }
 
     private static String resolveActorRole() {
-        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        Authentication auth = authenticatedActor();
         if (auth != null && auth.getAuthorities() != null) {
             return auth.getAuthorities().stream()
                     .map(GrantedAuthority::getAuthority)
@@ -523,18 +522,9 @@ public class PatientAuditAspect {
         return "UNKNOWN";
     }
 
-    private static String resolveFacilityKey(HttpServletRequest req) {
-        var ctxFac = FacilityContext.getFacilityId();
-        if (ctxFac.isPresent()) {
-            return ctxFac.get().toString();
-        }
-        if (req != null) {
-            String header = req.getHeader("X-Facility-Id");
-            if (header != null && !header.isBlank()) {
-                return header.trim();
-            }
-        }
-        return "GLOBAL";
+    private static String resolveFacilityKey() {
+        // Unscoped attempts must not be attributed to a facility selected by the caller.
+        return FacilityContext.getFacilityId().map(UUID::toString).orElse("UNSCOPED");
     }
 
     private static String resolveSourceIp(HttpServletRequest req) {
@@ -550,7 +540,7 @@ public class PatientAuditAspect {
     }
 
     private static String resolveCorrelationId(HttpServletRequest req) {
-        String mdc = MDC.get(CorrelationAndPhiGuard.MDC_CORRELATION_ID);
+        String mdc = MDC.get(CorrelationAndPhiGuard.MDC_KEY);
         if (mdc != null && !mdc.isBlank()) {
             return mdc;
         }

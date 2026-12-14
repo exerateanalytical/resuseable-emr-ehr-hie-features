@@ -16,6 +16,8 @@ import com.opeshealth.healthcore.ops.service.HospitalOpsService;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.CredentialRepository;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.WorkforceRosterRepository;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -31,9 +33,9 @@ import java.util.*;
 
 /**
  * End-to-end Workforce Medical License Expiry Gate &amp; Safe Clinical Duty-Hour Roster
- * module enforcing valid medical council licensure prior to shift assignment, blocking
- * unsafe consecutive night-to-morning turnaround shifts, and auditing credential expiry
- * windows in PostgreSQL.
+ * draft module checking recorded credential fields, facility scope and a previous-day
+ * night-to-day/morning restriction. Recorded credentials are not independent council
+ * verification; full duty-hour, concurrency and escalation workflows remain outstanding.
  */
 @AutoConfiguration(after = HospitalOpsAutoConfiguration.class)
 public class WorkforceRosterStarter {
@@ -100,24 +102,45 @@ public class WorkforceRosterStarter {
             if (req.facilityId() == null || req.practitionerId() == null || req.practitionerId().isBlank()) {
                 throw new IllegalArgumentException("facilityId and practitionerId are required for shift assignment");
             }
-            LocalDate shiftDate = req.shiftDate() != null ? req.shiftDate() : LocalDate.now();
-            String normShift = req.shiftType() != null ? req.shiftType().trim().toUpperCase(Locale.ROOT) : "MORNING";
+            UUID facility = requireScope(req.facilityId());
+            if (req.shiftDate() == null || req.department() == null || req.department().isBlank()
+                    || req.department().trim().length() > 64 || req.practitionerId().trim().length() > 120
+                    || req.shiftType() == null) {
+                throw new IllegalArgumentException("Explicit valid shift date, department, practitioner and shift type required");
+            }
+            LocalDate shiftDate = req.shiftDate();
+            String normShift = req.shiftType().trim().toUpperCase(Locale.ROOT);
+            if (!Set.of("DAY", "MORNING", "NIGHT", "ON_CALL").contains(normShift)) {
+                throw new IllegalArgumentException("Unsupported shift type");
+            }
+            // The existing entity has no independent escalation flag. Never silently discard it.
+            if (req.onCallEscalation()) {
+                throw new IllegalArgumentException("On-call escalation requires a persistent escalation workflow");
+            }
 
             PractitionerCredentialEntity cred = credentialRepository
                     .findByFacilityIdAndPractitionerId(req.facilityId(), req.practitionerId().trim())
                     .orElseThrow(() -> new SecurityException("Cannot roster practitioner '" + req.practitionerId()
                             + "': no verified medical council credential on file for facility " + req.facilityId()));
 
-            if (cred.isSuspended() || cred.getLicenseExpiresOn() == null || cred.getLicenseExpiresOn().isBefore(shiftDate)) {
+            if (!facility.equals(cred.getFacilityId()) || !req.practitionerId().trim().equals(cred.getPractitionerId())) {
+                throw new AccessDeniedException("Credential scope mismatch");
+            }
+            if (cred.isSuspended() || cred.getExpiresOn() == null || cred.getExpiresOn().isBefore(shiftDate)
+                    || cred.getLicenseNumber() == null || cred.getLicenseNumber().isBlank()
+                    || cred.getRegulatoryCouncil() == null || cred.getRegulatoryCouncil().isBlank()) {
                 throw new SecurityException("Clinical License Gate blocked shift assignment for '"
-                        + req.practitionerId() + "': license expired on " + cred.getLicenseExpiresOn()
+                        + req.practitionerId() + "': license expired on " + cred.getExpiresOn()
                         + " or suspended=" + cred.isSuspended());
             }
 
             // Safe Duty-Hour Fatigue Check: block MORNING shift if practitioner worked NIGHT shift the previous day
-            if ("MORNING".equals(normShift)) {
+            if ("MORNING".equals(normShift) || "DAY".equals(normShift)) {
                 List<WorkforceRosterEntity> prevDayShifts = workforceRosterRepository
                         .findByFacilityIdAndShiftDate(req.facilityId(), shiftDate.minusDays(1));
+                if (prevDayShifts.stream().anyMatch(s -> !facility.equals(s.getFacilityId()))) {
+                    throw new AccessDeniedException("Roster scope mismatch");
+                }
                 boolean workedPrevNight = prevDayShifts.stream().anyMatch(s ->
                         req.practitionerId().trim().equalsIgnoreCase(s.getPractitionerId())
                                 && "NIGHT".equalsIgnoreCase(s.getShiftType()));
@@ -131,10 +154,9 @@ public class WorkforceRosterStarter {
             WorkforceRosterEntity roster = new WorkforceRosterEntity();
             roster.setFacilityId(req.facilityId());
             roster.setPractitionerId(req.practitionerId().trim());
-            roster.setDepartment(req.department() != null && !req.department().isBlank() ? req.department().trim() : "GENERAL_MEDICINE");
+            roster.setDepartmentCode(req.department().trim());
             roster.setShiftDate(shiftDate);
             roster.setShiftType(normShift);
-            roster.setOnCallEscalation(req.onCallEscalation());
 
             return workforceRosterRepository.save(roster);
         }
@@ -144,9 +166,11 @@ public class WorkforceRosterStarter {
          */
         @Transactional(readOnly = true)
         public CredentialComplianceAudit auditFacilityCredentials(UUID facilityId) {
-            List<PractitionerCredentialEntity> all = credentialRepository.findAll().stream()
-                    .filter(c -> facilityId == null || facilityId.equals(c.getFacilityId()))
-                    .toList();
+            UUID facility = requireScope(facilityId);
+            List<PractitionerCredentialEntity> all = credentialRepository.findByFacilityId(facility);
+            if (all.stream().anyMatch(c -> !facility.equals(c.getFacilityId()))) {
+                throw new AccessDeniedException("Credential audit scope mismatch");
+            }
 
             LocalDate today = LocalDate.now();
             LocalDate thirtyDaysOut = today.plus(30, ChronoUnit.DAYS);
@@ -156,12 +180,14 @@ public class WorkforceRosterStarter {
             List<String> blocked = new ArrayList<>();
 
             for (PractitionerCredentialEntity c : all) {
-                if (c.isSuspended() || c.getLicenseExpiresOn() == null || c.getLicenseExpiresOn().isBefore(today)) {
+                if (c.isSuspended() || c.getExpiresOn() == null || c.getExpiresOn().isBefore(today)
+                        || c.getLicenseNumber() == null || c.getLicenseNumber().isBlank()
+                        || c.getRegulatoryCouncil() == null || c.getRegulatoryCouncil().isBlank()) {
                     expiredOrSuspended++;
                     blocked.add(c.getPractitionerId());
                 } else {
                     valid++;
-                    if (!c.getLicenseExpiresOn().isAfter(thirtyDaysOut)) {
+                    if (!c.getExpiresOn().isAfter(thirtyDaysOut)) {
                         expiringSoon++;
                     }
                 }
@@ -175,6 +201,15 @@ public class WorkforceRosterStarter {
                     expiredOrSuspended,
                     List.copyOf(blocked)
             );
+        }
+
+        private static UUID requireScope(UUID requestedFacility) {
+            UUID active = FacilityContext.getFacilityId()
+                    .orElseThrow(() -> new AccessDeniedException("Active facility required"));
+            if (!active.equals(requestedFacility)) {
+                throw new AccessDeniedException("Explicit matching facility required");
+            }
+            return active;
         }
     }
 
@@ -199,7 +234,7 @@ public class WorkforceRosterStarter {
         @GetMapping("/credential-audit")
         @PreAuthorize("hasAuthority('PERM_facility:manage') or hasAuthority('PERM_staff:onboard')")
         @Operation(summary = "Audit medical council license validity and upcoming 30-day expirations")
-        public CredentialComplianceAudit auditCredentials(@RequestParam(required = false) UUID facilityId) {
+        public CredentialComplianceAudit auditCredentials(@RequestParam UUID facilityId) {
             return rosterService.auditFacilityCredentials(facilityId);
         }
     }

@@ -23,12 +23,13 @@ import com.opeshealth.healthcore.governance.service.TenantGovernanceService;
 import com.opeshealth.healthcore.governance.service.TenantGovernanceService.*;
 import com.opeshealth.healthcore.integrationops.service.IntegrationOpsService;
 import com.opeshealth.healthcore.integrationops.service.IntegrationOpsService.EnqueueMessageRequest;
+import com.opeshealth.healthcore.integrationops.service.IntegrationOpsService.RecordFailureRequest;
 import com.opeshealth.healthcore.integrationops.service.IntegrationOpsService.UpsertPartnerRequest;
 import com.opeshealth.healthcore.mpi.domain.MpiEntities.PatientAggregateEntity;
 import com.opeshealth.healthcore.mpi.service.MpiCommandService;
 import com.opeshealth.healthcore.mpi.service.MpiCommandService.PatientRepository;
 import com.opeshealth.healthcore.mpi.service.MpiCommandService.RegisterPatientCommand;
-import com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.BloodUnitEntity;
+import com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.BloodComponentUnitEntity;
 import com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.SurgicalScheduleEntity;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.BloodUnitRepository;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.SurgicalScheduleRepository;
@@ -193,6 +194,10 @@ public class DemoHospitalDataSeeder implements ApplicationRunner {
                     "DemoHospitalDataSeeder cannot execute while 'prod' or 'production' profile is active.");
         }
 
+        if (!Arrays.asList(environment.getActiveProfiles()).contains("dev-seed")) {
+            throw new IllegalStateException("Explicit dev-seed profile is required for demonstration fixtures.");
+        }
+
         TenantOrganizationEntity org = orgRepo.findByOrgCode(DEMO_ORG_CODE)
                 .orElseGet(() -> governanceService.createOrganization(new CreateOrganizationRequest(
                         DEMO_ORG_CODE, "Cameroon Reference Health Network", "HOSPITAL_NETWORK", "CM")));
@@ -212,6 +217,7 @@ public class DemoHospitalDataSeeder implements ApplicationRunner {
             return facilityId;
         }
 
+        UUID previousFacility = FacilityContext.getFacilityId().orElse(null);
         try {
             FacilityContext.setFacilityId(facilityId);
 
@@ -344,7 +350,7 @@ public class DemoHospitalDataSeeder implements ApplicationRunner {
             specimen.setFacilityId(facilityId);
             specimen.setPatientId(p4.getId());
             specimen.setSpecimenType("SERUM_CHEMISTRY");
-            specimen.setLoincPanelCode("24323-8");
+            // A specimen has no panel code field. Do not invent a lab-order linkage.
             specimen.setAccessionBarcode("SPEC-DLA-2026-01");
             pharmacyLisService.accessionSpecimen(specimen);
 
@@ -367,11 +373,11 @@ public class DemoHospitalDataSeeder implements ApplicationRunner {
                 radiologyService.scheduleImagingExam(new ScheduleExamRequest(
                         p4.getId(), enc2.getId(), "CT", "71260", "CT Chest with Contrast",
                         "THORAX", "Rule out pulmonary embolism in hypertensive inpatient",
-                        "CT_AE_01", "dr.ngono", true, Instant.now().plus(Duration.ofMinutes(30))));
+                        "CT_AE_01", "dr.ngono", true, null));
                 radiologyService.scheduleImagingExam(new ScheduleExamRequest(
                         p1.getId(), enc1.getId(), "CR", "71046", "Chest X-Ray PA & Lateral",
                         "CHEST", "Persistent fever workup",
-                        "CR_AE_01", "dr.ekane", false, Instant.now().plus(Duration.ofHours(1))));
+                        "CR_AE_01", "dr.ekane", false, null));
             }
 
             // 10. Emergency Department Triage & NEWS2 Escalation Board
@@ -385,7 +391,7 @@ public class DemoHospitalDataSeeder implements ApplicationRunner {
 
             // 11. Blood Bank Inventory & Operating Theater Schedule
             if (bloodUnitRepo != null) {
-                BloodUnitEntity unit1 = new BloodUnitEntity();
+                BloodComponentUnitEntity unit1 = new BloodComponentUnitEntity();
                 unit1.setFacilityId(facilityId);
                 unit1.setIsbtUnitCode("W000026001001");
                 unit1.setComponentType("PRBC");
@@ -394,7 +400,7 @@ public class DemoHospitalDataSeeder implements ApplicationRunner {
                 unit1.setStatus("AVAILABLE");
                 bloodUnitRepo.save(unit1);
 
-                BloodUnitEntity unit2 = new BloodUnitEntity();
+                BloodComponentUnitEntity unit2 = new BloodComponentUnitEntity();
                 unit2.setFacilityId(facilityId);
                 unit2.setIsbtUnitCode("W000026001002");
                 unit2.setComponentType("FFP");
@@ -420,18 +426,19 @@ public class DemoHospitalDataSeeder implements ApplicationRunner {
             // 12. Integration Operations Partner Profiles & Message Ledger
             if (integrationOpsService != null) {
                 var natHie = integrationOpsService.upsertPartnerProfile(new UpsertPartnerRequest(
-                        "CM-NAT-HIE", "Cameroon National HIE Hub", "FHIR_R4",
-                        "https://hie.sante.cm/fhir", "MTLS", "Patient,Observation,Bundle", 180, true), "dev-seed");
+                        "CM-NAT-HIE", "Synthetic National HIE Fixture (not a government endpoint)", "FHIR_R4",
+                        "https://demo-hie.invalid/fhir", "MTLS", "Patient,Observation,Bundle", 180, true), "dev-seed");
                 var labHl7 = integrationOpsService.upsertPartnerProfile(new UpsertPartnerRequest(
                         "REF-LAB-MLLP", "Central Reference Lab Interface", "HL7_V2",
-                        "mllp://lis.douala-ref.local:2575", "MTLS", "ORM^O01,ORU^R01", 300, true), "dev-seed");
+                        "mllp://demo-lis.invalid:2575", "MTLS", "ORM^O01,ORU^R01", 300, true), "dev-seed");
                 integrationOpsService.enqueueOutbound(new EnqueueMessageRequest(
                         natHie.getId(), "DLA-FHIR-IPS-001", "Bundle",
                         "{\"resourceType\":\"Bundle\",\"type\":\"document\",\"id\":\"demo-ips-1\"}", 5), "dev-seed");
                 var failedMsg = integrationOpsService.enqueueOutbound(new EnqueueMessageRequest(
                         labHl7.getId(), "DLA-HL7-ORM-001", "ORM^O01",
                         "MSH|^~\\&|HIS|DLA|LIS|REF|202611200800||ORM^O01|ORM001|P|2.5.1\r", 1), "dev-seed");
-                integrationOpsService.recordDeliveryFailure(failedMsg.getId(), "Initial MLLP timeout during simulated night cutover");
+                integrationOpsService.recordDeliveryFailure(failedMsg.getId(),
+                        new RecordFailureRequest(null, "DEMO_MLLP_TIMEOUT", "Synthetic timeout during simulated night cutover"), "dev-seed");
             }
 
             // 13. Revenue Tariffs, Clinical Coding & Insurance Claims
@@ -467,7 +474,11 @@ public class DemoHospitalDataSeeder implements ApplicationRunner {
                     DEMO_FACILITY_CODE, facilityId);
             return facilityId;
         } finally {
-            FacilityContext.clear();
+            if (previousFacility == null) {
+                FacilityContext.clear();
+            } else {
+                FacilityContext.setFacilityId(previousFacility);
+            }
         }
     }
 }

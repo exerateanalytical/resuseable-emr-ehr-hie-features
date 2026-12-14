@@ -36,6 +36,9 @@ jobs:
           java-version: '25'
           cache: maven
 
+      - name: Verify fixture matrix scheduling policy
+        run: python3 -m unittest discover -s scripts -p test_fixture_matrix_policy.py -v
+
       - name: Run 22 core, platform, and specialty starter test suites with JaCoCo
         run: |
           MODULES=(
@@ -124,6 +127,8 @@ jobs:
     needs: run-22-test-suites
     strategy:
       fail-fast: false
+      # Bound simultaneous cold Maven downloads; still run every selected pack.
+      max-parallel: 2
       matrix:
         pack:
           - healthcore-pack-pharmacy
@@ -138,8 +143,15 @@ jobs:
       - name: Skip non-matching pack when workflow_dispatch filter is set
         id: filter
         shell: bash
+        env:
+          PACK_FILTER: ${{ inputs.pack_filter || '' }}
+          PACK_NAME: ${{ matrix.pack }}
         run: |
-          if [ -n "${{ github.event.inputs.pack_filter }}" ] && [ "${{ github.event.inputs.pack_filter }}" != "${{ matrix.pack }}" ]; then
+          case "$PACK_FILTER" in
+            ""|healthcore-pack-pharmacy|healthcore-pack-diagnostics|healthcore-pack-pharma-manufacturing|healthcore-pack-life-sciences|healthcore-pack-emr|healthcore-pack-ehr|healthcore-pack-his|healthcore-pack-hie) ;;
+            *) echo "Invalid pack selection" >&2; exit 1 ;;
+          esac
+          if [ -n "$PACK_FILTER" ] && [ "$PACK_FILTER" != "$PACK_NAME" ]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -160,9 +172,8 @@ jobs:
       - name: Install HealthCore BOM, selected pack, and healthcore-testing to local Maven repository
         if: steps.filter.outputs.skip != 'true'
         run: |
-          mvn -B -ntp install -DskipTests \
-            -pl "healthcore-bom,packs/${{ matrix.pack }},healthcore-testing" \
-            -am
+          python3 -m unittest discover -s scripts -p test_maven_fixture_install_retry.py
+          python3 scripts/maven_fixture_install_retry.py "${{ matrix.pack }}"
 
       - name: Run IndustryPackFixtureIsolationTest for ${{ matrix.pack }}
         if: steps.filter.outputs.skip != 'true'
@@ -286,6 +297,17 @@ jobs:
     needs: [ run-22-test-suites, verify-8-industry-packs-isolation ]
     if: always()
     steps:
+      - name: Checkout evidence reporting code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify pack evidence reporting regressions
+        run: python3 -m unittest discover -s scripts -p test_pack_isolation_evidence.py -v
+
+      - name: Verify suite evidence reporting regressions
+        run: python3 -m unittest discover -s scripts -p test_suite_evidence.py -v
+
       - name: Download Surefire 22-suite XML reports
         uses: actions/download-artifact@v4
         with:
@@ -306,9 +328,12 @@ jobs:
         env:
           SUITE_JOB_STATUS: ${{ needs.run-22-test-suites.result }}
           PACK_JOB_STATUS: ${{ needs.verify-8-industry-packs-isolation.result }}
+          PACK_FILTER: ${{ inputs.pack_filter || '' }}
         run: |
           python3 - <<'PY'
           import os, pathlib, xml.etree.ElementTree as ET
+          from scripts.suite_evidence import parse_surefire, suite_status as classify_suite
+          from scripts.pack_isolation_evidence import pack_evidence
 
           MODULES_22 = [
               "healthcore-starter-scheduling",
@@ -351,18 +376,6 @@ jobs:
                   counters[ctype] = (covered, missed)
               return counters
 
-          def parse_surefire(mod_dir: pathlib.Path):
-              tests = failures = errors = skipped = 0
-              if not mod_dir.is_dir():
-                  return tests, failures, errors, skipped
-              for xf in mod_dir.glob("TEST-*.xml"):
-                  root = ET.parse(xf).getroot()
-                  tests += int(root.attrib.get("tests", "0"))
-                  failures += int(root.attrib.get("failures", "0"))
-                  errors += int(root.attrib.get("errors", "0"))
-                  skipped += int(root.attrib.get("skipped", "0"))
-              return tests, failures, errors, skipped
-
           def pct(cov: int, miss: int) -> float:
               total = cov + miss
               return (100.0 * cov / total) if total > 0 else 0.0
@@ -372,7 +385,7 @@ jobs:
 
           rows = []
           completed_modules = 0
-          total_tests = total_fail = total_err = 0
+          total_tests = total_fail = total_err = total_skipped = 0
           tot_line_cov = tot_line_miss = 0
           tot_inst_cov = tot_inst_miss = 0
           tot_br_cov = tot_br_miss = 0
@@ -384,7 +397,9 @@ jobs:
               total_tests += t
               total_fail += f
               total_err += e
-              passed = (t > 0 and f == 0 and e == 0)
+              total_skipped += s
+              status = classify_suite(t, f, e, s)
+              passed = status == "PASS"
               if passed:
                   completed_modules += 1
 
@@ -399,9 +414,8 @@ jobs:
               line_p = pct(lc, lm)
               inst_p = pct(ic, im)
               br_p = pct(bc, bm)
-              status = "✅ PASS" if passed else ("❌ FAIL" if t > 0 else "⚠️ NO REPORT")
               rows.append(
-                  f"| `{mod}` | {status} | {t} ({f}F/{e}E) | `{bar(line_p)}` **{line_p:.1f}%** | {inst_p:.1f}% | {br_p:.1f}% |"
+                  f"| `{mod}` | {status} | {t} ({f}F/{e}E/{s}S) | `{bar(line_p)}` **{line_p:.1f}%** | {inst_p:.1f}% | {br_p:.1f}% |"
               )
 
           completion_pct = 100.0 * completed_modules / len(MODULES_22)
@@ -411,17 +425,18 @@ jobs:
 
           suite_status = os.environ.get("SUITE_JOB_STATUS", "unknown")
           pack_status = os.environ.get("PACK_JOB_STATUS", "unknown")
+          pack_result = pack_evidence(suite_status, pack_status, os.environ.get("PACK_FILTER", ""))
 
           md_lines = [
               "<!-- healthcore-jacoco-coverage-report -->",
               "## OPES HealthCore — 22-Module JaCoCo Coverage & 8-Pack Isolation Report",
               "",
-              f"**Test Suite Completion (22 Modules):** `{bar(completion_pct, 20)}` **{completed_modules}/{len(MODULES_22)} ({completion_pct:.0f}%)**",
+              f"**Fully Passed Suites (22 Modules):** `{bar(completion_pct, 20)}` **{completed_modules}/{len(MODULES_22)} ({completion_pct:.0f}%)**",
               "",
               "| Gate | Status | Aggregate Metric |",
               "|---|---|---|",
-              f"| 22 Module Test Suites (`run-22-test-suites`) | `{suite_status}` | **{total_tests}** tests executed ({total_fail} failures, {total_err} errors) |",
-              f"| 8 Industry Packs Isolated (`verify-8-industry-packs-isolation`) | `{pack_status}` | All 8 packs verified with `HealthCoreDataFixture` |",
+              f"| 22 Module Test Suites (`run-22-test-suites`) | `{suite_status}` | **{total_tests}** reported tests ({total_fail} failures, {total_err} errors, {total_skipped} skipped) |",
+              f"| Industry pack isolation (`verify-8-industry-packs-isolation`) | `{pack_status}` | {pack_result} |",
               f"| Aggregate JaCoCo Line Coverage | `{bar(agg_line)}` | **{agg_line:.1f}%** ({tot_line_cov}/{tot_line_cov + tot_line_miss} lines) |",
               f"| Aggregate JaCoCo Instruction / Branch Coverage | `{bar(agg_inst)}` | **{agg_inst:.1f}%** instructions · **{agg_br:.1f}%** branches |",
               "",
@@ -432,7 +447,7 @@ jobs:
               *rows,
               "",
               "<details>",
-              "<summary>Verified Industry Capability Packs (8/8 Isolated with HealthCoreDataFixture)</summary>",
+              "<summary>Configured industry capability packs (not individual job results)</summary>",
               "",
               "1. `healthcore-pack-pharmacy`",
               "2. `healthcore-pack-diagnostics`",

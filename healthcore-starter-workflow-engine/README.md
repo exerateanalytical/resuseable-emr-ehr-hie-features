@@ -45,6 +45,18 @@ Sole migration authority: **Liquibase** (portable `${uuid_type}`, `${ts_type}`, 
 ## 9. Tenant Scope
 - Strictly scoped by authenticated `FacilityContext` (`facility_id`) and Hibernate `facilityFilter` / PostgreSQL Row-Level Security (RLS) policies where relational persistence is used.
 
+- Direct service consumers of `listActiveByFacility` and `listDefinitions` must supply the same non-null facility as the trusted active context. Missing or mismatched context is denied before repository access; foreign, null or ineligible returned rows deny the entire listing rather than exposing partial results. Existing REST permission checks remain required. This is a service-level guard, not proof of database RLS or HTTP authorization.
+
+- Custom definition publication requires a matching trusted facility before lookup. A previous version must belong to that facility, match the canonical workflow code and be active before deactivation. Existing REST publication permissions remain required; concurrent publication, actor attribution and database transaction isolation are separate verification obligations.
+
+- Catalog seeding requires a matching trusted facility before lookup. All existing active definitions must match the requested facility and template code before any missing template is inserted. Existing custom versions are preserved. Sequential idempotency is covered by synthetic service tests; concurrent seeding and database rollback remain separate verification obligations.
+
+- Workflow start and transition graph resolution require a matching trusted facility before definition lookup. A returned custom graph must match that facility and canonical workflow code and be active; inconsistent records are denied before parsing, mutation, hooks, audit logs or outbox writes, not replaced with a built-in fallback. Built-in fallback remains available when no custom definition exists. Patient ownership, actor attribution, version pinning and database isolation remain separate verification obligations.
+
+- Signed-order routing requires a matching trusted facility before the idempotency lookup, including when no child workflow is configured. A replay must match the persisted facility, key, patient, encounter, order, parent, target department and external pharmacy code. Mismatches deny access without routing writes, billing evaluation, child workflow or outbox activity. This is not full signed-payload binding, patient ownership proof or concurrent replay assurance.
+
+- Payment release requires matching trusted facility and non-null order before lookup, a non-null outcome and a non-blank idempotency key. Returned routing rows must match facility and order; existing processed events must match facility, key and ServiceCleared type. Inconsistent rows fail closed before writes. This does not bind the receipt to an order or outcome, establish payment authority, or prove concurrent settlement integrity; durable payload binding and database tests remain required.
+
 ## 10. Audit Events
 - `WORKFLOW_DEFINE_CUSTOM`, `WORKFLOW_SEED_CATALOG`, `WORKFLOW_START`, `WORKFLOW_TRANSITION`
 

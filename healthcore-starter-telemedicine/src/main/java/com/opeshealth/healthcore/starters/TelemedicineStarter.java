@@ -13,6 +13,8 @@ import com.opeshealth.healthcore.ops.autoconfigure.HospitalOpsAutoConfiguration;
 import com.opeshealth.healthcore.ops.domain.HospitalOpsEntities.TelemedicineSessionEntity;
 import com.opeshealth.healthcore.ops.service.HospitalOpsService.TelemedicineRepository;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -92,16 +94,20 @@ public class TelemedicineStarter {
                 throw new IllegalArgumentException("patientId and practitionerId are required to provision a Telemedicine session");
             }
 
+            UUID facility = activeFacility();
+            if (req.facilityId() != null && !facility.equals(req.facilityId())) {
+                throw new AccessDeniedException("Requested facility is outside active scope");
+            }
             TelemedicineSessionEntity entity = new TelemedicineSessionEntity();
-            entity.setFacilityId(req.facilityId() != null ? req.facilityId() : new UUID(0L, 1L));
+            entity.setFacilityId(facility);
             entity.setPatientId(req.patientId());
-            entity.setPractitionerId(req.practitionerId().trim());
+            entity.setClinicianId(req.practitionerId().trim());
 
             int bw = req.initialBandwidthKbps() > 0 ? req.initialBandwidthKbps() : 512;
             boolean lowBw = bw < 250;
-            entity.setLowBandwidth3gMode(lowBw);
+            entity.setLowBandwidthAudioMode(lowBw);
             entity.setStatus(lowBw ? "ACTIVE_3G_AUDIO_FALLBACK" : "ACTIVE_WEBRTC_VIDEO");
-            entity.setRoomToken(generateSignedRoomToken(entity.getFacilityId(), req.patientId(), req.practitionerId()));
+            entity.setSignalingRoomToken(generateSignedRoomToken(entity.getFacilityId(), req.patientId(), req.practitionerId()));
 
             return telemedicineRepository.save(entity);
         }
@@ -115,8 +121,13 @@ public class TelemedicineStarter {
         @ClinicalAudit(action = "TELEMEDICINE_ADAPT_BANDWIDTH", resourceType = "TelemedicineSession")
         public AdaptiveBandwidthDecision evaluateAndAdaptBandwidth(UUID sessionId, NetworkTelemetryUpdate telemetry) {
             Objects.requireNonNull(telemetry, "NetworkTelemetryUpdate must not be null");
-            TelemedicineSessionEntity session = telemedicineRepository.findById(sessionId)
-                    .orElseThrow(() -> new NoSuchElementException("Telemedicine session not found: " + sessionId));
+            UUID facility = activeFacility();
+            Objects.requireNonNull(sessionId, "sessionId must not be null");
+            TelemedicineSessionEntity session = telemedicineRepository.findByIdAndFacilityId(sessionId, facility)
+                    .orElseThrow(() -> new NoSuchElementException("Telemedicine session not found"));
+            if (!facility.equals(session.getFacilityId())) {
+                throw new AccessDeniedException("Session is outside active facility scope");
+            }
 
             String previousMode = session.getStatus();
             int kbps = Math.max(0, telemetry.availableBandwidthKbps());
@@ -150,19 +161,24 @@ public class TelemedicineStarter {
                 advisory = "Optimal broadband link (" + kbps + " kbps). Operating in 720p30 HD clinical video mode.";
             }
 
-            session.setLowBandwidth3gMode(lowBwFallback);
+            session.setLowBandwidthAudioMode(lowBwFallback);
             session.setStatus(newMode);
             telemedicineRepository.save(session);
 
             return new AdaptiveBandwidthDecision(
                     session.getId(),
-                    session.getRoomToken(),
+                    session.getSignalingRoomToken(),
                     previousMode,
                     newMode,
                     lowBwFallback,
                     codecProfile,
                     advisory
             );
+        }
+
+        private static UUID activeFacility() {
+            return FacilityContext.getFacilityId().orElseThrow(
+                    () -> new AccessDeniedException("Active facility scope required"));
         }
 
         private static String generateSignedRoomToken(UUID facilityId, UUID patientId, String practitionerId) {

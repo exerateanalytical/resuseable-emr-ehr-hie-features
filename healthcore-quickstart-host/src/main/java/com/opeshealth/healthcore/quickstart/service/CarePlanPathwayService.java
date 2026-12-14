@@ -11,7 +11,8 @@ package com.opeshealth.healthcore.quickstart.service;
 
 import com.opeshealth.healthcore.quickstart.service.FhirAuditLoggingService.FhirAccessAuditCommand;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -160,7 +161,7 @@ public class CarePlanPathwayService {
             throw new IllegalArgumentException("EnrollCarePlanRequest with patientId and pathwayCode is required");
         }
         UUID id = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         LocalDate start = request.startDate() != null ? request.startDate() : LocalDate.now();
         String clinician = request.leadClinicianId() != null && !request.leadClinicianId().isBlank()
                 ? request.leadClinicianId().trim()
@@ -194,37 +195,30 @@ public class CarePlanPathwayService {
     }
 
     /**
-     * Marks a CarePlan milestone task completed and checks if associated clinical goals are achieved.
+     * Marks a CarePlan milestone task completed without inferring clinical goal achievement.
      */
     @ClinicalAudit(action = "FHIR_CAREPLAN_TASK_COMPLETE", resourceType = "Task")
     public LongitudinalCarePlan completeCarePlanTask(UUID carePlanId, UUID taskId, String clinicianId) {
+        UUID facility = requireFacility(null);
         CarePlanState state = carePlansById.get(carePlanId);
-        if (state == null) {
+        if (state == null || !facility.equals(state.facilityId)) {
             throw new NoSuchElementException("CarePlan not found: " + carePlanId);
         }
         String actor = clinicianId != null && !clinicianId.isBlank() ? clinicianId.trim() : "clinician";
-        boolean matched = false;
-        for (int i = 0; i < state.tasks.size(); i++) {
-            CarePlanTask t = state.tasks.get(i);
-            if (taskId.equals(t.taskId())) {
-                state.tasks.set(i, new CarePlanTask(
-                        t.taskId(), t.title(), t.code(), "completed", t.dueDate(), Instant.now(), actor));
-                matched = true;
-                break;
+        synchronized (state) {
+            for (int i = 0; i < state.tasks.size(); i++) {
+                CarePlanTask t = state.tasks.get(i);
+                if (taskId.equals(t.taskId())) {
+                    if (!"completed".equalsIgnoreCase(t.status())) {
+                        state.tasks.set(i, new CarePlanTask(
+                                t.taskId(), t.title(), t.code(), "completed", t.dueDate(), Instant.now(), actor));
+                    }
+                    // Task completion alone does not prove a clinical outcome.
+                    return toSnapshot(state);
+                }
             }
-        }
-        if (!matched) {
             throw new NoSuchElementException("CarePlan Task not found: " + taskId);
         }
-        boolean allDone = state.tasks.stream().allMatch(t -> "completed".equalsIgnoreCase(t.status()));
-        if (allDone) {
-            for (int i = 0; i < state.goals.size(); i++) {
-                CarePlanGoal g = state.goals.get(i);
-                state.goals.set(i, new CarePlanGoal(
-                        g.goalId(), g.description(), g.loincCode(), g.targetMeasureText(), "achieved", g.targetDate()));
-            }
-        }
-        return toSnapshot(state);
     }
 
     /**
@@ -234,9 +228,10 @@ public class CarePlanPathwayService {
         if (patientId == null) {
             throw new IllegalArgumentException("patientId is required");
         }
+        UUID facility = requireFacility(null);
         LocalDate asOf = referenceDate != null ? referenceDate : LocalDate.now();
         List<CarePlanState> activePlans = carePlansById.values().stream()
-                .filter(p -> patientId.equals(p.patientId) && "active".equalsIgnoreCase(p.status))
+                .filter(p -> facility.equals(p.facilityId) && patientId.equals(p.patientId) && "active".equalsIgnoreCase(p.status))
                 .toList();
 
         int openTasks = 0;
@@ -273,11 +268,22 @@ public class CarePlanPathwayService {
     }
 
     public List<LongitudinalCarePlan> listPatientCarePlans(UUID patientId) {
+        UUID facility = requireFacility(null);
         return carePlansById.values().stream()
+                .filter(p -> facility.equals(p.facilityId))
                 .filter(p -> patientId == null || Objects.equals(patientId, p.patientId))
                 .sorted(Comparator.comparing((CarePlanState p) -> p.createdAt).reversed())
                 .map(this::toSnapshot)
                 .toList();
+    }
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
+        return active;
     }
 
     private static void populateDefaultGoalsAndTasks(CarePlanState state) {

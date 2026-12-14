@@ -9,10 +9,10 @@
  */
 package com.opeshealth.healthcore.quickstart.service;
 
-import com.opeshealth.healthcore.quickstart.service.FhirAuditLoggingService.FhirAccessAuditCommand;
 import com.opeshealth.healthcore.quickstart.service.FhirSubscriptionTopicService.SubscriptionEventDispatchRequest;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -144,7 +144,7 @@ public class RadiologyWorklistService {
             throw new IllegalArgumentException("ScheduleImagingOrderRequest with patientId and modality is required");
         }
         UUID orderId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         String accession = "ACC-" + request.modality().name() + "-"
                 + orderId.toString().substring(0, 8).toUpperCase(Locale.ROOT);
         String studyUid = "1.2.826.0.1.3680043.8.498." + Math.abs(orderId.getMostSignificantBits());
@@ -176,7 +176,9 @@ public class RadiologyWorklistService {
      * Queries the DICOM Modality Worklist filtered by modality or station AE Title.
      */
     public List<ModalityWorklistItem> queryModalityWorklist(ImagingModality modality, MppsStatus status) {
+        UUID facility = requireFacility(null);
         return worklistByOrderId.values().stream()
+                .filter(i -> facility.equals(i.facilityId()))
                 .filter(i -> modality == null || i.modality() == modality)
                 .filter(i -> status == null || i.mppsStatus() == status)
                 .sorted(Comparator.comparing(ModalityWorklistItem::statUrgent).reversed()
@@ -189,11 +191,12 @@ public class RadiologyWorklistService {
      */
     @ClinicalAudit(action = "RADIOLOGY_MPPS_UPDATE", resourceType = "ImagingStudy")
     public ModalityWorklistItem updateMppsStatus(UUID orderId, MppsUpdateRequest request) {
-        ModalityWorklistItem existing = worklistByOrderId.get(orderId);
-        if (existing == null) {
-            throw new NoSuchElementException("Radiology MWL order not found: " + orderId);
+        ModalityWorklistItem existing = requireOrder(orderId);
+        if (request == null || request.mppsStatus() == null
+                || request.dicomSeriesCount() < 0 || request.dicomInstancesCount() < 0) {
+            throw new IllegalArgumentException("Explicit MPPS status and non-negative counts required");
         }
-        MppsStatus nextStatus = request != null && request.mppsStatus() != null ? request.mppsStatus() : MppsStatus.COMPLETED;
+        MppsStatus nextStatus = request.mppsStatus();
         ModalityWorklistItem updated = new ModalityWorklistItem(
                 existing.orderId(),
                 existing.facilityId(),
@@ -226,9 +229,9 @@ public class RadiologyWorklistService {
         if (request == null || request.orderId() == null) {
             throw new IllegalArgumentException("RadiologyReportSignOffRequest with orderId is required");
         }
-        ModalityWorklistItem order = worklistByOrderId.get(request.orderId());
-        if (order == null) {
-            throw new NoSuchElementException("Radiology MWL order not found: " + request.orderId());
+        ModalityWorklistItem order = requireOrder(request.orderId());
+        if (order.mppsStatus() != MppsStatus.COMPLETED) {
+            throw new IllegalStateException("Completed imaging study required for report sign-off");
         }
         UUID reportId = UUID.randomUUID();
         String radiologist = request.radiologistId() != null && !request.radiologistId().isBlank()
@@ -279,29 +282,11 @@ public class RadiologyWorklistService {
         reportsById.put(reportId, report);
 
         if (request.criticalFindingDetected()) {
-            if (fhirAuditLoggingService != null) {
-                fhirAuditLoggingService.recordFhirAccess(new FhirAccessAuditCommand(
-                        order.facilityId().toString(),
-                        radiologist,
-                        "ROLE_RADIOLOGIST",
-                        "RADIOLOGY_CRITICAL_FINDING_ESCALATED",
-                        "DiagnosticReport",
-                        reportId.toString(),
-                        order.patientId(),
-                        "POST",
-                        "/api/v1/radiology/reports",
-                        "127.0.0.1",
-                        null,
-                        "SUCCESS",
-                        0L,
-                        "CRITICAL RADIOLOGY FINDING (" + request.criticalFindingCategory()
-                                + ") escalated to ordering clinician " + order.orderingClinicianId()
-                ));
-            }
+            // Notification preparation is not evidence of delivery or acknowledgment.
             if (subscriptionTopicService != null) {
                 subscriptionTopicService.publishClinicalEvent(new SubscriptionEventDispatchRequest(
                         order.facilityId(),
-                        FhirSubscriptionTopicService.TOPIC_CRITICAL_LAB_RESULT,
+                        FhirSubscriptionTopicService.TOPIC_CRITICAL_RADIOLOGY_FINDING,
                         "DiagnosticReport",
                         reportId.toString(),
                         order.patientId(),
@@ -324,8 +309,9 @@ public class RadiologyWorklistService {
      */
     @ClinicalAudit(action = "RADIOLOGY_CRITICAL_FINDING_ACK", resourceType = "DiagnosticReport")
     public RadiologyDiagnosticReport acknowledgeCriticalFinding(UUID reportId, String clinicianId) {
-        RadiologyDiagnosticReport existing = reportsById.get(reportId);
-        if (existing == null) {
+        UUID facility = requireFacility(null);
+        RadiologyDiagnosticReport existing = reportsById.get(Objects.requireNonNull(reportId, "reportId required"));
+        if (existing == null || !facility.equals(existing.facilityId())) {
             throw new NoSuchElementException("Radiology DiagnosticReport not found: " + reportId);
         }
         if (clinicianId == null || clinicianId.isBlank()) {
@@ -355,9 +341,28 @@ public class RadiologyWorklistService {
     }
 
     public List<RadiologyDiagnosticReport> listUnacknowledgedCriticalFindings() {
+        UUID facility = requireFacility(null);
         return reportsById.values().stream()
+                .filter(r -> facility.equals(r.facilityId()))
                 .filter(r -> r.criticalFindingDetected() && !"ACKNOWLEDGED_CLOSED_LOOP".equals(r.acknowledgmentStatus()))
                 .sorted(Comparator.comparing(RadiologyDiagnosticReport::signedAt))
                 .toList();
+    }
+    private ModalityWorklistItem requireOrder(UUID orderId) {
+        UUID facility = requireFacility(null);
+        ModalityWorklistItem order = worklistByOrderId.get(Objects.requireNonNull(orderId, "orderId required"));
+        if (order == null || !facility.equals(order.facilityId())) {
+            throw new NoSuchElementException("Radiology MWL order not found: " + orderId);
+        }
+        return order;
+    }
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility differs from active facility");
+        }
+        return active;
     }
 }

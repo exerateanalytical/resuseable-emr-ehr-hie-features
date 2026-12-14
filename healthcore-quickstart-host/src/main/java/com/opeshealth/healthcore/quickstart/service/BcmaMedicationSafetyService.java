@@ -13,7 +13,8 @@ import com.opeshealth.healthcore.quickstart.service.FhirSubscriptionTopicService
 import com.opeshealth.healthcore.quickstart.service.PharmacogenomicsCdsService.PgxPrescribingAlert;
 import com.opeshealth.healthcore.quickstart.service.PharmacogenomicsCdsService.PgxPrescriptionCheckRequest;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -146,7 +147,9 @@ public class BcmaMedicationSafetyService {
     private final FhirAuditLoggingService fhirAuditLoggingService;
 
     private final Map<UUID, EmarScheduledMedicationOrder> ordersById = new ConcurrentHashMap<>();
-    private final Map<UUID, List<BcmaAdministrationRecord>> administrationsByPatient = new ConcurrentHashMap<>();
+    private record PatientScope(UUID facilityId, UUID patientId) {}
+
+    private final Map<PatientScope, List<BcmaAdministrationRecord>> administrationsByPatient = new ConcurrentHashMap<>();
 
     @Autowired
     public BcmaMedicationSafetyService(
@@ -176,12 +179,15 @@ public class BcmaMedicationSafetyService {
         if (request.medicationGtinBarcode() == null || request.medicationGtinBarcode().isBlank()) {
             throw new IllegalArgumentException("medicationGtinBarcode (GS1 DataMatrix / GTIN) is required");
         }
-        if (request.orderedDoseAmount() <= 0) {
-            throw new IllegalArgumentException("orderedDoseAmount must be positive");
+        if (!Double.isFinite(request.orderedDoseAmount()) || request.orderedDoseAmount() <= 0) {
+            throw new IllegalArgumentException("orderedDoseAmount must be finite and positive");
+        }
+        if (request.doseUnit() == null || request.doseUnit().isBlank()) {
+            throw new IllegalArgumentException("Explicit ordered dose unit is required");
         }
 
         UUID orderId = UUID.randomUUID();
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         String wristband = (request.patientWristbandBarcode() != null && !request.patientWristbandBarcode().isBlank())
                 ? request.patientWristbandBarcode().trim()
                 : "WB-" + request.patientId();
@@ -198,7 +204,7 @@ public class BcmaMedicationSafetyService {
                 request.rxNormOrAtcCode() != null ? request.rxNormOrAtcCode().trim() : "RX-STANDARD",
                 request.medicationGtinBarcode().trim(),
                 request.orderedDoseAmount(),
-                request.doseUnit() != null ? request.doseUnit().trim() : "mg",
+                request.doseUnit().trim(),
                 request.routeCode() != null ? request.routeCode().trim().toUpperCase(Locale.ROOT) : "PO",
                 request.scheduledTime() != null ? request.scheduledTime() : Instant.now(),
                 (request.windowMinutesBeforeAfter() != null && request.windowMinutesBeforeAfter() > 0)
@@ -215,7 +221,9 @@ public class BcmaMedicationSafetyService {
     }
 
     public List<EmarScheduledMedicationOrder> listPatientScheduledOrders(UUID patientId) {
+        UUID facilityId = requireFacility(null);
         return ordersById.values().stream()
+                .filter(o -> facilityId.equals(o.facilityId()))
                 .filter(o -> patientId == null || Objects.equals(patientId, o.patientId()))
                 .sorted(Comparator.comparing(EmarScheduledMedicationOrder::scheduledTime))
                 .toList();
@@ -230,14 +238,18 @@ public class BcmaMedicationSafetyService {
         if (scan == null || scan.orderId() == null) {
             throw new IllegalArgumentException("BedsideBarcodeScanRequest with orderId is required");
         }
+        UUID facilityId = requireFacility(null);
         EmarScheduledMedicationOrder order = ordersById.get(scan.orderId());
-        if (order == null) {
+        if (order == null || !facilityId.equals(order.facilityId())) {
             throw new NoSuchElementException("eMAR Scheduled Medication Order not found: " + scan.orderId());
         }
         if (scan.primaryNurseBadgeId() == null || scan.primaryNurseBadgeId().isBlank()) {
             throw new IllegalArgumentException("primaryNurseBadgeId is required for bedside BCMA administration");
         }
 
+        if (!Double.isFinite(scan.administeredDoseAmount()) || scan.administeredDoseAmount() <= 0) {
+            throw new IllegalArgumentException("administeredDoseAmount must be finite and positive");
+        }
         Instant scanTime = scan.scanTimestamp() != null ? scan.scanTimestamp() : Instant.now();
         List<String> alerts = new ArrayList<>();
 
@@ -261,7 +273,7 @@ public class BcmaMedicationSafetyService {
 
         // 3. Right Dose (within 5% clinical rounding tolerance and matching unit)
         boolean sameUnit = order.doseUnit().equalsIgnoreCase(
-                scan.doseUnit() != null ? scan.doseUnit().trim() : order.doseUnit());
+                scan.doseUnit() != null ? scan.doseUnit().trim() : "");
         double doseDiffRatio = Math.abs(order.orderedDoseAmount() - scan.administeredDoseAmount()) / order.orderedDoseAmount();
         boolean rightDose = sameUnit && doseDiffRatio <= 0.05;
         if (!rightDose) {
@@ -398,9 +410,11 @@ public class BcmaMedicationSafetyService {
                 scanTime
         );
 
-        administrationsByPatient
-                .computeIfAbsent(order.patientId(), k -> new ArrayList<>())
-                .add(record);
+        administrationsByPatient.compute(new PatientScope(facilityId, order.patientId()), (key, previous) -> {
+            List<BcmaAdministrationRecord> updated = new ArrayList<>(previous == null ? List.of() : previous);
+            updated.add(record);
+            return List.copyOf(updated);
+        });
 
         if (outcome != BcmaVerificationOutcome.VERIFIED_ADMINISTERED && subscriptionTopicService != null) {
             subscriptionTopicService.publishClinicalEvent(new SubscriptionEventDispatchRequest(
@@ -443,13 +457,24 @@ public class BcmaMedicationSafetyService {
     }
 
     public List<BcmaAdministrationRecord> listPatientAdministrations(UUID patientId) {
-        List<BcmaAdministrationRecord> list = administrationsByPatient.get(patientId);
+        UUID facilityId = requireFacility(null);
+        Objects.requireNonNull(patientId, "patientId is required");
+        List<BcmaAdministrationRecord> list = administrationsByPatient.get(new PatientScope(facilityId, patientId));
         if (list == null) {
             return List.of();
         }
         return list.stream()
                 .sorted(Comparator.comparing(BcmaAdministrationRecord::recordedAt).reversed())
                 .toList();
+    }
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId()
+                .orElseThrow(() -> new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility differs from active facility");
+        }
+        return active;
     }
 
     private static boolean isHighAlertMedication(String medicationName) {

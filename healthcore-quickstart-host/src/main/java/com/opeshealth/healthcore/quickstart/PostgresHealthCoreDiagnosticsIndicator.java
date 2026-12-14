@@ -9,8 +9,8 @@
  */
 package com.opeshealth.healthcore.quickstart;
 
-import org.springframework.boot.actuate.health.Health;
-import org.springframework.boot.actuate.health.HealthIndicator;
+import org.springframework.boot.health.contributor.Health;
+import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
@@ -40,7 +40,9 @@ public class PostgresHealthCoreDiagnosticsIndicator implements HealthIndicator {
             long openSyncConflicts = safeCount("SELECT COUNT(*) FROM hc_sync_conflicts WHERE status = 'OPEN'");
             long dhis2Failed = safeCount("SELECT COUNT(*) FROM hc_dhis2_sync_logs WHERE status = 'FAILED'");
 
-            Health.Builder builder = deadLetterOutbox > 25 ? Health.down() : Health.up();
+            boolean unavailable = "UNKNOWN".equals(engine) || "UNAVAILABLE".equals(engine)
+                    || pendingOutbox < 0 || deadLetterOutbox < 0 || openSyncConflicts < 0 || dhis2Failed < 0;
+            Health.Builder builder = unavailable || deadLetterOutbox > 25 ? Health.down() : Health.up();
             return builder
                     .withDetail("databaseEngine", engine)
                     .withDetail("outboxPendingCount", pendingOutbox)
@@ -49,14 +51,14 @@ public class PostgresHealthCoreDiagnosticsIndicator implements HealthIndicator {
                     .withDetail("dhis2FailedCount", dhis2Failed)
                     .build();
         } catch (Exception ex) {
-            return Health.down(ex).build();
+            return Health.down().withDetail("diagnostics", "UNAVAILABLE").build();
         }
     }
 
     private long safeCount(String sql) {
         try {
             Long val = jdbcTemplate.queryForObject(sql, Long.class);
-            return val != null ? val : 0L;
+            return val != null && val >= 0 ? val : -1L;
         } catch (Exception ignored) {
             return -1L;
         }

@@ -13,7 +13,6 @@ import com.opeshealth.healthcore.quickstart.service.CdsHooksService;
 import com.opeshealth.healthcore.quickstart.service.CdsHooksService.CdsHookResponse;
 import com.opeshealth.healthcore.quickstart.service.EncounterService;
 import com.opeshealth.healthcore.quickstart.service.EncounterService.EncounterSearchCriteria;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.headers.Header;
@@ -101,9 +100,7 @@ public class EncounterController {
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @Parameter(description = "Page size (1..100)") @RequestParam(name = "_count", defaultValue = "20") int count,
             @Parameter(description = "Zero-based result offset") @RequestParam(name = "_offset", defaultValue = "0") int offset) {
-        UUID scopedFacility = facilityId != null
-                ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+        UUID scopedFacility = FhirRequestFacilityScope.require(facilityId, headerFacilityId);
         String resolvedPatient = patient != null && !patient.isBlank() ? patient : subject;
 
         EncounterSearchCriteria criteria = new EncounterSearchCriteria(
@@ -177,9 +174,7 @@ public class EncounterController {
             @RequestParam(required = false) UUID facilityId,
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @RequestBody String fhirEncounterJson) {
-        UUID scopedFacility = facilityId != null
-                ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+        UUID scopedFacility = FhirRequestFacilityScope.require(facilityId, headerFacilityId);
         Encounter created = encounterService.createFromFhirJson(scopedFacility, fhirEncounterJson);
         String version = created.hasMeta() && created.getMeta().hasVersionId()
                 ? created.getMeta().getVersionId()

@@ -11,6 +11,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
 
 import java.util.*;
 
@@ -39,11 +42,14 @@ class IntegrationOpsServiceTest {
         service = new IntegrationOpsService(partnerRepo, messageRepo, replayRepo, auditService);
         facilityId = UUID.randomUUID();
         FacilityContext.setFacilityId(facilityId);
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("ops.eng", null, List.of()));
     }
 
     @AfterEach
     void tearDown() {
         FacilityContext.clear();
+        SecurityContextHolder.clearContext();
     }
 
     @Test
@@ -87,6 +93,13 @@ class IntegrationOpsServiceTest {
                 new EnqueueMessageRequest(partner.getId(), "msg-key-1", "ORM^O01", "MSH|^~\\&|...", 2),
                 "ops.eng");
         assertSame(msg, duplicate);
+        assertEquals(409, assertThrows(ResponseStatusException.class, () -> service.enqueueOutbound(
+                new EnqueueMessageRequest(partner.getId(), "msg-key-1", "ORM^O01", "different synthetic payload", 2),
+                "ops.eng")).getStatusCode().value());
+        assertEquals(409, assertThrows(ResponseStatusException.class, () -> service.enqueueOutbound(
+                new EnqueueMessageRequest(UUID.randomUUID(), "msg-key-1", "ORM^O01", msg.getPayloadBody(), 2),
+                "ops.eng")).getStatusCode().value());
+        verify(messageRepo, times(1)).save(any(IntegrationMessageLedgerEntity.class));
 
         when(messageRepo.findByIdAndFacilityId(msg.getId(), facilityId)).thenReturn(Optional.of(msg));
         IntegrationMessageLedgerEntity retry = service.recordDeliveryFailure(
@@ -99,11 +112,15 @@ class IntegrationOpsServiceTest {
         assertEquals("DEAD_LETTERED", dlq.getDeliveryStatus());
         assertNull(dlq.getNextRetryAt());
 
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("ops.lead", null, List.of()));
         IntegrationMessageLedgerEntity replayed = service.replayMessage(
                 msg.getId(), new ReplayRequest("ops.lead", "Partner restored after maintenance window"));
         assertEquals("REPLAYED", replayed.getDeliveryStatus());
         assertEquals(0, replayed.getAttemptCount());
-        verify(replayRepo, times(1)).save(any(IntegrationReplayAuditEntity.class));
+        verify(replayRepo, times(1)).save(argThat(row -> "ops.lead".equals(row.getReplayedBy())));
+        verify(auditService).recordEvent(facilityId.toString(), "ops.lead", null, "INTOPS_DLQ_REPLAY",
+                "IntegrationOps", msg.getId().toString(), null, "PENDING_COMMIT", "prev=DEAD_LETTERED", "internal");
     }
 
     @Test
@@ -131,5 +148,28 @@ class IntegrationOpsServiceTest {
 
         assertThrows(ResponseStatusException.class, () -> service.enqueueOutbound(
                 new EnqueueMessageRequest(partner.getId(), "pacs-6", "STOW-RS", "{}", 3), "ops.eng"));
+    }
+
+    @Test
+    void rejectsUnauthenticatedMutationAndSpoofedReplayBeforeLookup() {
+        SecurityContextHolder.clearContext();
+        assertThrows(AccessDeniedException.class, () -> service.markDelivered(UUID.randomUUID(), 200, "relay"));
+        SecurityContextHolder.getContext().setAuthentication(
+                new UsernamePasswordAuthenticationToken("ops.eng", null, List.of()));
+        assertThrows(AccessDeniedException.class, () -> service.replayMessage(UUID.randomUUID(),
+                new ReplayRequest("other.operator", "synthetic reason")));
+        verifyNoInteractions(messageRepo, partnerRepo, replayRepo, auditService);
+    }
+
+    @Test
+    void rejectsForeignMessageBeforeMutation() {
+        IntegrationMessageLedgerEntity foreign = new IntegrationMessageLedgerEntity();
+        foreign.setFacilityId(UUID.randomUUID());
+        when(messageRepo.findByIdAndFacilityId(foreign.getId(), facilityId)).thenReturn(Optional.of(foreign));
+        assertThrows(AccessDeniedException.class, () -> service.markDelivered(foreign.getId(), 200, "relay"));
+        assertEquals("QUEUED", foreign.getDeliveryStatus());
+        assertEquals(0, foreign.getAttemptCount());
+        verify(messageRepo, never()).save(any());
+        verifyNoInteractions(partnerRepo, replayRepo, auditService);
     }
 }

@@ -18,6 +18,12 @@ import com.opeshealth.healthcore.publichealth.service.PublicHealthService.ChwHou
 import com.opeshealth.healthcore.publichealth.service.PublicHealthService.ChwVisitRepository;
 import com.opeshealth.healthcore.publichealth.service.PublicHealthService.HomeCarePlanRepository;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
@@ -30,9 +36,8 @@ import org.springframework.web.bind.annotation.*;
 import java.util.*;
 
 /**
- * End-to-end Community Health Worker (CHW), WHO/UNICEF iCCM (Integrated Community
- * Case Management), MUAC Malnutrition Screening, and Home Care Remote Patient Monitoring
- * module with PostgreSQL persistence.
+ * CHW visit persistence adapter. A trusted host authority must validate membership,
+ * observation provenance and approved clinical policy before use; none is supplied here.
  */
 @AutoConfiguration(after = PublicHealthAutoConfiguration.class)
 public class ChwHomeCareStarter {
@@ -63,9 +68,9 @@ public class ChwHomeCareStarter {
             PublicHealthService publicHealthService,
             ChwHouseholdRepository householdRepository,
             ChwVisitRepository visitRepository,
-            HomeCarePlanRepository homeCarePlanRepository) {
+            HomeCarePlanRepository homeCarePlanRepository, ObjectProvider<ChwAssessmentAuthority> authorities) {
         return new ChwIccmAndHomeCareTriageService(
-                publicHealthService, householdRepository, visitRepository, homeCarePlanRepository);
+                publicHealthService, householdRepository, visitRepository, homeCarePlanRepository, authorities.getIfAvailable());
     }
 
     @Bean
@@ -75,18 +80,41 @@ public class ChwHomeCareStarter {
         return new ChwIccmAndHomeCareController(triageService);
     }
 
+    /** Trusted host integration: independently verify actor, household/patient membership,
+     * observation completeness and provenance, and a currently approved clinical policy.
+     * Never implement from caller assertions alone. No default implementation is installed.
+     */
+    public interface ChwAssessmentAuthority {
+        ApprovedAssessment authorizeAndAssess(Authentication actor, UUID facilityId, IccmPediatricTriageInput input);
+    }
+
+    public record ApprovedAssessment(UUID facilityId, UUID householdId, UUID patientId,
+            String verifiedChwId, String nutritionalStatus, boolean fastBreathing,
+            boolean urgentReferral, List<String> approvedRecommendations) {}
+
     public static class ChwIccmAndHomeCareTriageService {
 
         private final PublicHealthService publicHealthService;
         private final ChwHouseholdRepository householdRepository;
         private final ChwVisitRepository visitRepository;
         private final HomeCarePlanRepository homeCarePlanRepository;
+        private final ChwAssessmentAuthority authority;
 
         public ChwIccmAndHomeCareTriageService(
                 PublicHealthService publicHealthService,
                 ChwHouseholdRepository householdRepository,
                 ChwVisitRepository visitRepository,
                 HomeCarePlanRepository homeCarePlanRepository) {
+            this(publicHealthService, householdRepository, visitRepository, homeCarePlanRepository, null);
+        }
+
+        public ChwIccmAndHomeCareTriageService(
+                PublicHealthService publicHealthService,
+                ChwHouseholdRepository householdRepository,
+                ChwVisitRepository visitRepository,
+                HomeCarePlanRepository homeCarePlanRepository,
+                ChwAssessmentAuthority authority) {
+            this.authority = authority;
             this.publicHealthService = Objects.requireNonNull(publicHealthService, "PublicHealthService is required");
             this.householdRepository = Objects.requireNonNull(householdRepository, "ChwHouseholdRepository is required");
             this.visitRepository = Objects.requireNonNull(visitRepository, "ChwVisitRepository is required");
@@ -94,74 +122,64 @@ public class ChwHomeCareStarter {
         }
 
         /**
-         * Evaluates an under-5 pediatric field visit using WHO/UNICEF iCCM guidelines
-         * (age-specific tachypnea cutoffs, MUAC tape malnutrition thresholds, malaria RDT,
-         * and IMCI danger signs), persists the CHW visit to PostgreSQL, and generates
-         * actionable community treatment and referral QR tokens.
+         * Persists a scoped visit only after independently authorized clinical assessment.
+         * This adapter does not supply clinical rules or prescribe medication.
          */
         @Transactional
         @ClinicalAudit(action = "CHW_ICCM_PEDIATRIC_TRIAGE", resourceType = "ChwVisit")
         public IccmTriageOutcome evaluateIccmPediatricVisit(IccmPediatricTriageInput input) {
             Objects.requireNonNull(input, "IccmPediatricTriageInput must not be null");
-            if (input.householdId() == null) {
-                throw new IllegalArgumentException("householdId is required for CHW iCCM visit");
+            UUID facility = FacilityContext.getFacilityId()
+                    .orElseThrow(() -> new AccessDeniedException("Active facility required"));
+            Authentication actor = SecurityContextHolder.getContext().getAuthentication();
+            if (actor == null || !actor.isAuthenticated() || actor instanceof AnonymousAuthenticationToken
+                    || actor.getAuthorities().stream().noneMatch(a -> "PERM_chw:visit:write".equals(a.getAuthority()))
+                    || authority == null) {
+                throw new AccessDeniedException("Authenticated CHW assessment authority required");
             }
-
-            // WHO IMCI / iCCM age-specific tachypnea threshold
-            int fastBreathingThreshold = input.ageInMonths() < 2 ? 60
-                    : (input.ageInMonths() < 12 ? 50 : 40);
-            boolean fastBreathing = input.respiratoryRatePerMin() >= fastBreathingThreshold;
-
-            String nutritionStatus = "NORMAL_GREEN_MUAC";
-            boolean samDanger = false;
-            if (input.muacMm() != null) {
-                if (input.muacMm() < 115) {
-                    nutritionStatus = "SEVERE_ACUTE_MALNUTRITION_RED_MUAC";
-                    samDanger = true;
-                } else if (input.muacMm() < 125) {
-                    nutritionStatus = "MODERATE_ACUTE_MALNUTRITION_YELLOW_MUAC";
-                }
+            if (input.householdId() == null || input.patientId() == null || input.ageInMonths() < 0
+                    || input.ageInMonths() >= 60 || input.respiratoryRatePerMin() <= 0
+                    || (input.muacMm() != null && input.muacMm() <= 0)) {
+                throw new IllegalArgumentException("Explicit and valid pediatric observation required");
             }
-
-            boolean urgentReferral = input.generalDangerSignsPresent() || samDanger || input.ageInMonths() < 2 && fastBreathing;
-            List<String> treatments = new ArrayList<>();
-            if (input.malariaRdtPositive()) {
-                treatments.add(urgentReferral
-                        ? "Pre-referral rectal Artesunate suppository + urgent hospital transfer"
-                        : "ACT (Artemether-Lumefantrine) 3-day weight/age-banded oral course");
+            ChwHouseholdEntity household = householdRepository.findByIdAndFacilityId(input.householdId(), facility)
+                    .orElseThrow(() -> new AccessDeniedException("Household unavailable"));
+            if (!facility.equals(household.getFacilityId()) || !input.householdId().equals(household.getId())) {
+                throw new AccessDeniedException("Household unavailable");
             }
-            if (fastBreathing) {
-                treatments.add("Oral dispersible Amoxicillin (40 mg/kg/dose BID for 5 days)");
+            ApprovedAssessment approved = authority.authorizeAndAssess(actor, facility, input);
+            if (approved == null || !facility.equals(approved.facilityId())
+                    || !input.householdId().equals(approved.householdId())
+                    || !input.patientId().equals(approved.patientId())
+                    || approved.verifiedChwId() == null || approved.verifiedChwId().isBlank()
+                    || approved.verifiedChwId().length() > 120
+                    || !approved.verifiedChwId().equals(household.getAssignedChwId())
+                    || approved.nutritionalStatus() == null || approved.nutritionalStatus().isBlank()
+                    || approved.approvedRecommendations() == null
+                    || (input.generalDangerSignsPresent() && !approved.urgentReferral())) {
+                throw new AccessDeniedException("Approved assessment scope or safety evidence invalid");
             }
-            if (input.diarrheaPresent()) {
-                treatments.add("Low-osmolarity Oral Rehydration Salts (ORS) + Zinc sulfate (20 mg/day for 10-14 days)");
-            }
-            if (samDanger) {
-                treatments.add("Ready-to-Use Therapeutic Food (RUTF) appetite test & stabilization referral");
-            }
-
+            List<String> recommendations = List.copyOf(approved.approvedRecommendations());
             ChwVisitEntity visit = new ChwVisitEntity();
             visit.setHouseholdId(input.householdId());
             visit.setPatientId(input.patientId());
-            visit.setVisitType("ICCM_UNDER5");
+            visit.setChwId(approved.verifiedChwId());
+            visit.setProgramType("ICCM_UNDER5");
             visit.setMuacMm(input.muacMm());
-            visit.setDangerSignsPresent(urgentReferral);
-            ChwVisitEntity saved = publicHealthService.recordChwVisit(visit);
-
-            return new IccmTriageOutcome(
-                    saved.getId(),
-                    nutritionStatus,
-                    fastBreathing,
-                    urgentReferral,
-                    saved.getReferralQrToken(),
-                    List.copyOf(treatments)
-            );
+            visit.setDangerSignsPresent(input.generalDangerSignsPresent());
+            if (approved.urgentReferral()) {
+                visit.setReferralQrToken("OPES-REF-" + UUID.randomUUID());
+            }
+            ChwVisitEntity saved = visitRepository.save(visit);
+            return new IccmTriageOutcome(saved.getId(), approved.nutritionalStatus(),
+                    approved.fastBreathing(), approved.urgentReferral(),
+                    saved.getReferralQrToken(), recommendations);
         }
     }
 
     @RestController
     @RequestMapping("/api/v1/chw-homecare")
-    @Tag(name = "CHW Field Visits, iCCM/MUAC & Home Care", description = "WHO/UNICEF iCCM pediatric triage, MUAC malnutrition screening, and referral QR token generation")
+    @Tag(name = "CHW Field Visits, iCCM/MUAC & Home Care", description = "Independently authorized pediatric assessment and referral reference persistence")
     public static class ChwIccmAndHomeCareController {
 
         private final ChwIccmAndHomeCareTriageService triageService;
@@ -172,7 +190,7 @@ public class ChwHomeCareStarter {
 
         @PostMapping("/iccm-triage")
         @PreAuthorize("hasAuthority('PERM_chw:visit:write')")
-        @Operation(summary = "Evaluate WHO/UNICEF iCCM under-5 field visit and persist CHW referral")
+        @Operation(summary = "Persist an independently authorized under-5 field visit")
         public IccmTriageOutcome evaluateIccmVisit(@RequestBody IccmPediatricTriageInput input) {
             return triageService.evaluateIccmPediatricVisit(input);
         }

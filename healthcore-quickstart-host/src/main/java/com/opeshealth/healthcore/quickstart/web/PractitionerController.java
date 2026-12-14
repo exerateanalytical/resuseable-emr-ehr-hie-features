@@ -11,7 +11,6 @@ package com.opeshealth.healthcore.quickstart.web;
 
 import com.opeshealth.healthcore.quickstart.service.PractitionerService;
 import com.opeshealth.healthcore.quickstart.service.PractitionerService.PractitionerSearchCriteria;
-import com.opeshealth.healthcore.security.tenant.FacilityTenantInterceptor;
 import com.opeshealth.healthcore.service.PatientService.StringSearchFilter;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -87,9 +86,7 @@ public class PractitionerController {
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @Parameter(description = "Page size (1..100)") @RequestParam(name = "_count", defaultValue = "20") int count,
             @Parameter(description = "Zero-based result offset") @RequestParam(name = "_offset", defaultValue = "0") int offset) {
-        UUID scopedFacility = facilityId != null
-                ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+        UUID scopedFacility = FhirRequestFacilityScope.require(facilityId, headerFacilityId);
 
         PractitionerSearchCriteria criteria = new PractitionerSearchCriteria(
                 id,
@@ -160,9 +157,7 @@ public class PractitionerController {
             @RequestParam(required = false) UUID facilityId,
             @RequestHeader(value = "X-Facility-Id", required = false) UUID headerFacilityId,
             @RequestBody String fhirPractitionerJson) {
-        UUID scopedFacility = facilityId != null
-                ? facilityId
-                : (headerFacilityId != null ? headerFacilityId : FacilityTenantInterceptor.currentFacility());
+        UUID scopedFacility = FhirRequestFacilityScope.require(facilityId, headerFacilityId);
         Practitioner created = practitionerService.createFromFhirJson(scopedFacility, fhirPractitionerJson);
         String version = created.hasMeta() && created.getMeta().hasVersionId()
                 ? created.getMeta().getVersionId()

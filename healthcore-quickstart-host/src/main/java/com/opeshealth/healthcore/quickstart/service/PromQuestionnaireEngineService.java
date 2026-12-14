@@ -12,7 +12,8 @@ package com.opeshealth.healthcore.quickstart.service;
 import com.opeshealth.healthcore.quickstart.domain.ObservationEntity;
 import com.opeshealth.healthcore.quickstart.service.FhirSubscriptionTopicService.SubscriptionEventDispatchRequest;
 import com.opeshealth.healthcore.security.audit.ClinicalAudit;
-import com.opeshealth.healthcore.service.PatientService;
+import com.opeshealth.healthcore.security.tenant.FacilityContext;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
@@ -23,7 +24,6 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -117,7 +117,17 @@ public class PromQuestionnaireEngineService {
     private final FhirAuditLoggingService fhirAuditLoggingService;
 
     private final Map<PromInstrumentCode, QuestionnaireDefinitionSummary> definitions = new LinkedHashMap<>();
-    private final Map<UUID, List<PromAssessmentResult>> assessmentsByPatient = new ConcurrentHashMap<>();
+    private record AssessmentScope(UUID facilityId, UUID patientId) {}
+    private final Map<AssessmentScope, List<PromAssessmentResult>> assessmentsByPatient = new ConcurrentHashMap<>();
+
+    private static UUID requireFacility(UUID requested) {
+        UUID active = FacilityContext.getFacilityId().orElseThrow(() ->
+                new AccessDeniedException("Active facility context required"));
+        if (requested != null && !active.equals(requested)) {
+            throw new AccessDeniedException("Requested facility does not match active facility context");
+        }
+        return active;
+    }
 
     @Autowired
     public PromQuestionnaireEngineService(
@@ -214,12 +224,19 @@ public class PromQuestionnaireEngineService {
         if (request == null || request.patientId() == null || request.instrument() == null) {
             throw new IllegalArgumentException("PromSubmissionRequest with patientId and instrument is required");
         }
-        if (request.itemScoresByLinkId() == null || request.itemScoresByLinkId().isEmpty()) {
-            throw new IllegalArgumentException("itemScoresByLinkId answers must not be empty");
-        }
-
-        UUID facilityId = request.facilityId() != null ? request.facilityId() : PatientService.DEFAULT_FACILITY_ID;
+        UUID facilityId = requireFacility(request.facilityId());
         PromInstrumentCode instrument = request.instrument();
+        Map<String, Integer> answers = request.itemScoresByLinkId();
+        if (answers == null || answers.size() != instrument.itemCount()) {
+            throw new IllegalArgumentException("A complete questionnaire response is required");
+        }
+        // Canonical link IDs are defined by the registered questionnaire; never treat
+        // missing items as zero or allow an extra item to inflate the score.
+        for (int i = 1; i <= instrument.itemCount(); i++) {
+            if (!answers.containsKey("q" + i)) {
+                throw new IllegalArgumentException("Missing or unknown questionnaire link ID");
+            }
+        }
         int maxPerItem = switch (instrument) {
             case PHQ_9, GAD_7 -> 3;
             case AUDIT_C -> 4;
@@ -227,7 +244,7 @@ public class PromQuestionnaireEngineService {
         };
 
         int rawSum = 0;
-        for (Map.Entry<String, Integer> entry : request.itemScoresByLinkId().entrySet()) {
+        for (Map.Entry<String, Integer> entry : answers.entrySet()) {
             Integer val = entry.getValue();
             if (val == null || val < 0 || val > maxPerItem) {
                 throw new IllegalArgumentException(
@@ -238,8 +255,7 @@ public class PromQuestionnaireEngineService {
         }
 
         int normalized = instrument == PromInstrumentCode.WHO_5 ? (rawSum * 4) : rawSum;
-        int item9Score = request.itemScoresByLinkId().getOrDefault("q9",
-                request.itemScoresByLinkId().getOrDefault("item9", 0));
+        int item9Score = instrument == PromInstrumentCode.PHQ_9 ? answers.get("q9") : 0;
         boolean suicideRisk = instrument == PromInstrumentCode.PHQ_9 && item9Score > 0;
 
         String severity;
@@ -376,9 +392,11 @@ public class PromQuestionnaireEngineService {
                 Instant.now()
         );
 
-        assessmentsByPatient
-                .computeIfAbsent(request.patientId(), k -> new ArrayList<>())
-                .add(result);
+        assessmentsByPatient.compute(new AssessmentScope(facilityId, request.patientId()), (key, existing) -> {
+            List<PromAssessmentResult> updated = new ArrayList<>(existing == null ? List.of() : existing);
+            updated.add(result);
+            return List.copyOf(updated);
+        });
 
         if ((suicideRisk || (instrument == PromInstrumentCode.PHQ_9 && normalized >= 20))
                 && subscriptionTopicService != null) {
@@ -423,7 +441,9 @@ public class PromQuestionnaireEngineService {
     }
 
     public List<PromAssessmentResult> listPatientPromAssessments(UUID patientId) {
-        List<PromAssessmentResult> list = assessmentsByPatient.get(patientId);
+        UUID facility = requireFacility(null);
+        if (patientId == null) throw new IllegalArgumentException("Patient ID is required");
+        List<PromAssessmentResult> list = assessmentsByPatient.get(new AssessmentScope(facility, patientId));
         if (list == null) {
             return List.of();
         }

@@ -297,19 +297,22 @@ class HealthCoreDataFixtureTest {
         QueueManagementService queueSvc = mock(QueueManagementService.class);
 
         WorkflowInstanceEntity parentWf = mock(WorkflowInstanceEntity.class);
-        when(parentWf.getId()).thenReturn(UUID.randomUUID());
+        UUID parentId = UUID.randomUUID();
+        when(parentWf.getId()).thenReturn(parentId);
         when(journeySvc.startParentOutpatientJourney(eq(facId), eq(patientId), eq(encounterId), eq(true), eq(false), anyString()))
                 .thenReturn(parentWf);
         when(journeySvc.evaluateTriageAndConsultationClearance(eq(facId), eq(patientId), eq(encounterId),
-                eq(parentWf.getId()), eq(3), eq(false), any(), any(), anyString()))
+                eq(parentId), eq(3), eq(false), any(), any(), anyString()))
                 .thenReturn(new BillingClearanceDecision(PaymentClearanceOutcome.INSURANCE_AUTHORIZED, true, false, true, "Pre-authorized"));
 
         DepartmentQueueEntryEntity qEntry = mock(DepartmentQueueEntryEntity.class);
-        when(qEntry.getId()).thenReturn(UUID.randomUUID());
+        UUID queueEntryId = UUID.randomUUID();
+        when(qEntry.getId()).thenReturn(queueEntryId);
         when(queueSvc.enqueue(eq(facId), any(), anyString())).thenReturn(qEntry);
 
         DepartmentOrderRoutingEntity routedOrder = mock(DepartmentOrderRoutingEntity.class);
-        when(routedOrder.getId()).thenReturn(UUID.randomUUID());
+        UUID routedOrderId = UUID.randomUUID();
+        when(routedOrder.getId()).thenReturn(routedOrderId);
         when(journeySvc.routeSignedOrder(any(), any())).thenReturn(routedOrder);
 
         HealthCoreDataFixture isolatedFixture = HealthCoreDataFixture.builder()
@@ -321,8 +324,8 @@ class HealthCoreDataFixtureTest {
 
         assertEquals("patient-journey-queues", summary.consoleKey());
         assertEquals(4, summary.operationsExecuted());
-        assertEquals(3, summary.createdIds().size());
-        verify(queueSvc, times(1)).claimTask(eq(facId), eq(qEntry.getId()), eq("dr.iso.ngono"));
+        assertEquals(java.util.List.of(parentId, queueEntryId, routedOrderId), summary.createdIds());
+        verify(queueSvc, times(1)).claimTask(eq(facId), eq(queueEntryId), eq("dr.iso.ngono"));
         verify(journeySvc, times(1)).routeSignedOrder(any(), any());
         assertTrue(FacilityContext.getFacilityId().isEmpty());
     }

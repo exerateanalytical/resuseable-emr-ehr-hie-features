@@ -7,6 +7,7 @@
     <include file="classpath:db/changelog/emr/002-emr-ward-workflows.xml"/>
     <include file="classpath:db/changelog/hospital_ops/001-hospital-ops.xml"/>
     <include file="classpath:db/changelog/hospital_ops/002-hospital-ops-expanded.xml"/>
+    <include file="classpath:db/changelog/hospital_ops/003-telemedicine-status-capacity.xml"/>
     <include file="classpath:db/changelog/emergency_nursing/001-emergency-nursing.xml"/>
     <include file="classpath:db/changelog/pharmacy_lis/001-pharmacy-lis.xml"/>
     <include file="classpath:db/changelog/uhc_billing/001-uhc-billing.xml"/>

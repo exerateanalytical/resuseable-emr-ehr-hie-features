@@ -98,6 +98,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -171,9 +172,11 @@ class AuditRemediationRegressionTest {
 
         HieInteropService service = new HieInteropService(patientRepo, subRepo, dicomRepo, dlqRepo, docRepo, jdbc);
 
-        // Missing FacilityContext must fail closed
+        // Missing FacilityContext must fail closed before even querying the repositories.
+        FacilityContext.clear();
         assertThrows(AccessDeniedException.class, service::exportPatientsNdjson);
         assertThrows(AccessDeniedException.class, () -> service.generateIpsSummaryBundle(UUID.randomUUID()));
+        verifyNoInteractions(patientRepo, docRepo, dicomRepo);
 
         UUID facilityA = UUID.randomUUID();
         UUID facilityB = UUID.randomUUID();
@@ -182,16 +185,37 @@ class AuditRemediationRegressionTest {
         patientA.setFamilyName("Ndi");
         patientA.setGivenName("Alice");
 
-        when(patientRepo.findByFacilityId(facilityA)).thenReturn(List.of(patientA));
+        PatientAggregateEntity patientB = new PatientAggregateEntity();
+        patientB.setFacilityId(facilityB);
+        patientB.setFamilyName("SYNTHETIC-FOREIGN");
+        patientB.setGivenName("Synthetic");
+        // Deliberately contaminate the scoped result to exercise the service-level export guard.
+        when(patientRepo.findByFacilityId(facilityA)).thenReturn(List.of(patientA, patientB));
         when(patientRepo.findByIdAndFacilityId(patientA.getId(), facilityB)).thenReturn(Optional.empty());
 
         FacilityContext.setFacilityId(facilityA);
         String ndjson = service.exportPatientsNdjson();
         assertTrue(ndjson.contains("Ndi"));
+        assertFalse(ndjson.contains("SYNTHETIC-FOREIGN"));
+        assertEquals(1L, ndjson.lines().count());
         verify(patientRepo, never()).findAll();
 
         FacilityContext.setFacilityId(facilityB);
+        // A scoped lookup miss is mapped to HTTP 404 by HealthCoreApiExceptionAdvice;
+        // it must not disclose whether the requested ID exists in another facility.
+        NoSuchElementException missing = assertThrows(NoSuchElementException.class,
+                () -> service.generateIpsSummaryBundle(patientA.getId()));
+        assertEquals(HttpStatus.NOT_FOUND,
+                new com.opeshealth.healthcore.quickstart.web.HealthCoreApiExceptionAdvice()
+                        .handleNotFound(missing, null).getStatusCode());
+        verify(patientRepo).findByIdAndFacilityId(patientA.getId(), facilityB);
+        verifyNoInteractions(docRepo, dicomRepo);
+
+        // A repository returning a foreign row despite the scope predicate is a security violation.
+        when(patientRepo.findByIdAndFacilityId(patientA.getId(), facilityB)).thenReturn(Optional.of(patientA));
         assertThrows(AccessDeniedException.class, () -> service.generateIpsSummaryBundle(patientA.getId()));
+        verifyNoInteractions(docRepo, dicomRepo);
+        verify(patientRepo, never()).findAll();
     }
 
     // -------------------------------------------------------------------------
@@ -199,7 +223,7 @@ class AuditRemediationRegressionTest {
     // -------------------------------------------------------------------------
 
     @Test
-    void finding03_fhirTransactionPersistsRealPatientAndBatchRejectsUnsupportedEntries() {
+    void finding03_fhirTransactionPersistsRealPatientAndBatchRejectsUnsupportedEntries() throws Exception {
         UUID facId = UUID.randomUUID();
         FacilityContext.setFacilityId(facId);
 
@@ -236,7 +260,13 @@ class AuditRemediationRegressionTest {
                   "type": "batch",
                   "entry": [
                     {
-                      "resource": {"resourceType": "MedicationRequest"},
+                      "resource": {
+                        "resourceType": "MedicationRequest",
+                        "status": "active",
+                        "intent": "order",
+                        "medicationCodeableConcept": {"text": "Synthetic medication"},
+                        "subject": {"reference": "Patient/synthetic"}
+                      },
                       "request": {"method": "POST", "url": "MedicationRequest"}
                     }
                   ]
@@ -246,6 +276,30 @@ class AuditRemediationRegressionTest {
         assertTrue(batchResp.contains("501 Not Implemented"));
         assertTrue(batchResp.contains("OperationOutcome"));
         assertFalse(batchResp.contains("200 OK"));
+        var batch = new ObjectMapper().readTree(batchResp);
+        assertEquals("batch-response", batch.path("type").asText());
+        assertEquals(1, batch.path("entry").size());
+        var rejection = batch.path("entry").get(0).path("response");
+        assertEquals("501 Not Implemented", rejection.path("status").asText());
+        assertEquals("OperationOutcome", rejection.path("outcome").path("resourceType").asText());
+        assertEquals("not-supported", rejection.path("outcome").path("issue").get(0).path("code").asText());
+
+        // Missing payload is malformed, not an unsupported nonempty FHIR resource.
+        String missingPayloadBatch = """
+                {"resourceType":"Bundle","type":"batch","entry":[
+                  {"request":{"method":"POST","url":"MedicationRequest"}}
+                ]}
+                """;
+        var malformed = new ObjectMapper().readTree(service.processFhirTransactionBundle(missingPayloadBatch));
+        assertEquals(1, malformed.path("entry").size());
+        var malformedResponse = malformed.path("entry").get(0).path("response");
+        assertEquals("400 Bad Request", malformedResponse.path("status").asText());
+        assertEquals("OperationOutcome", malformedResponse.path("outcome").path("resourceType").asText());
+
+        assertThrows(UnsupportedOperationException.class, () ->
+                service.processFhirTransactionBundle(unsupportedBatch.replace("\"type\": \"batch\"", "\"type\": \"transaction\"")));
+        // Neither rejected batch nor unsupported transaction may add Patient writes.
+        verify(patientRepo, times(1)).save(any(PatientAggregateEntity.class));
     }
 
     // -------------------------------------------------------------------------
@@ -289,7 +343,8 @@ class AuditRemediationRegressionTest {
         doc.setPatientId(patient.getId());
         doc.setDocumentTypeLoinc("34133-9");
         doc.setTitle("Discharge Summary");
-        doc.setContentHashSha256("abc123");
+        doc.setContentType("application/pdf");
+        doc.setContentUrlOrBase64("https://example.invalid/synthetic-discharge.pdf");
 
         DicomStudyEntity study = new DicomStudyEntity();
         study.setFacilityId(facId);
@@ -303,7 +358,7 @@ class AuditRemediationRegressionTest {
         DicomStudyRepository dicomRepo = mock(DicomStudyRepository.class);
         when(patientRepo.findByIdAndFacilityId(patient.getId(), facId)).thenReturn(Optional.of(patient));
         when(docRepo.findByFacilityIdAndPatientIdOrderByIndexedAtDesc(facId, patient.getId())).thenReturn(List.of(doc));
-        when(dicomRepo.findByFacilityIdAndPatientId(facId, patient.getId())).thenReturn(List.of(study));
+        when(dicomRepo.findByFacilityIdAndPatientIdOrderByStudyDateDesc(facId, patient.getId())).thenReturn(List.of(study));
 
         HieInteropService service = new HieInteropService(
                 patientRepo, mock(FhirSubscriptionRepository.class), dicomRepo,
@@ -372,11 +427,48 @@ class AuditRemediationRegressionTest {
         assertEquals(HttpStatus.NOT_IMPLEMENTED, stowResp.getStatusCode());
         assertNotEquals("STORED", stowResp.getBody().get("status"));
 
-        DicomPacsProxyService proxy = new DicomPacsProxyService(
-                mock(DicomStudyRepository.class), mock(HieDlqRepository.class));
+        DicomStudyRepository studyRepo = mock(DicomStudyRepository.class);
+        HieDlqRepository dlqRepo = mock(HieDlqRepository.class);
+        DicomPacsProxyService proxy = new DicomPacsProxyService(studyRepo, dlqRepo);
+        String uid = "1.2.840.999";
         assertThrows(UnsupportedOperationException.class, () -> proxy.storeBinaryStudy(
-                facId, UUID.randomUUID(), "1.2.840.999", "CT", "Head CT", "application/dicom", new byte[]{1, 2, 3}));
-        assertEquals(HttpStatus.NOT_IMPLEMENTED, proxy.retrieveWadoBinary("1.2.840.999", null, null).getStatusCode());
+                facId, UUID.randomUUID(), uid, "CT", "Synthetic CT", "application/dicom", new byte[]{1, 2, 3}));
+        verifyNoInteractions(studyRepo, dlqRepo);
+
+        // An absent study must not reveal whether the external PACS is enabled.
+        when(studyRepo.findFirstByFacilityIdAndStudyInstanceUid(facId, uid)).thenReturn(Optional.empty());
+        ResponseEntity<byte[]> absent = proxy.retrieveWadoBinary(uid, null, null);
+        assertEquals(HttpStatus.NOT_FOUND, absent.getStatusCode());
+        assertNull(absent.getBody());
+
+        DicomStudyEntity ownStudy = new DicomStudyEntity();
+        ownStudy.setFacilityId(facId);
+        ownStudy.setStudyInstanceUid(uid);
+        when(studyRepo.findFirstByFacilityIdAndStudyInstanceUid(facId, uid)).thenReturn(Optional.of(ownStudy));
+        assertEquals(HttpStatus.NOT_IMPLEMENTED, proxy.retrieveWadoBinary(uid, null, null).getStatusCode());
+
+        // Even an incorrectly returned row must not authorize external retrieval.
+        DicomStudyEntity foreignStudy = new DicomStudyEntity();
+        foreignStudy.setFacilityId(UUID.randomUUID());
+        foreignStudy.setStudyInstanceUid(uid);
+        when(studyRepo.findFirstByFacilityIdAndStudyInstanceUid(facId, uid)).thenReturn(Optional.of(foreignStudy));
+        ResponseEntity<byte[]> foreign = proxy.retrieveWadoBinary(uid, null, null);
+        assertEquals(HttpStatus.NOT_FOUND, foreign.getStatusCode());
+        assertNull(foreign.getBody());
+
+        DicomStudyEntity wrongUid = new DicomStudyEntity();
+        wrongUid.setFacilityId(facId);
+        wrongUid.setStudyInstanceUid("1.2.840.998");
+        when(studyRepo.findFirstByFacilityIdAndStudyInstanceUid(facId, uid)).thenReturn(Optional.of(wrongUid));
+        assertEquals(HttpStatus.NOT_FOUND, proxy.retrieveWadoBinary(uid, null, null).getStatusCode());
+        verify(studyRepo, times(4)).findFirstByFacilityIdAndStudyInstanceUid(facId, uid);
+        verifyNoMoreInteractions(studyRepo);
+        verifyNoInteractions(dlqRepo);
+
+        FacilityContext.clear();
+        assertThrows(AccessDeniedException.class, () -> proxy.retrieveWadoBinary(uid, null, null));
+        verifyNoMoreInteractions(studyRepo);
+        verifyNoInteractions(dlqRepo);
     }
 
     // -------------------------------------------------------------------------
@@ -486,8 +578,8 @@ class AuditRemediationRegressionTest {
         ObjectProvider<WorkforceCredentialSpi> credProvider = mock(ObjectProvider.class);
         WorkforceCredentialSpi credSpi = mock(WorkforceCredentialSpi.class);
         when(credProvider.getIfAvailable()).thenReturn(credSpi);
-        when(credSpi.isPractitionerCredentialActive(facId, "NURSE-01")).thenReturn(true);
-        when(credSpi.isPractitionerCredentialActive(facId, "NURSE-EXPIRED")).thenReturn(false);
+        when(credSpi.isPractitionerActive(facId, "NURSE-01")).thenReturn(true);
+        when(credSpi.isPractitionerActive(facId, "NURSE-EXPIRED")).thenReturn(false);
 
         EmrClinicalWorkflowService emr = new EmrClinicalWorkflowService(
                 mock(EmrClinicalWorkflowService.AppointmentRepository.class),
@@ -520,15 +612,11 @@ class AuditRemediationRegressionTest {
         medOrder.setOrderDisplay("Amoxicillin 500mg PO TID");
         medOrder.setStatus("ACTIVE");
 
-        when(orderRepo.findByFacilityIdAndPatientIdAndOrderCategoryAndStatus(facId, patientId, "MEDICATION", "ACTIVE"))
-                .thenReturn(List.of());
-        when(vitalsRepo.findTop20ByPatientIdOrderByRecordedAtDesc(patientId)).thenReturn(List.of());
-        when(cdsEngine.evaluateOrderSign(any(), any(), any(), any(), any(), any(), any(), any(), any()))
-                .thenReturn(List.of());
-
-        Map<String, Object> blockedResp = emr.placeOrderWithLoadedPatientContext(
-                new CpoeOrderRequest(medOrder, List.of(), List.of(), null, null, false));
-        assertEquals(true, blockedResp.get("blocked"));
+        IllegalStateException missingContext = assertThrows(IllegalStateException.class,
+                () -> emr.placeOrderWithLoadedPatientContext(
+                        new CpoeOrderRequest(medOrder, List.of(), List.of(), null, null, false)));
+        assertTrue(missingContext.getMessage().contains("MISSING_PATIENT_SAFETY_CONTEXT"));
+        verifyNoInteractions(orderRepo, vitalsRepo, cdsEngine);
 
         // #11: 5-Rights eMAR rejects wrong drug barcode & expired nurse license, accepts valid 5-rights
         AdmissionEntity adm = new AdmissionEntity();
@@ -546,7 +634,10 @@ class AuditRemediationRegressionTest {
         wrongDrug.setScannedDrugBarcode("RX-WRONG-DRUG");
         wrongDrug.setDoseAdministered("500mg PO");
         wrongDrug.setAdministeredBy("NURSE-01");
-        assertThrows(SecurityException.class, () -> emr.administerMedicationFiveRights(wrongDrug));
+        SecurityException wrongDrugFailure = assertThrows(SecurityException.class,
+                () -> emr.administerMedicationFiveRights(wrongDrug));
+        assertTrue(wrongDrugFailure.getMessage().contains("Right Drug"));
+        verify(emarRepo, never()).save(any(EmarAdministrationEntity.class));
 
         EmarAdministrationEntity expiredNurse = new EmarAdministrationEntity();
         expiredNurse.setAdmissionId(adm.getId());
@@ -556,7 +647,11 @@ class AuditRemediationRegressionTest {
         expiredNurse.setScannedDrugBarcode("RX-AMOX-500");
         expiredNurse.setDoseAdministered("500mg PO");
         expiredNurse.setAdministeredBy("NURSE-EXPIRED");
-        assertThrows(SecurityException.class, () -> emr.administerMedicationFiveRights(expiredNurse));
+        SecurityException expiredFailure = assertThrows(SecurityException.class,
+                () -> emr.administerMedicationFiveRights(expiredNurse));
+        assertTrue(expiredFailure.getMessage().contains("credential/license"));
+        verify(credSpi).isPractitionerActive(facId, "NURSE-EXPIRED");
+        verify(emarRepo, never()).save(any(EmarAdministrationEntity.class));
 
         EmarAdministrationEntity validMar = new EmarAdministrationEntity();
         validMar.setAdmissionId(adm.getId());
@@ -566,7 +661,8 @@ class AuditRemediationRegressionTest {
         validMar.setScannedDrugBarcode("RX-AMOX-500");
         validMar.setDoseAdministered("500mg PO");
         validMar.setAdministeredBy("NURSE-01");
-        assertNotNull(emr.administerMedicationFiveRights(validMar));
+        assertSame(validMar, emr.administerMedicationFiveRights(validMar));
+        verify(emarRepo, times(1)).save(validMar);
 
         // #14: Full RCP NEWS2 Scale 1 bands
         VitalSignsEntity normal = new VitalSignsEntity();
@@ -668,7 +764,7 @@ class AuditRemediationRegressionTest {
         UhcBillingService billing = new UhcBillingService(
                 accountRepo, ledgerRepo, cbhiRepo, mock(UhcBillingService.InsuranceClaimRepository.class),
                 txRepo, mock(UhcBillingService.UhcVoucherRepository.class),
-                mock(OutboxRelayService.OutboxRepository.class), List.of());
+                mock(OutboxRelayService.OutboxRepository.class), List.of(new UhcBillingService.MtnMomoAdapter()));
 
         // #18: Empty secrets must fail closed
         assertThrows(IllegalStateException.class, billing::requireConfiguredMobileMoneyWebhookSecret);
@@ -680,8 +776,9 @@ class AuditRemediationRegressionTest {
         policy.setValidFrom(LocalDate.now().minusDays(1));
         policy.setValidUntil(LocalDate.now().plusDays(30));
         policy.setActive(true);
-        when(cbhiRepo.findByPolicyNumber("POL-100")).thenReturn(Optional.of(policy));
+        when(cbhiRepo.findByPolicyNumberAndActiveTrue("POL-100")).thenReturn(Optional.of(policy));
         assertThrows(IllegalStateException.class, () -> billing.issueOfflineEligibilityQr("POL-100"));
+        verifyNoInteractions(cbhiRepo);
 
         // #12: Balanced charge posting + reversal
         LedgerEntryEntity charge = billing.postCharge(facId, patientId, 15_000L, "XAF", "INV-1", "Consultation");
@@ -700,11 +797,15 @@ class AuditRemediationRegressionTest {
         PaymentTransactionEntity replay = billing.settleMobileMoneyWebhook("MTN_MOMO", acct.getId(), "TX-99", 5_000L, "XAF", payload, sig, "unit-test-momo-secret");
         assertEquals(first.getId(), replay.getId());
         assertEquals(10_000L, acct.getBalanceMinor());
+        assertEquals(1, savedTxs.size());
+        assertEquals(4, savedLedger.size());
 
         // Reversal offsets the original charge batch
         List<LedgerEntryEntity> reversalEntries = billing.reverseJournalBatch(charge.getJournalBatchId(), "Duplicate bill");
         assertEquals(2, reversalEntries.size());
         assertEquals(-5_000L, acct.getBalanceMinor());
+        assertEquals(6, savedLedger.size());
+        assertTrue(reversalEntries.stream().allMatch(e -> e.getReversesEntryId() != null));
     }
 
     // -------------------------------------------------------------------------
@@ -723,11 +824,21 @@ class AuditRemediationRegressionTest {
         batch.setLotNumber("LOT-2026");
         batch.setExpiryDate(LocalDate.now().plusMonths(6));
         batch.setQuantityOnHand(5);
+        // Independent in-memory snapshots model two persistence contexts, not a shared managed entity.
+        MedicationBatchEntity secondSnapshot = spy(new MedicationBatchEntity());
+        doReturn(batch.getId()).when(secondSnapshot).getId();
+        secondSnapshot.setFacilityId(facId);
+        secondSnapshot.setDrugCode("RX-ARTEM");
+        secondSnapshot.setLotNumber("LOT-2026");
+        secondSnapshot.setExpiryDate(batch.getExpiryDate());
+        secondSnapshot.setQuantityOnHand(5);
         AtomicInteger remainingStock = new AtomicInteger(5);
 
         MedicationBatchRepository batchRepo = mock(MedicationBatchRepository.class);
         PharmacyDispenseRepository dispenseRepo = mock(PharmacyDispenseRepository.class);
-        when(batchRepo.findFefoAvailable(eq(facId), eq("RX-ARTEM"), any(LocalDate.class))).thenReturn(List.of(batch));
+        when(batchRepo.findByFacilityIdAndDrugCodeAndQuarantinedFalseAndExpiryDateAfterOrderByExpiryDateAsc(
+                eq(facId), eq("RX-ARTEM"), any(LocalDate.class)))
+                .thenReturn(List.of(batch), List.of(secondSnapshot));
         when(batchRepo.decrementStockAtomically(eq(batch.getId()), eq(facId), anyInt())).thenAnswer(inv -> {
             int qty = inv.getArgument(2);
             while (true) {
@@ -736,7 +847,6 @@ class AuditRemediationRegressionTest {
                     return 0;
                 }
                 if (remainingStock.compareAndSet(current, current - qty)) {
-                    batch.setQuantityOnHand(current - qty);
                     return 1;
                 }
             }
@@ -756,7 +866,7 @@ class AuditRemediationRegressionTest {
             FacilityContext.setFacilityId(facId);
             start.await();
             try {
-                pharmacy.dispenseFefo(facId, patientId, UUID.randomUUID(), "RX-ARTEM", "RX-ARTEM", 4, "PHARM-1", null);
+                pharmacy.dispenseFefo(facId, patientId, UUID.randomUUID(), "RX-ARTEM", "RX-ARTEM", 4, false, "PHARM-1", null);
                 return true;
             } catch (OptimisticLockingFailureException ex) {
                 return false;
@@ -768,7 +878,7 @@ class AuditRemediationRegressionTest {
             FacilityContext.setFacilityId(facId);
             start.await();
             try {
-                pharmacy.dispenseFefo(facId, patientId, UUID.randomUUID(), "RX-ARTEM", "RX-ARTEM", 4, "PHARM-2", null);
+                pharmacy.dispenseFefo(facId, patientId, UUID.randomUUID(), "RX-ARTEM", "RX-ARTEM", 4, false, "PHARM-2", null);
                 return true;
             } catch (OptimisticLockingFailureException ex) {
                 return false;
@@ -778,11 +888,44 @@ class AuditRemediationRegressionTest {
         });
 
         start.countDown();
-        int successes = (t1.get() ? 1 : 0) + (t2.get() ? 1 : 0);
-        pool.shutdownNow();
+        int successes;
+        try {
+            successes = (t1.get(10, java.util.concurrent.TimeUnit.SECONDS) ? 1 : 0)
+                    + (t2.get(10, java.util.concurrent.TimeUnit.SECONDS) ? 1 : 0);
+        } finally {
+            pool.shutdownNow();
+        }
 
         assertEquals(1, successes, "Exactly one concurrent dispense of 4 from stock 5 may succeed");
         assertTrue(remainingStock.get() >= 0, "Stock must never become negative");
+        assertEquals(1, remainingStock.get(), "One full dispense must deduct exactly four units");
+        verify(batchRepo, times(2)).decrementStockAtomically(batch.getId(), facId, 4);
+        verify(dispenseRepo, times(1)).save(argThat(dispense ->
+                facId.equals(dispense.getFacilityId())
+                        && patientId.equals(dispense.getPatientId())
+                        && batch.getId().equals(dispense.getBatchId())
+                        && dispense.getQuantityDispensed() == 4
+                        && !dispense.isPartialFill()));
+    }
+
+    @Test
+    void finding13_pharmacyFefoRejectsForeignFacilityBeforeStockAccess() {
+        UUID activeFacility = UUID.randomUUID();
+        UUID foreignFacility = UUID.randomUUID();
+        FacilityContext.setFacilityId(activeFacility);
+        MedicationBatchRepository batchRepo = mock(MedicationBatchRepository.class);
+        PharmacyDispenseRepository dispenseRepo = mock(PharmacyDispenseRepository.class);
+        OutboxRelayService.OutboxRepository outboxRepo = mock(OutboxRelayService.OutboxRepository.class);
+        PharmacyLisService pharmacy = new PharmacyLisService(
+                batchRepo, dispenseRepo,
+                mock(PharmacyLisService.LabSpecimenRepository.class),
+                mock(PharmacyLisService.DiagnosticReportRepository.class),
+                mock(CdsHooksEngine.class), outboxRepo);
+
+        assertThrows(AccessDeniedException.class, () -> pharmacy.dispenseFefo(
+                foreignFacility, UUID.randomUUID(), UUID.randomUUID(),
+                "RX-ARTEM", "RX-ARTEM", 4, false, "PHARM-1", null));
+        verifyNoInteractions(batchRepo, dispenseRepo, outboxRepo);
     }
 
     // -------------------------------------------------------------------------
