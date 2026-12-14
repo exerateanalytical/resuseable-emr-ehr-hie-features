@@ -718,7 +718,8 @@ public class PatientService {
         if (candidate.isGoldenRecord()) {
             return pointer == null ? Optional.of(candidate) : Optional.empty();
         }
-        if (pointer == null || pointer.equals(candidate.getId())) {
+        // A persisted merge alias must be inactive, as enforced by merge reversal.
+        if (candidate.isActive() || pointer == null || pointer.equals(candidate.getId())) {
             return Optional.empty();
         }
         try {
